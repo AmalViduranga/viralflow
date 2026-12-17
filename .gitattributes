@@ -1,0 +1,108 @@
+# ==============================================================================
+# Cross-Platform Git Attributes (Windows Development -> Linux Deployment)
+# ==============================================================================
+
+# Normalize text files automatically and default to LF line endings
+* text=auto eol=lf
+
+# Python & Backend
+*.py text eol=lf
+*.pyi text eol=lf
+*.txt text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+*.cfg text eol=lf
+*.sql text eol=lf
+
+# Frontend / Node.js
+*.js text eol=lf
+*.jsx text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.scss text eol=lf
+*.svg text eol=lf
+
+# Documentation & Repository Configuration
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.env.example text eol=lf
+.editorconfig text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Linux Shell, Docker, Reverse Proxy & Infrastructure
+*.sh text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.dockerfile text eol=lf
+.dockerignore text eol=lf
+Caddyfile text eol=lf
+*.caddy text eol=lf
+*.tf text eol=lf
+*.hcl text eol=lf
+Makefile text eol=lf
+*.mk text eol=lf
+
+# Windows-specific scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files (prevent text normalization and diff corruption)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.bmp binary
+*.tiff binary
+*.avif binary
+
+*.mp4 binary
+*.mov binary
+*.mkv binary
+*.webm binary
+*.avi binary
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.aac binary
+*.ogg binary
+*.m4a binary
+
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+
+*.pdf binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.tgz binary
+*.bz2 binary
+*.xz binary
+*.zst binary
+*.7z binary
+*.rar binary
+
+*.dump binary
+*.pgdump binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.pyc binary
+*.pyo binary
+*.whl binary
+*.so binary
+*.dll binary
+*.exe binary
+*.wasm binary
