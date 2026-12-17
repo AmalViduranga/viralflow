@@ -1,0 +1,6 @@
+# ViralFlow Backend Runtime Dependencies
+# Tested locally on Windows (64-bit) with Python 3.13.6.
+# Intended for Linux ARM64 deployment; ARM64 runtime verification is pending.
+fastapi==0.168.2
+pydantic==2.14.4
+uvicorn==0.58.0
