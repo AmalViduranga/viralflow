@@ -2,7 +2,7 @@
 
 AI-powered short-form video generation, trend discovery, automated publishing and analytics platform for YouTube Shorts and Facebook Reels.
 
-> **Project Status:** Early backend initialization phase. Monorepo scaffolding and the initial FastAPI backend (`v0.1.0` with `GET /health`, OpenAPI/Swagger docs, and automated tests) are implemented; database schemas, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
+> **Project Status:** Early backend foundation phase. Monorepo scaffolding, initial FastAPI backend (`v0.1.0` with `GET /health` and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, standard-library console logging, and automated tests are implemented; database schemas, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
 
 ## Project Overview
 
@@ -65,7 +65,7 @@ viralflow/
 │   ├── workflows/
 │   └── pull_request_template.md
 ├── frontend/                 # Planned React + TypeScript admin dashboard
-├── backend/                  # FastAPI backend (initialized with /health and tests; DB/auth planned)
+├── backend/                  # FastAPI backend (initialized with /health, config, logging, and tests; DB/auth planned)
 ├── ai-worker/                # Planned background AI and FFmpeg media worker
 ├── infrastructure/           # Deployment, reverse proxy, IaC, and monitoring configs
 │   ├── docker/
@@ -113,6 +113,7 @@ Although ViralFlow will launch with a single editorial brand (**TwistLoop**), th
 - Cross-platform Git configuration (`.gitignore`, `.gitattributes`, `.editorconfig`)
 - Pull request template for structured change reviews
 - Initial FastAPI backend setup (`v0.1.0`) with `GET /health` liveness endpoint, OpenAPI/Swagger docs, pinned dependencies, and `pytest` suite
+- Centralized backend environment configuration (`pydantic-settings`), `backend/.env.example`, production safeguards, and standard-library console logging
 
 ### Planned (Not Yet Implemented)
 - Backend domain APIs, authentication, PostgreSQL schema, and Alembic migrations
