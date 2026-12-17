@@ -1,16 +1,28 @@
 """Tests for the ViralFlow FastAPI application metadata, docs, and health route."""
 
+from collections.abc import Iterator
+
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import APP_DESCRIPTION, APP_SERVICE_NAME, APP_TITLE, APP_VERSION
+from app import APP_VERSION
 from app.main import app, create_app
+
+EXPECTED_APP_TITLE = "ViralFlow API"
+EXPECTED_APP_DESCRIPTION = (
+    "Backend API for the ViralFlow AI-assisted short-form video creation, "
+    "scheduling, publishing and analytics platform."
+)
+EXPECTED_SERVICE_NAME = "viralflow-api"
+EXPECTED_HEALTH_STATUS = "healthy"
 
 
 @pytest.fixture
-def client() -> TestClient:
-    """Provide an isolated FastAPI TestClient instance per test."""
-    return TestClient(create_app())
+def client() -> Iterator[TestClient]:
+    """Provide an isolated, context-managed FastAPI TestClient per test."""
+    with TestClient(create_app()) as test_client:
+        yield test_client
 
 
 def test_health_returns_http_200(client: TestClient) -> None:
@@ -23,8 +35,8 @@ def test_health_returns_expected_json_structure(client: TestClient) -> None:
     """GET /health returns the exact expected liveness payload."""
     response = client.get("/health")
     assert response.json() == {
-        "status": "healthy",
-        "service": APP_SERVICE_NAME,
+        "status": EXPECTED_HEALTH_STATUS,
+        "service": EXPECTED_SERVICE_NAME,
         "version": APP_VERSION,
     }
 
@@ -36,12 +48,30 @@ def test_health_response_content_type_is_json(client: TestClient) -> None:
 
 
 def test_health_version_matches_fastapi_metadata(client: TestClient) -> None:
-    """The version returned by GET /health matches the ASGI app metadata."""
+    """The version returned by GET /health matches the fixture app metadata."""
+    assert isinstance(client.app, FastAPI)
     response = client.get("/health")
-    assert response.json()["version"] == app.version
-    assert app.title == APP_TITLE
+    assert response.json()["version"] == client.app.version
+    assert client.app.title == EXPECTED_APP_TITLE
+    assert client.app.version == APP_VERSION
+    assert client.app.description == EXPECTED_APP_DESCRIPTION
+
+
+def test_asgi_entrypoint_exposes_expected_metadata_and_health() -> None:
+    """The importable ASGI entry point (app.main:app) is properly configured."""
+    assert isinstance(app, FastAPI)
+    assert app.title == EXPECTED_APP_TITLE
     assert app.version == APP_VERSION
-    assert app.description == APP_DESCRIPTION
+    assert app.description == EXPECTED_APP_DESCRIPTION
+
+    with TestClient(app) as entrypoint_client:
+        response = entrypoint_client.get("/health")
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": EXPECTED_HEALTH_STATUS,
+            "service": EXPECTED_SERVICE_NAME,
+            "version": APP_VERSION,
+        }
 
 
 def test_swagger_docs_are_accessible(client: TestClient) -> None:
@@ -69,9 +99,9 @@ def test_openapi_schema_is_accessible_with_expected_metadata(
     assert response.headers["content-type"].startswith("application/json")
 
     schema = response.json()
-    assert schema["info"]["title"] == APP_TITLE
+    assert schema["info"]["title"] == EXPECTED_APP_TITLE
     assert schema["info"]["version"] == APP_VERSION
-    assert schema["info"]["description"] == APP_DESCRIPTION
+    assert schema["info"]["description"] == EXPECTED_APP_DESCRIPTION
 
 
 def test_openapi_schema_contains_health_endpoint(client: TestClient) -> None:

@@ -15,7 +15,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Basic liveness endpoint (`GET /health`) with Pydantic response validation
 - Default OpenAPI schema (`GET /openapi.json`), Swagger UI (`GET /docs`), and ReDoc (`GET /redoc`)
 - Automated `pytest` + `TestClient` test suite covering health, docs, OpenAPI schema, and error responses
-- Pinned, lightweight runtime (`requirements.txt`) and development (`requirements-dev.txt`) dependency manifests compatible with Windows and Linux ARM64
+- Pinned, lightweight runtime (`requirements.txt`) and development (`requirements-dev.txt`) dependency manifests tested locally on Windows and intended for Linux ARM64 deployment (ARM64 integration verification pending)
 
 ## Planned Functionality (Not Yet Implemented)
 
@@ -48,11 +48,13 @@ backend/
 
 > Note: The local virtual environment (`backend/.venv/`), Python bytecode (`__pycache__/`), and test caches (`.pytest_cache/`) are excluded from Git via the repository `.gitignore`.
 
-## Runtime & Python Version
+## Runtime, Dependencies & Platform Status
 
-- **Verified Python Version:** Python `3.13.6` (compatible with Python `3.12+` and Linux ARM64 deployment targets)
-- **Runtime Dependencies:** `fastapi==0.168.2`, `uvicorn==0.58.0`
-- **Development/Test Dependencies:** `pytest==9.2.0`, `httpx==0.29.0`
+- **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
+- **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
+- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container
+- **Direct Runtime Dependencies (`requirements.txt`):** `fastapi==0.168.2`, `pydantic==2.14.4`, `uvicorn==0.58.0`
+- **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
 
 ## Local Setup (Windows PowerShell)
 
@@ -157,7 +159,7 @@ HTTP `200 OK` (`application/json`):
 
 - Keep the virtual environment inside `backend/.venv/` on the repository drive rather than duplicating environments or installing packages globally.
 - Pass `--no-cache-dir` to `pip install` on storage-constrained machines to avoid accumulating pip wheel caches on the system drive.
-- Add only minimal, explicitly pinned direct dependencies that support both Windows development and Linux ARM64 production targets (~2 vCPUs, 2 GiB RAM).
+- Add only minimal, explicitly pinned direct dependencies without unnecessary platform-specific lock-in for Windows development and the planned Linux ARM64 production target (~2 vCPUs, 2 GiB RAM); verify Linux ARM64 compatibility once container/CI testing is introduced.
 - Keep the development server bound to `127.0.0.1` so it is not exposed on external network interfaces.
 
 ## Troubleshooting
@@ -166,4 +168,3 @@ HTTP `200 OK` (`application/json`):
 - **Port `8000` is already in use:** Pass another local port such as `--port 8001` to Uvicorn instead of terminating unrelated local processes.
 - **`ModuleNotFoundError: No module named 'app'`:** Run `uvicorn` and `pytest` from inside `backend/` (or pass `--app-dir backend` to Uvicorn) using `backend/.venv/Scripts/python.exe`.
 - **`python` opens Microsoft Store on Windows:** Invoke the Python Launcher (`py -3.13`) or the explicit virtual environment interpreter `.\backend\.venv\Scripts\python.exe`.
-- **`StarletteDeprecationWarning` about `httpx` during `pytest`:** Upstream Starlette 1.10+ emits a deprecation warning when `TestClient` uses `httpx`; tests pass normally, and migrating to `httpx2` can be evaluated in a future dependency update once FastAPI adopts it by default.
