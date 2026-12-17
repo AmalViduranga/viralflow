@@ -1,0 +1,63 @@
+"""Shared pytest configuration and environment isolation fixtures for backend tests."""
+
+import os
+from collections.abc import Iterator
+
+import pytest
+
+from app.core.config import get_settings
+
+CONFIG_ENV_VARS: tuple[str, ...] = (
+    "APP_ENV",
+    "DEBUG",
+    "LOG_LEVEL",
+    "API_DOCS_ENABLED",
+    "DATABASE_URL",
+    "GEMINI_API_KEY",
+)
+
+# Applied only during pytest collection (before test modules import app.main) so
+# inherited host variables or a developer's local backend/.env cannot break
+# collection. Per-test fixtures then clear all CONFIG_ENV_VARS before each test.
+_SAFE_COLLECTION_ENV: dict[str, str] = {
+    "APP_ENV": "development",
+    "DEBUG": "false",
+    "LOG_LEVEL": "INFO",
+    "API_DOCS_ENABLED": "true",
+    "DATABASE_URL": "",
+    "GEMINI_API_KEY": "",
+}
+
+_ORIGINAL_ENV: dict[str, str | None] = {}
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Isolate the pytest process environment before any test module is imported."""
+    del config
+    _ORIGINAL_ENV.clear()
+    for name in CONFIG_ENV_VARS:
+        _ORIGINAL_ENV[name] = os.environ.get(name)
+        os.environ[name] = _SAFE_COLLECTION_ENV[name]
+    get_settings.cache_clear()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Restore original process environment variables when pytest finishes."""
+    del config
+    for name, original_value in _ORIGINAL_ENV.items():
+        if original_value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = original_value
+    _ORIGINAL_ENV.clear()
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_test_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Ensure every test runs without inherited config env vars or stale caches."""
+    for name in CONFIG_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
