@@ -1,5 +1,9 @@
 """Tests for the ViralFlow FastAPI application metadata, docs, and health route."""
 
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Iterator
 
 import pytest
@@ -7,7 +11,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import APP_VERSION
-from app.main import app, create_app
+from app.core.config import BACKEND_DIR, Settings
+from app.main import create_app
 
 EXPECTED_APP_TITLE = "ViralFlow API"
 EXPECTED_APP_DESCRIPTION = (
@@ -21,7 +26,8 @@ EXPECTED_HEALTH_STATUS = "healthy"
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     """Provide an isolated, context-managed FastAPI TestClient per test."""
-    with TestClient(create_app()) as test_client:
+    test_settings = Settings(_env_file=None)
+    with TestClient(create_app(settings=test_settings)) as test_client:
         yield test_client
 
 
@@ -58,20 +64,54 @@ def test_health_version_matches_fastapi_metadata(client: TestClient) -> None:
 
 
 def test_asgi_entrypoint_exposes_expected_metadata_and_health() -> None:
-    """The importable ASGI entry point (app.main:app) is properly configured."""
-    assert isinstance(app, FastAPI)
-    assert app.title == EXPECTED_APP_TITLE
-    assert app.version == APP_VERSION
-    assert app.description == EXPECTED_APP_DESCRIPTION
-
-    with TestClient(app) as entrypoint_client:
-        response = entrypoint_client.get("/health")
-        assert response.status_code == 200
-        assert response.json() == {
-            "status": EXPECTED_HEALTH_STATUS,
-            "service": EXPECTED_SERVICE_NAME,
-            "version": APP_VERSION,
+    """The importable ASGI entry point (app.main:app) works in a clean subprocess."""
+    env = os.environ.copy()
+    env.update(
+        {
+            "APP_ENV": "development",
+            "DEBUG": "false",
+            "LOG_LEVEL": "INFO",
+            "API_DOCS_ENABLED": "true",
+            "DATABASE_URL": "",
+            "GEMINI_API_KEY": "",
         }
+    )
+    probe = "\n".join(
+        [
+            "import json",
+            "from fastapi import FastAPI",
+            "from fastapi.testclient import TestClient",
+            "from app.main import app",
+            "assert isinstance(app, FastAPI)",
+            "with TestClient(app) as client:",
+            "    response = client.get('/health')",
+            "    print(json.dumps({",
+            "        'title': app.title,",
+            "        'version': app.version,",
+            "        'description': app.description,",
+            "        'status_code': response.status_code,",
+            "        'health': response.json(),",
+            "    }))",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["title"] == EXPECTED_APP_TITLE
+    assert payload["version"] == APP_VERSION
+    assert payload["description"] == EXPECTED_APP_DESCRIPTION
+    assert payload["status_code"] == 200
+    assert payload["health"] == {
+        "status": EXPECTED_HEALTH_STATUS,
+        "service": EXPECTED_SERVICE_NAME,
+        "version": APP_VERSION,
+    }
 
 
 def test_swagger_docs_are_accessible(client: TestClient) -> None:

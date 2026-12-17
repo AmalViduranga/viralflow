@@ -47,6 +47,7 @@ backend/
 │           └── health.py     # GET /health liveness route
 ├── tests/
 │   ├── __init__.py
+│   ├── conftest.py           # Pre-collection and per-test environment isolation
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
 │   └── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
@@ -106,6 +107,7 @@ From highest to lowest priority:
 ### Safe Secret Handling
 
 - Sensitive settings (`DATABASE_URL`, `GEMINI_API_KEY`) use Pydantic `SecretStr` so values are masked (`**********`) in `repr()`, `str()`, and serialized dumps.
+- `SettingsConfigDict` sets `hide_input_in_errors=True` so raw configuration inputs (including secrets) are omitted from `str(ValidationError)`, `repr(ValidationError)`, and startup `stderr` when configuration validation fails. If structured validation errors are ever serialized, pass `include_input=False` (`errors(include_input=False)` / `json(include_input=False)`) rather than logging raw `ValidationError.errors()`.
 - Blank placeholder values from `.env.example` (`DATABASE_URL=`, `GEMINI_API_KEY=`) are normalized to `None`.
 - Secrets are never logged, exposed in HTTP responses or OpenAPI metadata, or committed to Git.
 
@@ -162,6 +164,8 @@ No `.env` file is required to run or test the backend. If you want local overrid
 if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env }
 ```
 
+In `backend/.env.example`, `API_DOCS_ENABLED` is intentionally commented out so automatic environment-specific defaults remain active (`true` in `development`/`testing`, `false` in `production`) if you later change `APP_ENV`. Uncomment `API_DOCS_ENABLED` only when you intentionally want to override the default for that environment.
+
 `backend/.env` is ignored by Git and must never be committed.
 
 ### 4. Run the Application Locally
@@ -188,7 +192,7 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Configuration and logging tests isolate themselves from host environment variables, `.env` files, and cached settings using `monkeypatch`, `_env_file=None`, `tmp_path`, and `get_settings.cache_clear()`.
+Shared test configuration in `backend/tests/conftest.py` isolates the entire test suite from inherited host environment variables and cached settings before test collection and around every test, while individual tests use explicit `Settings(_env_file=None)`, `tmp_path`, and isolated subprocess checks.
 
 ## Available Endpoints
 

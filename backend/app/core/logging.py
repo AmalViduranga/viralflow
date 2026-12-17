@@ -48,7 +48,10 @@ def configure_logging(
     if existing_handler is not None:
         existing_handler.setLevel(numeric_level)
         existing_handler.setFormatter(formatter)
-        existing_handler.setStream(target_stream)
+        if getattr(existing_handler.stream, "closed", False):
+            existing_handler.stream = target_stream
+        else:
+            existing_handler.setStream(target_stream)
     else:
         console_handler: logging.StreamHandler[TextIO] = logging.StreamHandler(
             target_stream

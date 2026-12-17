@@ -3,12 +3,24 @@
 import io
 import logging
 import re
+import sys
+from collections.abc import Iterator
 
 import pytest
 
 from app.core.config import AppEnvironment, LogLevel, Settings
 from app.core.logging import APP_LOGGER_NAME, CONSOLE_HANDLER_NAME, configure_logging
 from app.main import create_app
+
+
+@pytest.fixture(autouse=True)
+def restore_app_logger() -> Iterator[None]:
+    """Always restore the application logger level and open stream after each test."""
+    try:
+        yield
+    finally:
+        safe_stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+        configure_logging(LogLevel.INFO, stream=safe_stream)
 
 
 def test_configure_logging_formats_utc_timestamp_level_name_and_message() -> None:
@@ -22,7 +34,6 @@ def test_configure_logging_formats_utc_timestamp_level_name_and_message() -> Non
         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \| INFO \| viralflow \| Configuration loaded$",
         output,
     )
-    configure_logging(LogLevel.INFO)
 
 
 def test_configure_logging_respects_configured_level() -> None:
@@ -37,7 +48,6 @@ def test_configure_logging_respects_configured_level() -> None:
     assert "debug hidden" not in output
     assert "info hidden" not in output
     assert "warning visible" in output
-    configure_logging(LogLevel.INFO)
 
 
 def test_configure_logging_is_idempotent_with_no_duplicate_handlers() -> None:
@@ -64,7 +74,6 @@ def test_configure_logging_is_idempotent_with_no_duplicate_handlers() -> None:
     configure_logging(LogLevel.INFO, stream=buffer)
     logger.info("single emission check")
     assert len(buffer.getvalue().strip().splitlines()) == 1
-    configure_logging(LogLevel.INFO)
 
 
 def test_configure_logging_rejects_invalid_level() -> None:
@@ -83,7 +92,6 @@ def test_configure_logging_does_not_reset_unrelated_loggers() -> None:
 
     assert third_party.level == original_level
     assert list(third_party.handlers) == original_handlers
-    configure_logging(LogLevel.INFO)
 
 
 def test_app_initialization_logs_do_not_expose_secrets(
@@ -108,4 +116,3 @@ def test_app_initialization_logs_do_not_expose_secrets(
     assert fake_db_url not in combined
     assert "verysecretpw" not in combined
     assert fake_gemini_key not in combined
-    configure_logging(LogLevel.INFO)
