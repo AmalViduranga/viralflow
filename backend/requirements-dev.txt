@@ -1,0 +1,5 @@
+# ViralFlow Backend Development and Test Dependencies
+# Verified with Python 3.13.6 (Linux ARM64 and Windows compatible)
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0

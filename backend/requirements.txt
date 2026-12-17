@@ -1,0 +1,4 @@
+# ViralFlow Backend Runtime Dependencies
+# Verified with Python 3.13.6 (Linux ARM64 and Windows compatible)
+fastapi==0.168.2
+uvicorn==0.58.0
