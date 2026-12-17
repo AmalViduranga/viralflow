@@ -309,6 +309,7 @@ def test_invalid_production_startup_stderr_hides_secrets() -> None:
             "APP_ENV": "production",
             "DEBUG": "true",
             "LOG_LEVEL": "INFO",
+            "API_DOCS_ENABLED": "false",
             "GEMINI_API_KEY": fake_api_key,
             "DATABASE_URL": fake_db_url,
         }
