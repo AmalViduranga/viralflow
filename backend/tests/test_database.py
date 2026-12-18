@@ -1,4 +1,4 @@
-"""Offline tests for database configuration, URL normalization, engine, and sessions."""
+"""Offline tests for database configuration, TLS validation, engine, and sessions."""
 
 from concurrent.futures import ThreadPoolExecutor
 import io
@@ -17,6 +17,16 @@ from app.db.session import DatabaseManager, DatabaseNotConfiguredError, get_db
 from app.main import create_app
 
 
+def _make_mock_engine() -> tuple[MagicMock, MagicMock, MagicMock]:
+    """Build a mock Engine with context-managed connection and transaction."""
+    fake_engine = MagicMock()
+    fake_conn = MagicMock()
+    fake_tx = MagicMock()
+    fake_engine.connect.return_value.__enter__.return_value = fake_conn
+    fake_conn.begin.return_value.__enter__.return_value = fake_tx
+    return fake_engine, fake_conn, fake_tx
+
+
 def test_declarative_base_is_sqlalchemy_2_base_with_naming_convention() -> None:
     """Shared Base is a SQLAlchemy 2.x DeclarativeBase with naming conventions."""
     assert issubclass(Base, DeclarativeBase)
@@ -33,6 +43,7 @@ def test_database_settings_defaults() -> None:
     assert settings.db_max_overflow == 1
     assert settings.db_pool_timeout == 10
     assert settings.db_connect_timeout == 10
+    assert settings.db_statement_timeout == 5
     assert settings.db_echo is False
 
 
@@ -42,9 +53,15 @@ def test_blank_database_url_normalizes_to_none() -> None:
     assert Settings(database_url="   ", _env_file=None).database_url is None
 
 
-def test_standard_postgresql_url_normalizes_to_psycopg_dialect() -> None:
-    """Standard postgresql:// URLs normalize safely to postgresql+psycopg://."""
-    raw = "postgresql://fakeuser:fakepass@db.example.invalid:5432/viralflow_dev"
+@pytest.mark.parametrize("sslmode", ["require", "verify-ca", "verify-full"])
+def test_valid_remote_secure_postgresql_urls_normalize_to_psycopg(
+    sslmode: str,
+) -> None:
+    """Remote postgresql:// URLs with secure TLS modes normalize to Psycopg 3."""
+    raw = (
+        f"postgresql://fakeuser:fakepass@db.example.invalid:5432/viralflow_dev"
+        f"?sslmode={sslmode}"
+    )
     settings = Settings(database_url=raw, _env_file=None)
 
     url = settings.get_database_url()
@@ -55,12 +72,14 @@ def test_standard_postgresql_url_normalizes_to_psycopg_dialect() -> None:
     assert url.host == "db.example.invalid"
     assert url.port == 5432
     assert url.database == "viralflow_dev"
+    assert url.query["sslmode"] == sslmode
 
 
 def test_psycopg_url_is_accepted_and_preserved() -> None:
-    """Explicit postgresql+psycopg:// URLs remain valid and unchanged."""
+    """Explicit postgresql+psycopg:// remote URLs with secure TLS remain valid."""
     raw = (
-        "postgresql+psycopg://fakeuser:fakepass@db.example.invalid:5432/viralflow_dev"
+        "postgresql+psycopg://fakeuser:fakepass@db.example.invalid:5432/"
+        "viralflow_dev?sslmode=require&channel_binding=require"
     )
     settings = Settings(database_url=raw, _env_file=None)
 
@@ -69,13 +88,15 @@ def test_psycopg_url_is_accepted_and_preserved() -> None:
     assert url.drivername == "postgresql+psycopg"
     assert url.host == "db.example.invalid"
     assert url.database == "viralflow_dev"
+    assert url.query["sslmode"] == "require"
+    assert url.query["channel_binding"] == "require"
 
 
-def test_url_encoded_password_and_ssl_query_parameters_are_preserved() -> None:
-    """URL-encoded special characters and TLS query options survive normalization."""
+def test_url_encoded_password_and_valid_ssl_query_parameters_are_preserved() -> None:
+    """URL-encoded special characters and valid libpq TLS options survive normalization."""
     raw = (
         "postgresql://fake_user:p%40ss%3Aw%2Ford%25%23!@ep-example.invalid:5432/"
-        "viralflow_dev?sslmode=require&channel_binding=require&sslrootcert=system"
+        "viralflow_dev?sslmode=verify-full&channel_binding=require&sslrootcert=system"
     )
     settings = Settings(database_url=raw, _env_file=None)
 
@@ -84,9 +105,74 @@ def test_url_encoded_password_and_ssl_query_parameters_are_preserved() -> None:
     assert url.drivername == "postgresql+psycopg"
     assert url.username == "fake_user"
     assert url.password == "p@ss:w/ord%#!"
-    assert url.query["sslmode"] == "require"
+    assert url.query["sslmode"] == "verify-full"
     assert url.query["channel_binding"] == "require"
     assert url.query["sslrootcert"] == "system"
+
+
+@pytest.mark.parametrize(
+    "local_url",
+    [
+        "postgresql://fakeuser:fakepass@localhost:5432/viralflow_dev",
+        "postgresql://fakeuser:fakepass@127.0.0.1:5432/viralflow_dev",
+        "postgresql://fakeuser:fakepass@[::1]:5432/viralflow_dev",
+    ],
+)
+def test_local_loopback_urls_are_allowed_without_sslmode(local_url: str) -> None:
+    """Localhost and loopback addresses are explicitly allowed without remote TLS."""
+    settings = Settings(database_url=local_url, _env_file=None)
+    url = settings.get_database_url()
+    assert url is not None
+    assert url.drivername == "postgresql+psycopg"
+
+
+@pytest.mark.parametrize(
+    "insecure_url",
+    [
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb",
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb?sslmode=disable",
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb?sslmode=allow",
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb?sslmode=prefer",
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb?sslmode=bogus",
+        "postgresql://fakeuser:FAKE_TLS_PASS@db.example.invalid:5432/appdb?sslmode=require&sslmode=disable",
+        "postgresql://fakeuser:FAKE_TLS_PASS@localhost:5432/appdb?host=db.example.invalid",
+        "postgresql://fakeuser:FAKE_TLS_PASS@localhost:5432/appdb?hostaddr=203.0.113.10",
+        "postgresql://fakeuser:FAKE_TLS_PASS@localhost,db.example.invalid:5432/appdb",
+    ],
+)
+def test_insecure_remote_urls_and_bypasses_are_rejected_without_leaking_secrets(
+    insecure_url: str,
+) -> None:
+    """Insecure remote TLS settings and query bypass attempts fail safely."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(database_url=insecure_url, _env_file=None)
+
+    rendered = str(exc_info.value) + repr(exc_info.value)
+    assert "FAKE_TLS_PASS" not in rendered
+    assert "db.example.invalid" not in rendered
+    assert "input_value=" not in rendered
+
+
+@pytest.mark.parametrize(
+    "incompatible_url",
+    [
+        "postgresql://fakeuser:FAKE_SSL_PASS@db.example.invalid:5432/appdb?sslmode=require&sslrootcert=system",
+        "postgresql://fakeuser:FAKE_SSL_PASS@db.example.invalid:5432/appdb?sslmode=verify-ca&sslrootcert=system",
+        "postgresql://fakeuser:FAKE_SSL_PASS@localhost:5432/appdb?sslrootcert=system",
+        "postgresql://fakeuser:FAKE_SSL_PASS@localhost:5432/appdb?sslmode=disable&sslrootcert=/etc/ssl/ca.crt",
+        "postgresql://fakeuser:FAKE_SSL_PASS@localhost:5432/appdb?sslmode=disable&channel_binding=require",
+    ],
+)
+def test_incompatible_ssl_combinations_are_rejected_without_leaking_secrets(
+    incompatible_url: str,
+) -> None:
+    """Incompatible libpq SSL parameter combinations fail validation cleanly."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(database_url=incompatible_url, _env_file=None)
+
+    rendered = str(exc_info.value) + repr(exc_info.value)
+    assert "FAKE_SSL_PASS" not in rendered
+    assert "input_value=" not in rendered
 
 
 @pytest.mark.parametrize(
@@ -132,6 +218,9 @@ def test_normalize_database_url_rejects_unsupported_scheme_directly() -> None:
         ("db_connect_timeout", 0),
         ("db_connect_timeout", -5),
         ("db_connect_timeout", 500),
+        ("db_statement_timeout", 0),
+        ("db_statement_timeout", -5),
+        ("db_statement_timeout", 500),
     ],
 )
 def test_invalid_pool_and_timeout_settings_rejected(
@@ -143,10 +232,13 @@ def test_invalid_pool_and_timeout_settings_rejected(
         Settings(**{field_name: invalid_value}, _env_file=None)
 
 
-def test_database_manager_is_lazy_on_init_and_app_startup() -> None:
-    """Creating DatabaseManager or starting FastAPI does not create an engine eagerly."""
+def test_database_manager_is_lazy_on_init_and_app_startup_and_shutdown() -> None:
+    """Startup and shutdown without DB usage never create a SQLAlchemy engine."""
     settings = Settings(
-        database_url="postgresql://fakeuser:fakepass@db.example.invalid:5432/testdb",
+        database_url=(
+            "postgresql://fakeuser:fakepass@db.example.invalid:5432/testdb"
+            "?sslmode=require"
+        ),
         _env_file=None,
     )
     with patch("app.db.session.create_engine") as mock_create_engine:
@@ -158,6 +250,8 @@ def test_database_manager_is_lazy_on_init_and_app_startup() -> None:
         with TestClient(create_app(settings=settings)) as client:
             assert client.get("/health").status_code == 200
             mock_create_engine.assert_not_called()
+
+        mock_create_engine.assert_not_called()
 
 
 def test_engine_creation_reuses_single_instance_with_expected_pool_options() -> None:
@@ -199,6 +293,57 @@ def test_engine_creation_reuses_single_instance_with_expected_pool_options() -> 
     assert kwargs["connect_args"] == {"connect_timeout": 8}
 
 
+def test_check_connection_applies_local_statement_timeout_executes_select_1_and_releases() -> None:
+    """check_connection sets transaction-local statement_timeout, runs SELECT 1, and releases."""
+    settings = Settings(
+        database_url=(
+            "postgresql://fakeuser:fakepass@db.example.invalid:5432/testdb"
+            "?sslmode=require"
+        ),
+        db_statement_timeout=7,
+        _env_file=None,
+    )
+    fake_engine, fake_conn, _ = _make_mock_engine()
+    manager = DatabaseManager(settings)
+
+    with patch("app.db.session.create_engine", return_value=fake_engine):
+        manager.check_connection()
+
+    assert fake_conn.execute.call_count == 2
+    first_sql = str(fake_conn.execute.call_args_list[0].args[0])
+    first_params = fake_conn.execute.call_args_list[0].args[1]
+    second_sql = str(fake_conn.execute.call_args_list[1].args[0])
+    assert "set_config('statement_timeout', :timeout_ms, true)" in first_sql
+    assert first_params == {"timeout_ms": "7000"}
+    assert second_sql == "SELECT 1"
+    fake_conn.begin.assert_called_once()
+    fake_engine.connect.return_value.__exit__.assert_called_once()
+
+
+def test_check_connection_releases_connection_on_query_failure() -> None:
+    """Connection context exits cleanly even when SELECT 1 or timeout raises."""
+    settings = Settings(
+        database_url=(
+            "postgresql://fakeuser:fakepass@db.example.invalid:5432/testdb"
+            "?sslmode=require"
+        ),
+        _env_file=None,
+    )
+    fake_engine, fake_conn, _ = _make_mock_engine()
+    fake_conn.execute.side_effect = [
+        MagicMock(),
+        OperationalError("SELECT 1", {}, Exception("canceling statement due to statement timeout")),
+    ]
+    manager = DatabaseManager(settings)
+
+    with patch("app.db.session.create_engine", return_value=fake_engine):
+        with pytest.raises(OperationalError):
+            manager.check_connection()
+
+    fake_conn.begin.return_value.__exit__.assert_called_once()
+    fake_engine.connect.return_value.__exit__.assert_called_once()
+
+
 def test_get_engine_raises_when_database_not_configured() -> None:
     """Requesting an engine without DATABASE_URL raises DatabaseNotConfiguredError."""
     manager = DatabaseManager(Settings(_env_file=None))
@@ -212,7 +357,10 @@ def test_session_scope_closes_without_auto_commit_on_success() -> None:
     fake_factory = MagicMock(return_value=fake_session)
     manager = DatabaseManager(
         Settings(
-            database_url="postgresql://fakeuser:fakepass@db.example.invalid/testdb",
+            database_url=(
+                "postgresql://fakeuser:fakepass@db.example.invalid/testdb"
+                "?sslmode=require"
+            ),
             _env_file=None,
         )
     )
@@ -232,7 +380,10 @@ def test_session_scope_rolls_back_and_closes_on_exception() -> None:
     fake_factory = MagicMock(return_value=fake_session)
     manager = DatabaseManager(
         Settings(
-            database_url="postgresql://fakeuser:fakepass@db.example.invalid/testdb",
+            database_url=(
+                "postgresql://fakeuser:fakepass@db.example.invalid/testdb"
+                "?sslmode=require"
+            ),
             _env_file=None,
         )
     )
@@ -254,7 +405,10 @@ def test_get_db_dependency_creates_distinct_sessions_per_call() -> None:
     fake_factory = MagicMock(side_effect=[first_session, second_session])
     manager = DatabaseManager(
         Settings(
-            database_url="postgresql://fakeuser:fakepass@db.example.invalid/testdb",
+            database_url=(
+                "postgresql://fakeuser:fakepass@db.example.invalid/testdb"
+                "?sslmode=require"
+            ),
             _env_file=None,
         )
     )
@@ -278,11 +432,11 @@ def test_get_db_dependency_creates_distinct_sessions_per_call() -> None:
 def test_dispose_and_independent_application_lifecycles() -> None:
     """Each FastAPI app owns an independent DatabaseManager disposed on shutdown."""
     settings_a = Settings(
-        database_url="postgresql://usera:passa@db-a.invalid:5432/dba",
+        database_url="postgresql://usera:passa@db-a.invalid:5432/dba?sslmode=require",
         _env_file=None,
     )
     settings_b = Settings(
-        database_url="postgresql://userb:passb@db-b.invalid:5432/dbb",
+        database_url="postgresql://userb:passb@db-b.invalid:5432/dbb?sslmode=require",
         _env_file=None,
     )
     engine_a = MagicMock()
@@ -296,7 +450,6 @@ def test_dispose_and_independent_application_lifecycles() -> None:
         with TestClient(app_a):
             assert app_a.state.db_manager.get_engine() is engine_a
             assert app_b.state.db_manager.get_engine() is engine_b
-        # Exiting app_a lifespan disposes only engine_a
         engine_a.dispose.assert_called_once()
         engine_b.dispose.assert_not_called()
         assert app_a.state.db_manager.has_engine is False
@@ -304,9 +457,27 @@ def test_dispose_and_independent_application_lifecycles() -> None:
 
         app_b.state.db_manager.dispose()
         engine_b.dispose.assert_called_once()
-        # Repeated dispose is a safe no-op
         app_b.state.db_manager.dispose()
         engine_b.dispose.assert_called_once()
+
+
+def test_lifespan_disposes_engine_on_exceptional_termination() -> None:
+    """Engine disposal runs in lifespan finally even if an exception aborts the context."""
+    settings = Settings(
+        database_url="postgresql://user:pass@db.example.invalid:5432/appdb?sslmode=require",
+        _env_file=None,
+    )
+    fake_engine = MagicMock()
+    application = create_app(settings=settings)
+
+    with patch("app.db.session.create_engine", return_value=fake_engine):
+        with pytest.raises(RuntimeError, match="forced shutdown failure"):
+            with TestClient(application):
+                assert application.state.db_manager.get_engine() is fake_engine
+                raise RuntimeError("forced shutdown failure")
+
+    fake_engine.dispose.assert_called_once()
+    assert application.state.db_manager.has_engine is False
 
 
 def test_cli_database_check_unconfigured_returns_nonzero() -> None:
@@ -319,12 +490,15 @@ def test_cli_database_check_unconfigured_returns_nonzero() -> None:
 
 
 def test_cli_database_check_success_executes_select_1_and_disposes() -> None:
-    """CLI check returns 0 on SELECT 1 success and disposes the engine."""
+    """CLI check executes bounded SELECT 1, returns 0, and disposes the engine."""
     settings = Settings(
-        database_url="postgresql://fakeuser:FAKE_CLI_PASS@db.invalid:5432/testdb",
+        database_url=(
+            "postgresql://fakeuser:FAKE_CLI_PASS@db.invalid:5432/testdb"
+            "?sslmode=require"
+        ),
         _env_file=None,
     )
-    fake_engine = MagicMock()
+    fake_engine, fake_conn, _ = _make_mock_engine()
     out = io.StringIO()
     err = io.StringIO()
 
@@ -334,6 +508,9 @@ def test_cli_database_check_success_executes_select_1_and_disposes() -> None:
     assert rc == 0
     assert "succeeded" in out.getvalue()
     assert "FAKE_CLI_PASS" not in out.getvalue()
+    executed_sql = [str(call.args[0]) for call in fake_conn.execute.call_args_list]
+    assert any("set_config('statement_timeout', :timeout_ms, true)" in sql for sql in executed_sql)
+    assert "SELECT 1" in executed_sql
     fake_engine.connect.assert_called_once()
     fake_engine.dispose.assert_called_once()
 
@@ -341,7 +518,10 @@ def test_cli_database_check_success_executes_select_1_and_disposes() -> None:
 def test_cli_database_check_failure_redacts_secrets_and_disposes() -> None:
     """CLI check returns 1 on DB failure without leaking credentials and disposes."""
     settings = Settings(
-        database_url="postgresql://fakeuser:FAKE_CLI_SECRET@db.invalid:5432/testdb",
+        database_url=(
+            "postgresql://fakeuser:FAKE_CLI_SECRET@db.invalid:5432/testdb"
+            "?sslmode=require"
+        ),
         _env_file=None,
     )
     fake_engine = MagicMock()

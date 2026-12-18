@@ -15,9 +15,11 @@ from app.db.session import DatabaseManager
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Manage application lifecycle resources without eager DB connections."""
-    yield
-    db_manager: DatabaseManager = application.state.db_manager
-    db_manager.dispose()
+    try:
+        yield
+    finally:
+        db_manager: DatabaseManager = application.state.db_manager
+        db_manager.dispose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

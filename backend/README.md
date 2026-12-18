@@ -81,8 +81,12 @@ ViralFlow uses **synchronous SQLAlchemy 2.x** paired with **Psycopg 3 (`psycopg[
 
 - **SQLAlchemy 2.x (`app/db/`):** Manages URL parsing (`make_url`), connection pooling, engine lifecycle, `DeclarativeBase` metadata (`app/db/base.py`), and explicit request-scoped sessions (`app/db/session.py`).
 - **Psycopg 3 (`postgresql+psycopg://`):** Serves as the PostgreSQL DB-API driver. Standard `postgresql://` URLs are normalized safely to `postgresql+psycopg://` using SQLAlchemy's URL utilities while preserving URL-encoded passwords, ports, database names, and TLS query parameters.
-- **Lazy Initialization & Clean Shutdown:** No database engine is created or contacted during module import or FastAPI startup. Each FastAPI instance owns an isolated `DatabaseManager` on `app.state.db_manager`, lazily constructs a single thread-safe reusable engine on first database use, and disposes it gracefully during FastAPI lifespan shutdown.
-- **Connection Pooling:** Conservative defaults (`DB_POOL_SIZE=2`, `DB_MAX_OVERFLOW=1`, `DB_POOL_TIMEOUT=10`, `DB_CONNECT_TIMEOUT=10`, `pool_pre_ping=True`, `hide_parameters=True`) protect memory on ~2 vCPU / 2 GiB RAM hosts and prevent stale connections. No background keep-alive queries are run so Neon Free development compute can suspend automatically when idle.
+- **Lazy Initialization & Clean Shutdown:** No database engine is created or contacted during module import or FastAPI startup. Each FastAPI instance owns an isolated `DatabaseManager` on `app.state.db_manager`, lazily constructs a single thread-safe reusable engine on first database use, and disposes it gracefully inside a `try/finally` block during FastAPI lifespan shutdown (without creating a new engine if none was used).
+- **Connection Pooling & Bounded Timeouts:** Conservative defaults (`DB_POOL_SIZE=2`, `DB_MAX_OVERFLOW=1`, `pool_pre_ping=True`, `hide_parameters=True`) protect memory on ~2 vCPU / 2 GiB RAM hosts and prevent stale connections. Three distinct timeout layers protect availability without interfering with future migrations:
+  - **Connection timeout (`DB_CONNECT_TIMEOUT`, default `10s`):** Passed to Psycopg `connect_args` to bound TCP/TLS handshake establishment.
+  - **Connection pool timeout (`DB_POOL_TIMEOUT`, default `10s`):** Bounds how long a request waits to check out a connection from SQLAlchemy's pool.
+  - **Statement timeout (`DB_STATEMENT_TIMEOUT`, default `5s`):** Applied only inside readiness (`GET /ready`) and CLI (`app.db.check`) probes via transaction-local `SELECT set_config('statement_timeout', :timeout_ms, true)` so slow queries fail fast without imposing short timeouts on pooled connections, future Alembic migrations, or unrelated business transactions.
+  No background keep-alive queries are run so Neon Free development compute can suspend automatically when idle.
 - **Session Lifecycle & Transaction Ownership:** `get_db()` yields a fresh request-scoped `Session` via `DatabaseManager.session_scope()`, rolls back on unhandled exceptions, and always closes the session in `finally`. Requests are **not** auto-committed; future service-layer code owns explicit commits and rollbacks.
 - **Future Alembic Integration:** `app/db/base.py` defines `Base(DeclarativeBase)` with explicit constraint naming conventions ready for future Alembic migrations (Alembic and domain models are not yet installed or implemented).
 - **Provider Portability:** No Neon-specific hostnames, project IDs, or SDKs are hardcoded. The exact same `DATABASE_URL` and pool settings work for Neon PostgreSQL 17 in development and self-managed PostgreSQL on AWS EC2 ARM64 Docker Compose in production.
@@ -93,7 +97,7 @@ For local development against a Neon PostgreSQL 17 project (for example, `viralf
 
 1. Copy `backend/.env.example` to `backend/.env` without overwriting an existing file.
 2. Paste your direct PostgreSQL connection string into `DATABASE_URL` in `backend/.env` (never commit `backend/.env`).
-3. **Require TLS:** Include `?sslmode=require` (or `?sslmode=verify-full&sslrootcert=system` for strict hostname and CA certificate verification) on remote PostgreSQL connections. Never disable SSL (`sslmode=disable`) to bypass connection errors.
+3. **Enforced Remote TLS:** Remote TCP connections **must** specify a secure libpq `sslmode` (`require`, `verify-ca`, or `verify-full`). Insecure remote modes (`disable`, `allow`, `prefer`, or omitted `sslmode`), query-parameter bypasses (duplicate params or remote `host`/`hostaddr` overrides), and invalid libpq combinations (such as `sslrootcert=system` without `sslmode=verify-full`) are rejected during settings validation. Localhost/loopback addresses (`localhost`, `127.0.0.1`, `::1`) are explicitly permitted without remote TLS for local development. Never disable SSL (`sslmode=disable`) to bypass connection errors.
 
 ### Optional Real Database Connection Verification
 
@@ -127,7 +131,8 @@ Configuration is centralized in `backend/app/core/config.py`:
 | `DB_POOL_SIZE` | `int` (`1..20`) | `2` | Optional | Persistent SQLAlchemy connection pool size. |
 | `DB_MAX_OVERFLOW` | `int` (`0..20`) | `1` | Optional | Maximum temporary overflow connections beyond `DB_POOL_SIZE`. |
 | `DB_POOL_TIMEOUT` | `int` (`1..120`) | `10` | Optional | Seconds to wait for a pooled connection before timing out. |
-| `DB_CONNECT_TIMEOUT` | `int` (`1..60`) | `10` | Optional | Psycopg TCP/TLS connection timeout in seconds. |
+| `DB_CONNECT_TIMEOUT` | `int` (`1..60`) | `10` | Optional | Psycopg TCP/TLS connection establishment timeout in seconds. |
+| `DB_STATEMENT_TIMEOUT` | `int` (`1..60`) | `5` | Optional | Transaction-local PostgreSQL `statement_timeout` (seconds) applied only to `GET /ready` and `app.db.check`. |
 | `DB_ECHO` | `bool` | `false` | Optional | Enables SQLAlchemy SQL statement logging (`hide_parameters=True` always protects bound parameters). |
 | `GEMINI_API_KEY` | `SecretStr \| None` | `None` | Optional | Placeholder for future Gemini API credential (not yet used; blank values become `None`). |
 
@@ -237,7 +242,7 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-All default automated tests run completely offline without a real PostgreSQL server using mocks, dependency overrides, and test doubles. Shared test configuration in `backend/tests/conftest.py` isolates the entire test suite from inherited host environment variables and cached settings before test collection and around every test.
+All default automated tests (`pytest`) run completely offline without contacting a real PostgreSQL server, using mocks, dependency overrides, and test doubles—even when `backend/.env` is configured. Live PostgreSQL connectivity is verified separately via the explicit `python -m app.db.check` CLI or live `GET /ready` requests. Shared test configuration in `backend/tests/conftest.py` isolates the entire test suite from inherited host environment variables and cached settings before test collection and around every test.
 
 ## Available Endpoints
 

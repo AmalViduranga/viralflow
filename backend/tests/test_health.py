@@ -77,6 +77,7 @@ def test_asgi_entrypoint_exposes_expected_metadata_and_health() -> None:
             "DB_MAX_OVERFLOW": "1",
             "DB_POOL_TIMEOUT": "10",
             "DB_CONNECT_TIMEOUT": "10",
+            "DB_STATEMENT_TIMEOUT": "5",
             "DB_ECHO": "false",
             "GEMINI_API_KEY": "",
         }

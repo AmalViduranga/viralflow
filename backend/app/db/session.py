@@ -89,10 +89,21 @@ class DatabaseManager:
             session.close()
 
     def check_connection(self) -> None:
-        """Execute a lightweight SELECT 1 query and release the connection promptly."""
+        """Execute a bounded SELECT 1 check and release the connection promptly.
+
+        Applies a transaction-local PostgreSQL statement_timeout via set_config
+        so the timeout applies only to this connectivity probe and never leaks
+        onto pooled connections, future migrations, or business transactions.
+        """
         engine = self.get_engine()
+        timeout_ms = str(self._settings.db_statement_timeout * 1000)
         with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+            with connection.begin():
+                connection.execute(
+                    text("SELECT set_config('statement_timeout', :timeout_ms, true)"),
+                    {"timeout_ms": timeout_ms},
+                )
+                connection.execute(text("SELECT 1"))
 
     def dispose(self) -> None:
         """Dispose the active SQLAlchemy engine and reset lazy state."""
