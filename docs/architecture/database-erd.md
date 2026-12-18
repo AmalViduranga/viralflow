@@ -5,7 +5,7 @@
 ## Reading Conventions
 
 - **Entities:** All 17 tables share exact snake_case names with [Database Design](database-design.md). A `channel` is an editorial brand (initially **TwistLoop**); a `social_account` is a platform publishing destination (`youtube` or `facebook`).
-- **Cardinality:** `||` = exactly one, `o|` = zero or one, `o{` = zero or many.
+- **Cardinality:** `||` = exactly one, `|o` on the left or `o|` on the right = zero or one, `o{` = zero or many.
 - **Keys:** `PK` = primary key, `FK` = foreign key, `UK` = unique key or part of a composite unique key (including parent `(channel_id, id)` isolation pairs).
 - **Mermaid Type Note:** `text_array` represents PostgreSQL `text[]` for clean Mermaid parser compatibility.
 
@@ -22,10 +22,13 @@ erDiagram
     channels ||--o{ social_accounts : "connects"
     channels ||--o{ schedules : "reserves"
     channels ||--o{ content_ideas : "develops"
-    trends o|--o{ content_ideas : "inspires"
+    trends |o--o{ content_ideas : "inspires"
+    channels ||--o{ scripts : "scopes"
+    channels ||--o{ videos : "scopes"
+    channels ||--o{ media_assets : "scopes"
     content_ideas ||--o{ scripts : "versions"
     scripts ||--o{ videos : "renders"
-    schedules o|--o| videos : "selects"
+    schedules |o--o| videos : "selects"
     videos ||--o{ media_assets : "uses"
 
     users {
@@ -138,7 +141,7 @@ erDiagram
     videos ||--o{ publications : "distributes"
     social_accounts ||--o{ publications : "receives"
     publications ||--o{ publication_attempts : "retries"
-    job_attempts o|--o{ publication_attempts : "executes"
+    job_attempts |o--o{ publication_attempts : "executes"
     publications ||--o{ analytics_snapshots : "measures"
 
     channels {
@@ -173,8 +176,9 @@ erDiagram
     }
 
     job_attempts {
-        uuid id PK
+        uuid id PK,UK
         uuid job_id FK,UK
+        uuid publication_id FK,UK "nullable composite FK to jobs"
         integer attempt_no UK
         text outcome
     }
@@ -209,13 +213,13 @@ Shows the PostgreSQL-backed job queue (`jobs`), execution attempt records (`job_
 ```mermaid
 erDiagram
     channels ||--o{ jobs : "queues"
-    schedules o|--o{ jobs : "triggers"
-    videos o|--o{ jobs : "processes"
-    publications o|--o{ jobs : "dispatches"
+    schedules |o--o{ jobs : "triggers"
+    videos |o--o{ jobs : "processes"
+    publications |o--o{ jobs : "dispatches"
     jobs ||--o{ job_attempts : "records"
     jobs ||--o{ api_usage : "consumes"
-    users o|--o{ audit_logs : "initiates"
-    channels o|--o{ audit_logs : "concerns"
+    users |o--o{ audit_logs : "initiates"
+    channels |o--o{ audit_logs : "concerns"
 
     users {
         uuid id PK
@@ -251,11 +255,11 @@ erDiagram
     }
 
     jobs {
-        uuid id PK
+        uuid id PK,UK
         uuid channel_id FK,UK
         uuid schedule_id FK "nullable composite FK"
         uuid video_id FK "nullable composite FK"
-        uuid publication_id FK "nullable composite FK"
+        uuid publication_id FK,UK "nullable composite FK"
         text kind
         text dedupe_key UK
         text status
@@ -264,8 +268,9 @@ erDiagram
     }
 
     job_attempts {
-        uuid id PK
+        uuid id PK,UK
         uuid job_id FK,UK
+        uuid publication_id FK,UK "nullable composite FK to jobs"
         integer attempt_no UK
         timestamptz started_at
         timestamptz finished_at
@@ -299,7 +304,7 @@ erDiagram
 
 ## Foreign-Key Traceability Summary
 
-Every relationship line in the three diagrams maps directly to a declared foreign key in [Database Design](database-design.md):
+The diagrams show 27 distinct parent-child pairs. Two pairs each represent two foreign keys, for 29 constraints. Each pair maps to declared foreign keys in [Database Design](database-design.md):
 
 | Diagram | Relationship | Declared Foreign Key |
 | --- | --- | --- |
@@ -309,6 +314,9 @@ Every relationship line in the three diagrams maps directly to a declared foreig
 | 1 | `channels` → `schedules` | `schedules(channel_id) → channels(id)` |
 | 1 | `channels` → `content_ideas` | `content_ideas(channel_id) → channels(id)` |
 | 1 | `trends` → `content_ideas` | `content_ideas(trend_id) → trends(id)` |
+| 1 | `channels` → `scripts` | `scripts(channel_id) → channels(id)` |
+| 1 | `channels` → `videos` | `videos(channel_id) → channels(id)` |
+| 1 | `channels` → `media_assets` | `media_assets(channel_id) → channels(id)` |
 | 1 | `content_ideas` → `scripts` | `scripts(channel_id, idea_id) → content_ideas(channel_id, id)` |
 | 1 | `scripts` → `videos` | `videos(channel_id, script_id) → scripts(channel_id, id)` |
 | 1 | `schedules` → `videos` | `videos(channel_id, schedule_id) → schedules(channel_id, id)` |
@@ -317,13 +325,13 @@ Every relationship line in the three diagrams maps directly to a declared foreig
 | 2 | `videos` → `publications` | `publications(channel_id, video_id) → videos(channel_id, id)` |
 | 2 | `social_accounts` → `publications` | `publications(channel_id, social_account_id) → social_accounts(channel_id, id)` |
 | 2 | `publications` → `publication_attempts` | `publication_attempts(publication_id) → publications(id)` |
-| 2 | `job_attempts` → `publication_attempts` | `publication_attempts(job_attempt_id) → job_attempts(id)` |
+| 2 | `job_attempts` → `publication_attempts` | `publication_attempts(job_attempt_id, publication_id) → job_attempts(id, publication_id)` |
 | 2 | `publications` → `analytics_snapshots` | `analytics_snapshots(publication_id) → publications(id)` |
 | 3 | `channels` → `jobs` | `jobs(channel_id) → channels(id)` |
 | 3 | `schedules` → `jobs` | `jobs(channel_id, schedule_id) → schedules(channel_id, id)` |
 | 3 | `videos` → `jobs` | `jobs(channel_id, video_id) → videos(channel_id, id)` |
 | 3 | `publications` → `jobs` | `jobs(channel_id, publication_id) → publications(channel_id, id)` and `jobs(channel_id, video_id, publication_id) → publications(channel_id, video_id, id)` |
-| 3 | `jobs` → `job_attempts` | `job_attempts(job_id) → jobs(id)` |
+| 3 | `jobs` → `job_attempts` | `job_attempts(job_id) → jobs(id)` and `job_attempts(job_id, publication_id) → jobs(id, publication_id)` |
 | 3 | `jobs` → `api_usage` | `api_usage(job_id) → jobs(id)` |
 | 3 | `users` → `audit_logs` | `audit_logs(actor_id) → users(id)` |
 | 3 | `channels` → `audit_logs` | `audit_logs(channel_id) → channels(id)` |

@@ -34,7 +34,7 @@ These launch decisions are fixed inputs to the data model:
 ## 3. Schema Conventions & PostgreSQL Types
 
 - **Primary Keys:** UUID primary key named `id` on every table except `channel_settings`, which uses `channel_id` as both primary key and foreign key (1:1).
-- **Timestamps:** Every table includes `created_at timestamptz NOT NULL DEFAULT now()`. Mutable tables also include `updated_at timestamptz NOT NULL DEFAULT now()`. All instants are stored in UTC; local calendar display defaults to `Asia/Colombo` until a channel configures another IANA timezone.
+- **Timestamps:** Every table includes `created_at timestamptz NOT NULL DEFAULT now()`. Mutable tables also include `updated_at timestamptz NOT NULL DEFAULT now()`. The default sets the insert time only. Each writer, including bulk SQL and background jobs, sets `updated_at = now()` on every update. All instants are stored in UTC; local calendar display defaults to `Asia/Colombo` until a channel configures another IANA timezone.
 - **Data Types:** `text` for names, platform identifiers, and `CHECK`-constrained status/enum values; `bigint` for byte sizes and cumulative engagement counters; `integer` for counts, versions, slot numbers, and durations; `numeric` for scores and completion ratios; `jsonb` strictly for the specified structured fields; `text[]` for channel categories.
 - **Nullability:** Columns are `NOT NULL` unless explicitly marked nullable (`Yes`).
 - **Naming Convention Note (`backend/app/db/base.py`):** Existing `Base.metadata` uses `%(column_0_name)s` for `uq` and `fk` names. Because several tables below define multiple composite unique constraints or composite foreign keys starting with `channel_id` (for example, `videos` and `publications`), VF-008+ must either assign explicit constraint names on multi-column constraints or update `NAMING_CONVENTION` to use `%(column_0_N_name)s` before generating the first migration.
@@ -49,15 +49,15 @@ Private administrator accounts (initially only the bootstrap operator; no public
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
-| `email` | `text` | No | — | Case-insensitive unique via `UNIQUE (lower(email))` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `email` | `text` | No | — | Case-insensitive uniqueness enforced by the expression index below |
 | `password_hash` | `text` | No | — | Argon2id/scrypt hash; never store plaintext |
 | `is_active` | `boolean` | No | `true` | Soft disable instead of deleting referenced owner |
 | `last_login_at` | `timestamptz` | Yes | `NULL` | Updated on successful sign-in |
 | `created_at` | `timestamptz` | No | `now()` | UTC creation instant |
 | `updated_at` | `timestamptz` | No | `now()` | UTC last update instant |
 
-- **Unique / Indexes:** `U(lower(email))`.
+- **Unique index** — `CREATE UNIQUE INDEX ux_users_email_lower ON users (lower(email))`. Use the same expression for email lookups. Normalize surrounding whitespace before storing or searching.
 - **Deletion Rules:** Referenced by `channels.owner_id` (`ON DELETE RESTRICT`) and `audit_logs.actor_id` (`ON DELETE RESTRICT`). Deactivate via `is_active = false`.
 
 #### 2. `channels`
@@ -66,7 +66,7 @@ Independent editorial brands (launches with TwistLoop; supports future independe
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `owner_id` | `uuid` | No | — | `FK → users(id) ON DELETE RESTRICT` |
 | `slug` | `text` | No | — | `UNIQUE(slug)`, URL-safe lowercase identifier (e.g., `twistloop`) |
 | `display_name` | `text` | No | — | Human-readable brand name |
@@ -103,7 +103,7 @@ Authorized platform publishing destinations connected to a channel.
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `platform` | `text` | No | — | `CHECK (platform IN ('youtube','facebook'))` |
 | `external_account_id` | `text` | No | — | Platform channel/page identifier |
@@ -127,7 +127,7 @@ Shared external topic signals that may inspire ideas across one or more channels
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `source` | `text` | No | — | Signal provider/feed name |
 | `source_key` | `text` | No | — | Provider-scoped item key |
 | `source_url` | `text` | Yes | `NULL` | Reference URL |
@@ -147,7 +147,7 @@ Channel-scoped topic concepts with deduplication fingerprints and factual-claim 
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `trend_id` | `uuid` | Yes | `NULL` | `FK → trends(id) ON DELETE SET NULL` |
 | `category` | `text` | No | — | Validated against channel categories in app |
@@ -168,7 +168,7 @@ Versioned narrations and scene plans generated for a content idea. Prior revisio
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `idea_id` | `uuid` | No | — | Composite `FK (channel_id, idea_id) → content_ideas(channel_id, id) ON DELETE RESTRICT` |
 | `version` | `integer` | No | — | `CHECK (version >= 1)` |
@@ -188,7 +188,7 @@ Rendered vertical short-form video records, automated quality/disclosure check r
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `script_id` | `uuid` | No | — | Composite `FK (channel_id, script_id) → scripts(channel_id, id) ON DELETE RESTRICT` |
 | `schedule_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, schedule_id) → schedules(channel_id, id) ON DELETE RESTRICT` |
@@ -197,7 +197,7 @@ Rendered vertical short-form video records, automated quality/disclosure check r
 | `checks` | `jsonb` | No | `'{}'::jsonb` | Automated QA, copyright/rights, and per-destination disclosure decisions |
 | `duration_ms` | `integer` | Yes | `NULL` | `CHECK (duration_ms IS NULL OR duration_ms >= 0)` |
 | `checksum` | `text` | Yes | `NULL` | Approved final render digest; retained after file cleanup |
-| `retention_hours` | `integer` | No | — | Snapshot from `channel_settings` on selection; `CHECK (retention_hours >= 0)` |
+| `retention_hours` | `integer` | No | — | Copy from `channel_settings` at video row creation, then freeze at selection. Enforce `CHECK (retention_hours >= 0)` |
 | `cleanup_after` | `timestamptz` | Yes | `NULL` | Set only after all frozen required destinations confirm publication |
 | `cleaned_at` | `timestamptz` | Yes | `NULL` | Set when temporary media files are deleted |
 | `created_at` | `timestamptz` | No | `now()` | UTC |
@@ -212,7 +212,7 @@ Managed-storage pointers, checksums, and licensing provenance for audio, visuals
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `video_id` | `uuid` | No | — | Composite `FK (channel_id, video_id) → videos(channel_id, id) ON DELETE RESTRICT` |
 | `kind` | `text` | No | — | `CHECK (kind IN ('voiceover','music','clip','image','subtitle','render','thumbnail'))` |
@@ -238,7 +238,7 @@ Concrete per-day publishing slots materialized from `channel_settings` (default:
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `local_date` | `date` | No | — | Channel local calendar date |
 | `slot_no` | `integer` | No | — | `CHECK (slot_no >= 1)` |
@@ -257,7 +257,7 @@ PostgreSQL-backed asynchronous job queue with idempotency keys and renewable wor
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `schedule_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, schedule_id) → schedules(channel_id, id) ON DELETE RESTRICT` |
 | `video_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, video_id) → videos(channel_id, id) ON DELETE RESTRICT` |
@@ -274,18 +274,19 @@ PostgreSQL-backed asynchronous job queue with idempotency keys and renewable wor
 | `created_at` | `timestamptz` | No | `now()` | UTC |
 | `updated_at` | `timestamptz` | No | `now()` | UTC |
 
-- **Unique / Indexes:** `U(channel_id, dedupe_key)`, partial `I(run_after, id) WHERE status IN ('queued','retry_wait')`, partial `I(lease_until) WHERE status = 'running'`, FK lookup indexes `I(channel_id, schedule_id)`, `I(channel_id, video_id)`, `I(channel_id, publication_id)`.
+- **Unique / Indexes:** `U(id, publication_id)` for attempt consistency, `U(channel_id, dedupe_key)`, partial `I(run_after, id) WHERE status IN ('queued','retry_wait')`, partial `I(lease_until) WHERE status = 'running'`, FK lookup indexes `I(channel_id, schedule_id)`, `I(channel_id, video_id)`, `I(channel_id, publication_id)`.
 - **Checks:** Required reference columns validated by `kind` (e.g., `render_video` requires `video_id`; `publish` and `reconcile_publication` require `publication_id` and `video_id`); `status <> 'running' OR (lease_until IS NOT NULL AND lease_token IS NOT NULL)`.
 - **Deletion Rules:** `ON DELETE RESTRICT` from `job_attempts` and `api_usage`.
 
 #### 12. `job_attempts`
 
-Immutable execution attempt history for each background job.
+One record per job execution. A running attempt can transition once to a terminal outcome, then its history is immutable.
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `job_id` | `uuid` | No | — | `FK → jobs(id) ON DELETE RESTRICT` |
+| `publication_id` | `uuid` | Yes | `NULL` | Copy the job’s publication when present. Composite `FK (job_id, publication_id) → jobs(id, publication_id) ON DELETE RESTRICT` |
 | `attempt_no` | `integer` | No | — | `CHECK (attempt_no >= 1)` |
 | `started_at` | `timestamptz` | No | — | UTC |
 | `finished_at` | `timestamptz` | Yes | `NULL` | `CHECK (finished_at IS NULL OR finished_at >= started_at)` |
@@ -293,8 +294,8 @@ Immutable execution attempt history for each background job.
 | `error_code` | `text` | Yes | `NULL` | Sanitized error code |
 | `created_at` | `timestamptz` | No | `now()` | UTC |
 
-- **Unique / Indexes:** `U(job_id, attempt_no)`, `I(job_id, started_at)`.
-- **Deletion Rules:** Referenced by `publication_attempts.job_attempt_id` (`ON DELETE SET NULL`).
+- **Unique / Indexes:** `U(job_id, attempt_no)`, `U(id, publication_id)`, `I(job_id, started_at)`.
+- **Deletion Rules:** Linked publication attempts retain their execution history through `ON DELETE RESTRICT`.
 
 ---
 
@@ -306,7 +307,7 @@ Independent per-destination publication state for a video. One video targeting Y
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `video_id` | `uuid` | No | — | Composite `FK (channel_id, video_id) → videos(channel_id, id) ON DELETE RESTRICT` |
 | `social_account_id` | `uuid` | No | — | Composite `FK (channel_id, social_account_id) → social_accounts(channel_id, id) ON DELETE RESTRICT` |
@@ -329,9 +330,9 @@ Per-attempt audit trail for platform uploads, carrying sanitized request keys an
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `publication_id` | `uuid` | No | — | `FK → publications(id) ON DELETE RESTRICT` |
-| `job_attempt_id` | `uuid` | Yes | `NULL` | `FK → job_attempts(id) ON DELETE SET NULL` |
+| `job_attempt_id` | `uuid` | Yes | `NULL` | Optional composite `FK (job_attempt_id, publication_id) → job_attempts(id, publication_id) ON DELETE RESTRICT` |
 | `attempt_no` | `integer` | No | — | `CHECK (attempt_no >= 1)` |
 | `started_at` | `timestamptz` | No | — | UTC |
 | `finished_at` | `timestamptz` | Yes | `NULL` | `CHECK (finished_at IS NULL OR finished_at >= started_at)` |
@@ -342,7 +343,7 @@ Per-attempt audit trail for platform uploads, carrying sanitized request keys an
 | `created_at` | `timestamptz` | No | `now()` | UTC |
 
 - **Unique / Indexes:** `U(publication_id, attempt_no)`, `I(request_key)`, `I(job_attempt_id)`.
-- **Deletion Rules:** Append-only history; never deleted automatically.
+- **History** — Insert once per upload attempt. Record its receipt and final outcome on the same row. Preserve terminal records. Use the separate reconciliation job to resolve an uncertain result on the publication.
 
 ---
 
@@ -354,7 +355,7 @@ Cumulative per-platform performance snapshots captured at comparable post ages (
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `publication_id` | `uuid` | No | — | `FK → publications(id) ON DELETE RESTRICT` |
 | `captured_at` | `timestamptz` | No | — | UTC snapshot timestamp |
 | `views` | `bigint` | Yes | `NULL` | `CHECK (views IS NULL OR views >= 0)` |
@@ -374,14 +375,14 @@ Shared free-tier quota reservation and consumption ledger across providers and c
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `job_id` | `uuid` | No | — | `FK → jobs(id) ON DELETE RESTRICT` |
 | `provider` | `text` | No | — | External service identifier (e.g., `gemini`, `youtube`, `facebook`) |
 | `quota_scope` | `text` | No | — | Shared quota bucket identity (e.g., account/project scope shared across brands) |
 | `bucket_start` | `timestamptz` | No | — | UTC start of the provider quota reset window |
 | `metric` | `text` | No | — | Quota unit type (e.g., `requests`, `tokens`, `upload_units`) |
 | `units` | `bigint` | No | — | `CHECK (units >= 0)` |
-| `request_key` | `text` | No | — | Idempotency key preventing double counting on retries |
+| `request_key` | `text` | No | — | Unique per provider request attempt. Reuse for reconciliation of that attempt only |
 | `state` | `text` | No | — | `CHECK (state IN ('reserved','confirmed','released','unknown'))` |
 | `created_at` | `timestamptz` | No | `now()` | UTC |
 | `updated_at` | `timestamptz` | No | `now()` | UTC |
@@ -395,7 +396,7 @@ Sanitized, append-only operational audit trail (`actor_id IS NULL` denotes autom
 
 | Column | Type | Nullable | Default | Constraints / Notes |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | app / `gen_random_uuid()` | `PK` |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `actor_id` | `uuid` | Yes | `NULL` | `FK → users(id) ON DELETE RESTRICT`; `NULL` for automation |
 | `channel_id` | `uuid` | Yes | `NULL` | `FK → channels(id) ON DELETE RESTRICT` |
 | `action` | `text` | No | — | Structured event verb (e.g., `channel.paused`, `publication.uncertain`) |
@@ -421,6 +422,8 @@ To prevent cross-brand leakage at the database engine layer (in addition to appl
 | `schedules` | `U(channel_id, id)` | `videos(channel_id, schedule_id)`, `jobs(channel_id, schedule_id)` | Slot assignments cannot cross brands |
 | `videos` | `U(channel_id, id)` | `media_assets(channel_id, video_id)`, `publications(channel_id, video_id)`, `jobs(channel_id, video_id)` | Assets, publications, and jobs stay within video's brand |
 | `publications` | `U(channel_id, id)`, `U(channel_id, video_id, id)` | `jobs(channel_id, publication_id)`, `jobs(channel_id, video_id, publication_id)` | Job publication belongs to same brand and—when both `video_id` and `publication_id` are set—to that exact video |
+| `jobs` | `U(id, publication_id)` | `job_attempts(job_id, publication_id)` | A populated publication ID must match the job. The separate FK on job_id still applies when publication_id is NULL. |
+| `job_attempts` | `U(id, publication_id)` | `publication_attempts(job_attempt_id, publication_id)` | A linked attempt belongs to the exact publication, even when the channel has multiple destinations. |
 
 PostgreSQL `MATCH SIMPLE` semantics automatically allow nullable optional references (`videos.schedule_id`, `jobs.schedule_id`, `jobs.video_id`, `jobs.publication_id`) while enforcing exact composite equality whenever populated.
 
@@ -433,11 +436,12 @@ PostgreSQL `MATCH SIMPLE` semantics automatically allow nullable optional refere
 
 ### Production, Single Renderer & Lease Recovery
 - Workers claim due jobs (`status IN ('queued','retry_wait') AND run_after <= now()`) atomically with `FOR UPDATE SKIP LOCKED` in a short transaction, setting `status = 'running'`, `lease_until`, and a unique `lease_token`, then releasing the DB transaction before running FFmpeg or external API calls.
-- Only the active `lease_token` holder may renew the lease or record completion. Expired leases (`lease_until < now()`) are reclaimed and logged as `lease_expired` in `job_attempts`.
+- An update must match the running job, current token and unexpired lease. Log an expired attempt as `lease_expired`. Enforce the retry limit on every claim. If a publish lease expires after a possible send, mark the publication `uncertain` and reconcile first, including when a worker crashes without writing an error. Never issue a second upload solely because the lease expired.
 - Start with **one renderer** on the ~2 vCPU / 2 GiB RAM EC2 target. Slot lifecycle: `planned → producing → ready → dispatched → complete` (or `skipped` / `blocked`).
 
 ### Shared Free-Tier Quota Enforcement
 - Before calling any rate-limited provider, serialize reservations inside a transaction keyed by `(provider, quota_scope, metric, bucket_start)` across all channels sharing `quota_scope`.
+- Each new potentially billable network request, including a retry, gets a fresh quota reservation. A stable publication idempotency key is separate from this per-attempt quota key. Use a transaction-scoped advisory lock derived from the full bucket key even for an empty bucket.
 - Sum `reserved + confirmed + unknown` units against configured zero-spend limits. If capacity is exhausted or unverifiable, defer (`retry_wait`) without calling a paid fallback.
 
 ### Automatic Checks, Rights & Disclosure Evidence
@@ -447,13 +451,13 @@ PostgreSQL `MATCH SIMPLE` semantics automatically allow nullable optional refere
 
 ### Publishing, Retries & Ambiguous Platform Responses
 - When a video passes checks, insert **all** required active destinations for the channel (YouTube + Facebook at launch) into `publications` in a single transaction, freezing the destination set. Reject an incomplete/empty destination set rather than silently dropping a disconnected account.
-- Re-verify `channels.status = 'active'` and media file checksums before dispatching.
+- Before every initial dispatch and retry, require an active channel, `channel_settings.auto_publish = true`, an active destination, passed checks and matching media checksums. If any gate fails, hold the original row without uploading. When paused, allow read-only reconciliation of prior sends.
 - Known transient errors move only the failing destination to `retry_wait` with capped backoff, reusing the same `publications` row and appending a `publication_attempts` row.
 - Timeouts or lost connections after sending an upload request move that destination to `uncertain` (never blind re-upload, because local uniqueness cannot stop duplicate remote posts). A `reconcile_publication` job checks `remote_receipt` / platform state first; if still unverifiable, hold the destination and alert the operator via `audit_logs`.
 
 ### Media Retention & Cleanup
-- Snapshot `channel_settings.retention_hours` onto `videos.retention_hours` when the video is selected.
-- Set `videos.cleanup_after = MAX(publications.published_at) + retention_hours` **only when every row in the frozen destination set has `status = 'published'`**.
+- Initialize the required `videos.retention_hours` at insert, before rendering. Refresh it from channel settings at selection and keep it fixed after that.
+- Set `videos.cleanup_after = MAX(publications.published_at) + make_interval(hours => videos.retention_hours)` **only when every row in the frozen destination set has `status = 'published'`**.
 - Re-check under row lock before deleting files, confirming no active job needs them. Mark `media_assets.deleted_at` and `videos.cleaned_at` while preserving checksums, checks, provenance, and analytics permanently.
 - Monitor disk space and pause new renders if failed/uncertain jobs accumulate; never delete unpublished files to reclaim space.
 
@@ -468,6 +472,9 @@ A technology topic is observed in `trends`, becomes an original English `content
 | YouTube confirms at `18:00`; Facebook fails then confirms at `21:00` same day | Only Facebook retries (new `publication_attempts` row on the same `publications` row). Earliest `videos.cleanup_after` is `21:00` the next day (`24h` retention). |
 | Worker loses connection after upload request | Affected destination moves to `uncertain`. No blind re-upload; no `cleanup_after` scheduled until reconciled. |
 | A TwistLoop video targets a future comedy `social_account` | Composite FK `publications(channel_id, social_account_id) → social_accounts(channel_id, id)` rejects the insert in PostgreSQL. |
+| A Facebook upload attempt references the job attempt of a different publication, including YouTube for the same video | The composite FK rejects the mismatch. A missing optional job attempt is permitted. |
+| Rendering starts before a video is selected | Inserting the video succeeds with the initial retention value. Selection freezes the final duration. |
+| Automatic publishing is switched off while a retry is pending | No new send occurs. The publication, media and prior receipts are preserved. |
 | Paid fallback offered or media source has unclear usage rights | Zero paid request executed; job is deferred (`retry_wait`) or video is `blocked` (`rights_status != 'verified'`). |
 | Admin pauses TwistLoop (`channels.status = 'paused'`) | No new dispatches occur for TwistLoop; other future channels continue under their own settings and schedules. |
 
