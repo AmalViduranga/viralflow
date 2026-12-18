@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from app.auth.passwords import (
     ARGON2_DEFAULT_HASH_LEN,
     ARGON2_DEFAULT_SALT_LEN,
+    Argon2ResourceGuard,
     PasswordHasherConfig,
     PasswordHashingConcurrencyError,
     PasswordHashingError,
@@ -361,3 +362,301 @@ def test_hash_latency_smoke_completes_cleanly() -> None:
     elapsed = time.perf_counter() - start
     assert service.verify_password(SYNTHETIC_PASSPHRASE, encoded) is True
     assert elapsed < 10.0
+
+
+def test_multiple_service_instances_share_process_wide_concurrency_limit() -> None:
+    """Independently created production services share one process-wide concurrency guard."""
+    cfg = PasswordHasherConfig(max_concurrency=2, acquire_timeout_seconds=0.05)
+    service_a = PasswordHashingService(cfg)
+    service_b = PasswordHashingService(cfg)
+    valid_hash = (
+        "$argon2id$v=19$m=19456,t=2,p=1$"
+        "AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    )
+
+    active = 0
+    peak_active = 0
+    lock = threading.Lock()
+    two_entered = threading.Event()
+    release_gate = threading.Event()
+
+    def slow_hash(_self: PasswordHasher, _password: str) -> str:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            if active == 2:
+                two_entered.set()
+        release_gate.wait(timeout=2.0)
+        with lock:
+            active -= 1
+        return valid_hash
+
+    def slow_verify(_self: PasswordHasher, _encoded: str, _password: str) -> bool:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            if active == 2:
+                two_entered.set()
+        release_gate.wait(timeout=2.0)
+        with lock:
+            active -= 1
+        return True
+
+    with (
+        patch.object(PasswordHasher, "hash", autospec=True, side_effect=slow_hash),
+        patch.object(PasswordHasher, "verify", autospec=True, side_effect=slow_verify),
+    ):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_hash = executor.submit(service_a.hash_password, SYNTHETIC_PASSPHRASE)
+            f_verify = executor.submit(
+                service_b.verify_password, SYNTHETIC_PASSPHRASE, valid_hash
+            )
+            assert two_entered.wait(timeout=2.0)
+
+            with pytest.raises(PasswordHashingConcurrencyError):
+                service_b.verify_dummy(SYNTHETIC_PASSPHRASE)
+
+            release_gate.set()
+            assert f_hash.result(timeout=2.0) == valid_hash
+            assert f_verify.result(timeout=2.0) is True
+
+    assert peak_active == 2
+
+
+def test_conflicting_process_wide_guard_configuration_raises_error() -> None:
+    """Creating a second production service with conflicting process guard limits fails fast."""
+    PasswordHashingService(PasswordHasherConfig(max_concurrency=2))
+    with pytest.raises(ValueError, match="already configured"):
+        PasswordHashingService(PasswordHasherConfig(max_concurrency=4))
+
+
+def test_concurrent_verification_enforces_aggregate_256mib_memory_ceiling() -> None:
+    """Concurrent verifications of high-memory historical hashes cannot exceed 256 MiB."""
+    service = PasswordHashingService(
+        PasswordHasherConfig(
+            memory_cost_kib=19456,
+            max_concurrency=4,
+            acquire_timeout_seconds=0.05,
+        )
+    )
+    # Valid 128 MiB historical Argon2id PHC header (mocked verify allocates 0 RAM).
+    historical_128mib_hash = (
+        "$argon2id$v=19$m=131072,t=2,p=1$"
+        "AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    )
+
+    active = 0
+    peak_active = 0
+    lock = threading.Lock()
+    two_entered = threading.Event()
+    release_gate = threading.Event()
+
+    def slow_verify(_self: PasswordHasher, _encoded: str, _password: str) -> bool:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            if active == 2:
+                two_entered.set()
+        release_gate.wait(timeout=2.0)
+        with lock:
+            active -= 1
+        return True
+
+    with patch.object(PasswordHasher, "verify", autospec=True, side_effect=slow_verify):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(
+                service.verify_password, SYNTHETIC_PASSPHRASE, historical_128mib_hash
+            )
+            f2 = executor.submit(
+                service.verify_password, SYNTHETIC_PASSPHRASE, historical_128mib_hash
+            )
+            assert two_entered.wait(timeout=2.0)
+
+            # 2 * 128 MiB = 256 MiB ceiling reached even though 2 of 4 slots are unused.
+            with pytest.raises(PasswordHashingConcurrencyError):
+                service.verify_password(SYNTHETIC_PASSPHRASE, historical_128mib_hash)
+
+            release_gate.set()
+            assert f1.result(timeout=2.0) is True
+            assert f2.result(timeout=2.0) is True
+
+    assert peak_active == 2
+
+
+@pytest.mark.parametrize(
+    "unreasonable_hash",
+    [
+        # Obsolete Argon2 version (v=16 instead of v=19).
+        "$argon2id$v=16$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        # Memory below RFC 9106 minimum (8 * p).
+        "$argon2id$v=19$m=4,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        # Memory above per-hash ceiling (2 GiB).
+        "$argon2id$v=19$m=2097152,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        # Excessive time cost.
+        "$argon2id$v=19$m=19456,t=99,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        # Excessive parallelism.
+        "$argon2id$v=19$m=19456,t=2,p=8$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    ],
+)
+def test_unreasonable_encoded_hash_parameters_rejected_without_native_verify(
+    unreasonable_hash: str,
+) -> None:
+    """Unreasonable PHC parameters are rejected safely in verify_password and needs_rehash."""
+    service = PasswordHashingService()
+    with patch.object(
+        PasswordHasher,
+        "verify",
+        autospec=True,
+        side_effect=AssertionError("native verify must not be called"),
+    ):
+        assert service.verify_password(SYNTHETIC_PASSPHRASE, unreasonable_hash) is False
+        assert service.needs_rehash(unreasonable_hash) is False
+
+
+def test_injected_resource_guard_isolates_tests_and_enforces_memory_and_release() -> None:
+    """Injected Argon2ResourceGuard isolates tests from process guard and releases cleanly."""
+    # Initialize default process guard with max_concurrency=2 first.
+    process_service = PasswordHashingService()
+    assert process_service.resource_guard.max_concurrency == 2
+
+    # Injecting an isolated guard with different limits does not conflict with process guard.
+    isolated_guard = Argon2ResourceGuard(
+        max_concurrency=2,
+        max_total_memory_kib=65536,  # 64 MiB cap
+    )
+    isolated_service = PasswordHashingService(
+        PasswordHasherConfig(
+            memory_cost_kib=19456,
+            max_concurrency=2,
+            acquire_timeout_seconds=0.05,
+        ),
+        resource_guard=isolated_guard,
+    )
+    assert isolated_service.resource_guard is isolated_guard
+    assert isolated_service.resource_guard is not process_service.resource_guard
+
+    # A 96 MiB hash exceeds this isolated guard's 64 MiB ceiling and is rejected safely.
+    over_isolated_cap = (
+        "$argon2id$v=19$m=98304,t=2,p=1$"
+        "AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    )
+    with patch.object(
+        PasswordHasher,
+        "verify",
+        autospec=True,
+        side_effect=AssertionError("native verify must not run over guard ceiling"),
+    ):
+        assert isolated_service.verify_password(SYNTHETIC_PASSPHRASE, over_isolated_cap) is False
+
+    # Exception during hash releases both operation slot and reserved memory back to 0.
+    with patch.object(PasswordHasher, "hash", side_effect=HashingError("synthetic")):
+        with pytest.raises(PasswordHashingError):
+            isolated_service.hash_password(SYNTHETIC_PASSPHRASE)
+
+    assert isolated_guard.active_operations == 0
+    assert isolated_guard.active_memory_kib == 0
+
+
+def test_safe_config_changes_preserve_historical_hash_verification_and_rehash() -> None:
+    """Upgrading or safely lowering Argon2id config never locks out valid historical hashes."""
+    guard = Argon2ResourceGuard(max_concurrency=2)
+    higher_mem_service = PasswordHashingService(
+        PasswordHasherConfig(memory_cost_kib=47104, time_cost=1, parallelism=1),
+        resource_guard=guard,
+    )
+    baseline_service = PasswordHashingService(
+        PasswordHasherConfig(memory_cost_kib=19456, time_cost=2, parallelism=1),
+        resource_guard=guard,
+    )
+
+    hash_46mib = higher_mem_service.hash_password(SYNTHETIC_PASSPHRASE)
+    hash_19mib = baseline_service.hash_password(SYNTHETIC_PASSPHRASE)
+
+    # Downgrade scenario: baseline (19 MiB) verifies 46 MiB hash and flags rehash.
+    assert baseline_service.verify_password(SYNTHETIC_PASSPHRASE, hash_46mib) is True
+    assert baseline_service.needs_rehash(hash_46mib) is True
+
+    # Upgrade scenario: 46 MiB config verifies 19 MiB hash and flags rehash.
+    assert higher_mem_service.verify_password(SYNTHETIC_PASSPHRASE, hash_19mib) is True
+    assert higher_mem_service.needs_rehash(hash_19mib) is True
+
+
+def test_dummy_hash_initialization_respects_shared_guard_and_recovers_after_timeout() -> None:
+    """Dummy hash lazy initialization uses the shared guard without corrupting state on timeout."""
+    guard = Argon2ResourceGuard(max_concurrency=1)
+    holder = PasswordHashingService(
+        PasswordHasherConfig(max_concurrency=1, acquire_timeout_seconds=0.05),
+        resource_guard=guard,
+    )
+    dummy_caller = PasswordHashingService(
+        PasswordHasherConfig(max_concurrency=1, acquire_timeout_seconds=0.05),
+        resource_guard=guard,
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    valid_hash = (
+        "$argon2id$v=19$m=19456,t=2,p=1$"
+        "AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    )
+
+    def blocking_hash(_self: PasswordHasher, _password: str) -> str:
+        entered.set()
+        release.wait(timeout=2.0)
+        return valid_hash
+
+    with patch.object(PasswordHasher, "hash", autospec=True, side_effect=blocking_hash):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(holder.hash_password, SYNTHETIC_PASSPHRASE)
+            assert entered.wait(timeout=2.0)
+
+            with pytest.raises(PasswordHashingConcurrencyError):
+                dummy_caller.verify_dummy(SYNTHETIC_PASSPHRASE)
+
+            assert dummy_caller._dummy_hash is None
+            release.set()
+            assert fut.result(timeout=2.0) == valid_hash
+
+    # Once the permit is released, dummy initialization and verification succeed cleanly.
+    assert dummy_caller.verify_dummy(SYNTHETIC_PASSPHRASE) is False
+    assert dummy_caller._dummy_hash is not None
+    assert guard.active_operations == 0
+    assert guard.active_memory_kib == 0
+
+
+def test_async_wrappers_share_process_wide_guard_across_instances() -> None:
+    """Async hash/verify/dummy methods across instances share the process-wide guard."""
+    cfg = PasswordHasherConfig(max_concurrency=1, acquire_timeout_seconds=0.05)
+    service_a = PasswordHashingService(cfg)
+    service_b = PasswordHashingService(cfg)
+    valid_hash = (
+        "$argon2id$v=19$m=19456,t=2,p=1$"
+        "AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_verify(_self: PasswordHasher, _encoded: str, _password: str) -> bool:
+        entered.set()
+        release.wait(timeout=2.0)
+        return True
+
+    async def scenario() -> None:
+        with patch.object(PasswordHasher, "verify", autospec=True, side_effect=slow_verify):
+            task = asyncio.create_task(
+                service_a.verify_password_async(SYNTHETIC_PASSPHRASE, valid_hash)
+            )
+            await asyncio.to_thread(entered.wait, 2.0)
+            with pytest.raises(PasswordHashingConcurrencyError):
+                await service_b.hash_password_async(SYNTHETIC_PASSPHRASE)
+            release.set()
+            assert await task is True
+
+    asyncio.run(scenario())
+    assert service_a.resource_guard is service_b.resource_guard
+    assert service_a.resource_guard.active_operations == 0
+    assert service_a.resource_guard.active_memory_kib == 0

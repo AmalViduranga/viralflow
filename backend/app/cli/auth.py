@@ -78,14 +78,13 @@ class _AuthArgumentParser(argparse.ArgumentParser):
             target.write(message)
 
     def error(self, message: str) -> None:
-        """Report argument errors without echoing potentially sensitive argument values."""
-        if "unrecognized arguments" in message:
-            self._stderr.write(
-                "Invalid CLI arguments. Do not pass credentials on the command line; "
-                "use 'bootstrap-admin' or 'reset-password' with interactive prompts.\n"
-            )
-        else:
-            self._stderr.write(f"Invalid CLI arguments: {message}\n")
+        """Report argument errors using static text so supplied values are never echoed."""
+        del message
+        self._stderr.write(
+            "Invalid CLI arguments. Usage: python -m app.cli.auth "
+            "{bootstrap-admin|reset-password}. Do not pass credentials on the "
+            "command line; use interactive hidden prompts.\n"
+        )
         raise SystemExit(2)
 
 
@@ -243,8 +242,14 @@ def _handle_bootstrap_admin(
         except KeyboardInterrupt:
             print("Administrator bootstrap cancelled.", file=stderr)
             return 1
-        except (AuthValidationError, HiddenInputUnavailableError, ValueError) as exc:
+        except (AuthValidationError, HiddenInputUnavailableError) as exc:
             print(f"Administrator bootstrap failed: {exc}", file=stderr)
+            return 1
+        except ValueError:
+            print(
+                "Administrator bootstrap failed: invalid configuration or input.",
+                file=stderr,
+            )
             return 1
 
         try:
@@ -310,8 +315,14 @@ def _handle_reset_password(
         except KeyboardInterrupt:
             print("Administrator password reset cancelled.", file=stderr)
             return 1
-        except (AuthValidationError, HiddenInputUnavailableError, ValueError) as exc:
+        except (AuthValidationError, HiddenInputUnavailableError) as exc:
             print(f"Administrator password reset failed: {exc}", file=stderr)
+            return 1
+        except ValueError:
+            print(
+                "Administrator password reset failed: invalid configuration or input.",
+                file=stderr,
+            )
             return 1
 
         try:

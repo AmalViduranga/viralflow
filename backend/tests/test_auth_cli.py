@@ -775,3 +775,243 @@ def test_cli_handles_getpass_os_and_eof_errors_safely(
     assert "Unable to read hidden password input" in err.getvalue()
     session.execute.assert_not_called()
     assert fake_manager.disposed is True
+
+
+# ---------------------------------------------------------------------------
+# VF-011.1 regression tests: CLI redaction & strict DB conflict classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "secret_marker"),
+    [
+        (["SYNTH_SECRET_ONLY_ARG_101"], "SYNTH_SECRET_ONLY_ARG_101"),
+        (["SYNTH_SECRET_SUBCMD_102", "extra"], "SYNTH_SECRET_SUBCMD_102"),
+        (["--SYNTH_SECRET_FLAG_103"], "SYNTH_SECRET_FLAG_103"),
+        (["bootstrap-admin", "--token=SYNTH_SECRET_VAL_104"], "SYNTH_SECRET_VAL_104"),
+        (["reset-password", "SYNTH_SECRET_POS_105"], "SYNTH_SECRET_POS_105"),
+        (["reset-password", "--opt=SYNTH_SECRET_OPT_106"], "SYNTH_SECRET_OPT_106"),
+    ],
+)
+def test_cli_invalid_arguments_produce_static_sanitized_errors_without_echoing_input(
+    argv: list[str],
+    secret_marker: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """All invalid CLI arguments exit 2 with static messages and never echo supplied tokens."""
+    out = io.StringIO()
+    err = io.StringIO()
+
+    with caplog.at_level(logging.DEBUG):
+        rc = run_auth_cli(
+            argv,
+            settings=_make_settings(),
+            stdout=out,
+            stderr=err,
+        )
+
+    combined = out.getvalue() + err.getvalue() + caplog.text
+    assert rc == 2
+    assert secret_marker not in combined
+    assert err.getvalue().strip() != ""
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["bootstrap-admin", "--help"],
+        ["reset-password", "--help"],
+    ],
+)
+def test_cli_help_remains_available_with_zero_exit_code(argv: list[str]) -> None:
+    """Legitimate --help output stays intact on stdout with exit code 0."""
+    out = io.StringIO()
+    err = io.StringIO()
+
+    rc = run_auth_cli(argv, settings=_make_settings(), stdout=out, stderr=err)
+
+    assert rc == 0
+    assert "usage:" in out.getvalue().lower()
+    assert err.getvalue() == ""
+
+
+@pytest.mark.parametrize("command", ["bootstrap-admin", "reset-password"])
+def test_cli_unexpected_value_error_does_not_leak_raw_exception_text(
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unexpected ValueError during setup must not echo raw exception text to stderr."""
+    secret_marker = "SYNTH_RAW_VALUE_ERROR_SECRET_777"
+    session = MagicMock(spec=Session)
+    fake_manager = _FakeDatabaseManager(session)
+
+    def explode(*_args: object, **_kwargs: object) -> PasswordHashingService:
+        raise ValueError(f"unexpected config detail: {secret_marker}")
+
+    monkeypatch.setattr("app.cli.auth.PasswordHashingService.from_settings", explode)
+    prompts = iter([SYNTHETIC_PASSWORD, SYNTHETIC_PASSWORD])
+    out = io.StringIO()
+    err = io.StringIO()
+
+    with caplog.at_level(logging.DEBUG):
+        rc = run_auth_cli(
+            [command],
+            settings=_make_settings(),
+            input_fn=lambda _: SYNTHETIC_EMAIL,
+            getpass_fn=lambda _: next(prompts),
+            stdin_isatty_fn=lambda: True,
+            db_manager_factory=lambda _: fake_manager,  # type: ignore[arg-type]
+            stdout=out,
+            stderr=err,
+        )
+
+    combined = out.getvalue() + err.getvalue() + caplog.text
+    assert rc == 1
+    assert secret_marker not in combined
+    assert fake_manager.disposed is True
+
+
+def test_bootstrap_admin_handles_email_uniqueness_conflict_with_sqlstate_23505() -> None:
+    """SQLSTATE 23505 with ux_users_email_lower maps to AdminAlreadyExistsError."""
+    session = MagicMock(spec=Session)
+    existing_result = MagicMock()
+    existing_result.scalar_one_or_none.return_value = None
+    session.execute.return_value = existing_result
+    session.flush.side_effect = IntegrityError(
+        "INSERT INTO users ...",
+        {},
+        _FakePsycopgUniqueViolation("ux_users_email_lower", sqlstate="23505"),
+    )
+
+    with pytest.raises(AdminAlreadyExistsError, match="already exists"):
+        bootstrap_admin(
+            session,
+            email=SYNTHETIC_EMAIL,
+            password=SYNTHETIC_PASSWORD,
+            password_hasher=PasswordHashingService(),
+        )
+
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
+
+
+class _FakeDbOrigError(Exception):
+    """Flexible synthetic DB-API error for strict conflict classification tests."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlstate: str | None = None,
+        constraint_name: str | None = None,
+        include_diag: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        if include_diag:
+            self.diag = type("Diag", (), {"constraint_name": constraint_name})()
+
+
+@pytest.mark.parametrize(
+    "orig_error",
+    [
+        # Unrelated unique constraint with SQLSTATE 23505.
+        _FakeDbOrigError(
+            'duplicate key value violates unique constraint "uq_channels_slug"',
+            sqlstate="23505",
+            constraint_name="uq_channels_slug",
+        ),
+        # SQLSTATE 23505 with missing constraint metadata.
+        _FakeDbOrigError(
+            "duplicate key value violates unique constraint",
+            sqlstate="23505",
+            include_diag=False,
+        ),
+        # Recognized constraint name paired with non-23505 SQLSTATE.
+        _FakeDbOrigError(
+            "check violation referencing ux_users_single_admin",
+            sqlstate="23514",
+            constraint_name="ux_users_single_admin",
+        ),
+        # Misleading error message text without valid SQLSTATE + constraint diagnostics.
+        _FakeDbOrigError(
+            'duplicate key value violates unique constraint "ux_users_single_admin" on users',
+            sqlstate="23502",
+            constraint_name=None,
+        ),
+        # Misleading error message text with no SQLSTATE at all.
+        _FakeDbOrigError(
+            'unique constraint "ux_users_email_lower" failed on users table',
+            sqlstate=None,
+            include_diag=False,
+        ),
+    ],
+)
+def test_bootstrap_admin_does_not_misclassify_non_admin_integrity_errors(
+    orig_error: Exception,
+) -> None:
+    """Only SQLSTATE 23505 + recognized admin constraint classifies as AdminAlreadyExistsError."""
+    session = MagicMock(spec=Session)
+    existing_result = MagicMock()
+    existing_result.scalar_one_or_none.return_value = None
+    session.execute.return_value = existing_result
+    session.flush.side_effect = IntegrityError("INSERT INTO users ...", {}, orig_error)
+
+    with pytest.raises(IntegrityError):
+        bootstrap_admin(
+            session,
+            email=SYNTHETIC_EMAIL,
+            password=SYNTHETIC_PASSWORD,
+            password_hasher=PasswordHashingService(),
+        )
+
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
+
+
+def test_cli_bootstrap_admin_sanitizes_unclassified_integrity_error_and_rolls_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unclassified IntegrityError falls back to generic sanitized DB failure with rollback."""
+    session = MagicMock(spec=Session)
+    existing_result = MagicMock()
+    existing_result.scalar_one_or_none.return_value = None
+    session.execute.return_value = existing_result
+    session.flush.side_effect = IntegrityError(
+        "INSERT INTO users ...",
+        {},
+        _FakeDbOrigError(
+            "duplicate key on db.example.invalid FAKE_DB_LEAK_888",
+            sqlstate="23505",
+            include_diag=False,
+        ),
+    )
+    fake_manager = _FakeDatabaseManager(session)
+    prompts = iter([SYNTHETIC_PASSWORD, SYNTHETIC_PASSWORD])
+    out = io.StringIO()
+    err = io.StringIO()
+
+    with caplog.at_level(logging.DEBUG):
+        rc = run_auth_cli(
+            ["bootstrap-admin"],
+            settings=_make_settings(),
+            input_fn=lambda _: SYNTHETIC_EMAIL,
+            getpass_fn=lambda _: next(prompts),
+            stdin_isatty_fn=lambda: True,
+            db_manager_factory=lambda _: fake_manager,  # type: ignore[arg-type]
+            stdout=out,
+            stderr=err,
+        )
+
+    combined = out.getvalue() + err.getvalue() + caplog.text
+    assert rc == 1
+    assert "IntegrityError" in err.getvalue()
+    assert "already exists" not in err.getvalue()
+    assert "FAKE_DB_LEAK_888" not in combined
+    assert "db.example.invalid" not in combined
+    assert SYNTHETIC_PASSWORD not in combined
+    session.rollback.assert_called()
+    assert fake_manager.session_closed is True
+    assert fake_manager.disposed is True

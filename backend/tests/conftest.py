@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from app.auth.passwords import reset_process_argon2_guard
 from app.core.config import get_settings
 
 CONFIG_ENV_VARS: tuple[str, ...] = (
@@ -79,5 +80,7 @@ def isolate_test_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     for name in CONFIG_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
+    reset_process_argon2_guard()
     yield
     get_settings.cache_clear()
+    reset_process_argon2_guard()

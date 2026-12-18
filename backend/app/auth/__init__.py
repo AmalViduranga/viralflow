@@ -15,10 +15,13 @@ from app.auth.passwords import (
     ARGON2_DEFAULT_ACQUIRE_TIMEOUT_SECONDS,
     ARGON2_DEFAULT_HASH_LEN,
     ARGON2_DEFAULT_SALT_LEN,
+    Argon2ResourceGuard,
     PasswordHasherConfig,
     PasswordHashingConcurrencyError,
     PasswordHashingError,
     PasswordHashingService,
+    get_process_argon2_guard,
+    reset_process_argon2_guard,
 )
 from app.auth.validation import (
     PASSWORD_MAX_LENGTH,
@@ -40,6 +43,7 @@ __all__ = [
     "AdminAlreadyExistsError",
     "AdminLifecycleError",
     "AdminNotFoundError",
+    "Argon2ResourceGuard",
     "AuthValidationError",
     "BootstrapAdminResult",
     "EmailValidationError",
@@ -52,8 +56,10 @@ __all__ = [
     "PasswordResetResult",
     "PasswordValidationError",
     "bootstrap_admin",
+    "get_process_argon2_guard",
     "normalize_and_validate_email",
     "reset_admin_password",
+    "reset_process_argon2_guard",
     "validate_password",
     "validate_password_confirmation",
 ]

@@ -56,28 +56,29 @@ class PasswordResetResult:
 
 
 def _is_single_admin_conflict(exc: IntegrityError) -> bool:
-    """Identify PostgreSQL/unique-index conflicts enforcing single-admin uniqueness."""
+    """Identify PostgreSQL SQLSTATE 23505 conflicts on administrator unique indexes.
+
+    Requires structured DB-API diagnostics: ``sqlstate`` (or ``pgcode``) must be
+    ``"23505"`` AND ``diag.constraint_name`` must match one of the recognized
+    administrator uniqueness indexes (``ux_users_single_admin`` or
+    ``ux_users_email_lower``). Broad string matching against raw exception
+    messages is intentionally avoided so unrelated or unattributed database
+    errors follow the generic sanitized failure path.
+    """
     orig = exc.orig
     if orig is None:
         return False
 
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+
     diag = getattr(orig, "diag", None)
     constraint_name = getattr(diag, "constraint_name", None)
-    if constraint_name in _SINGLE_ADMIN_CONSTRAINTS:
-        return True
-
-    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-    if sqlstate == "23505" and (
-        constraint_name is None or constraint_name in _SINGLE_ADMIN_CONSTRAINTS
-    ):
-        return True
-
-    rendered = str(orig).lower()
-    if any(name in rendered for name in _SINGLE_ADMIN_CONSTRAINTS):
-        return True
-    if "unique constraint" in rendered and "users" in rendered:
-        return True
-    return False
+    return (
+        isinstance(constraint_name, str)
+        and constraint_name in _SINGLE_ADMIN_CONSTRAINTS
+    )
 
 
 def bootstrap_admin(

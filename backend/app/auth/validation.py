@@ -272,13 +272,14 @@ def _is_known_weak_password(password: str, normalized_email: str | None = None) 
 
 
 def validate_password(password: str, *, email: str | None = None) -> None:
-    """Validate a password against ViralFlow's NIST SP 800-63B / OWASP policy.
+    """Validate a password against ViralFlow's approved administrator password policy.
 
-    Rules enforced without trimming, truncating, or transforming input:
-    - Non-empty and not whitespace-only
-    - Between 14 and 128 Unicode characters inclusive
-    - Full Unicode and spaces supported (no arbitrary character-class quotas)
-    - Rejects common/weak passwords, simple sequences/repetitions, and email reuse
+    Aligned with NIST SP 800-63B-4 principles (full Unicode/space support, no
+    arbitrary composition rules, no silent truncation/trimming, offline
+    breached/context-word rejection) while applying ViralFlow's stricter
+    project-specific 14–128 character length range (NIST SP 800-63B-4 requires
+    at least 8 characters for MFA-protected accounts and 15 for single-factor
+    accounts, with a maximum of at least 64 characters).
 
     Raises ``PasswordValidationError`` with a sanitized message that never
     contains the submitted password.
