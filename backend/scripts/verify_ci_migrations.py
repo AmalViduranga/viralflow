@@ -1,0 +1,1161 @@
+"""Isolated GitHub Actions PostgreSQL 17 migration and constraint verifier.
+
+This module lives outside default pytest discovery and runs exclusively inside
+GitHub Actions against a fresh, disposable PostgreSQL 17 service container.
+It refuses to run locally, never accepts an arbitrary DATABASE_URL, never reads
+backend/.env, and fails immediately on any unsafe target or schema mismatch.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+import psycopg
+from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import NullPool
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+EXPECTED_REVISION = "c6706b1eb6ae"
+CI_PG_HOST = "127.0.0.1"
+CI_PG_USER = "viralflow_ci_test"
+CI_PG_DATABASE = "viralflow_ci_test"
+CI_PG_SCHEMA = "public"
+EXPECTED_PG_MAJOR = 17
+
+EXPECTED_APP_TABLES: tuple[str, ...] = (
+    "users",
+    "channels",
+    "channel_settings",
+    "social_accounts",
+)
+EXPECTED_UPGRADED_TABLES: frozenset[str] = frozenset(
+    (*EXPECTED_APP_TABLES, "alembic_version")
+)
+
+# Expected column definitions: (column_name, pg_type, nullable, normalized_default)
+EXPECTED_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+    "users": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("email", "text", False, None),
+        ("password_hash", "text", False, None),
+        ("is_active", "boolean", False, "true"),
+        ("last_login_at", "timestamp with time zone", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "channels": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("owner_id", "uuid", False, None),
+        ("slug", "text", False, None),
+        ("display_name", "text", False, None),
+        ("status", "text", False, "'draft'"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "channel_settings": [
+        ("channel_id", "uuid", False, None),
+        ("language", "text", False, "'en'"),
+        ("timezone", "text", False, "'Asia/Colombo'"),
+        ("categories", "text[]", False, None),
+        ("daily_target", "integer", False, "2"),
+        ("time_windows", "jsonb", False, None),
+        ("retention_hours", "integer", False, "24"),
+        ("auto_publish", "boolean", False, "true"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "social_accounts": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("channel_id", "uuid", False, None),
+        ("platform", "text", False, None),
+        ("external_account_id", "text", False, None),
+        ("display_name", "text", False, None),
+        ("credential_ref", "text", False, None),
+        ("token_expires_at", "timestamp with time zone", True, None),
+        ("status", "text", False, "'active'"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+}
+
+EXPECTED_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+    "users": {
+        "pk_users": {"type": "p", "columns": ["id"]},
+    },
+    "channels": {
+        "pk_channels": {"type": "p", "columns": ["id"]},
+        "fk_channels_owner_id_users": {
+            "type": "f",
+            "columns": ["owner_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "uq_channels_slug": {"type": "u", "columns": ["slug"]},
+        "ck_channels_status": {
+            "type": "c",
+            "tokens": ("status", "'draft'", "'active'", "'paused'", "'archived'"),
+        },
+    },
+    "channel_settings": {
+        "pk_channel_settings": {"type": "p", "columns": ["channel_id"]},
+        "fk_channel_settings_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "ck_channel_settings_daily_target_positive": {
+            "type": "c",
+            "tokens": ("daily_target", "> 0"),
+        },
+        "ck_channel_settings_retention_hours_non_negative": {
+            "type": "c",
+            "tokens": ("retention_hours", ">= 0"),
+        },
+        "ck_channel_settings_categories_non_empty": {
+            "type": "c",
+            "tokens": ("cardinality(categories)", "> 0"),
+        },
+    },
+    "social_accounts": {
+        "pk_social_accounts": {"type": "p", "columns": ["id"]},
+        "fk_social_accounts_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "uq_social_accounts_platform_external_account_id": {
+            "type": "u",
+            "columns": ["platform", "external_account_id"],
+        },
+        "uq_social_accounts_channel_id_id": {
+            "type": "u",
+            "columns": ["channel_id", "id"],
+        },
+        "ck_social_accounts_platform": {
+            "type": "c",
+            "tokens": ("platform", "'youtube'", "'facebook'"),
+        },
+        "ck_social_accounts_status": {
+            "type": "c",
+            "tokens": (
+                "status",
+                "'active'",
+                "'disconnected'",
+                "'revoked'",
+                "'disabled'",
+            ),
+        },
+    },
+}
+
+EXPECTED_BACKING_INDEXES: frozenset[str] = frozenset(
+    {
+        "pk_users",
+        "pk_channels",
+        "uq_channels_slug",
+        "pk_channel_settings",
+        "pk_social_accounts",
+        "uq_social_accounts_platform_external_account_id",
+        "uq_social_accounts_channel_id_id",
+    }
+)
+
+EXPECTED_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+    "ux_users_email_lower": {
+        "table": "users",
+        "unique": True,
+        "expression_contains": "lower(email)",
+        "predicate": None,
+    },
+    "ix_channels_owner_id_status": {
+        "table": "channels",
+        "unique": False,
+        "columns": ["owner_id", "status"],
+        "predicate": None,
+    },
+    "ix_social_accounts_channel_id_status": {
+        "table": "social_accounts",
+        "unique": False,
+        "columns": ["channel_id", "status"],
+        "predicate": None,
+    },
+    "ux_social_accounts_channel_id_platform_active": {
+        "table": "social_accounts",
+        "unique": True,
+        "columns": ["channel_id", "platform"],
+        "predicate": "status = 'active'",
+    },
+}
+
+_SAFE_SUBPROCESS_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "PATHEXT",
+    "TMP",
+    "TEMP",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "PYTHONUTF8",
+    "VIRTUAL_ENV",
+)
+
+
+class SafetyGuardError(RuntimeError):
+    """Raised when CI environment guards or disposable target invariants fail."""
+
+
+class VerificationError(AssertionError):
+    """Raised when migration execution, catalog introspection, or checks fail."""
+
+
+def _normalize_pg_default(raw_default: str | None) -> str | None:
+    """Normalize PostgreSQL pg_get_expr default strings for deterministic comparison."""
+    if raw_default is None:
+        return None
+    normalized = raw_default.strip()
+    if normalized.endswith("::text"):
+        normalized = normalized[: -len("::text")]
+    return normalized
+
+
+def _normalize_pg_predicate(raw_predicate: str | None) -> str | None:
+    """Normalize PostgreSQL index predicate strings such as '(status = ''active''::text)'."""
+    if raw_predicate is None:
+        return None
+    normalized = raw_predicate.strip()
+    while normalized.startswith("(") and normalized.endswith(")"):
+        normalized = normalized[1:-1].strip()
+    normalized = normalized.replace("::text", "")
+    return normalized
+
+
+def build_ci_database_url(env: Mapping[str, str]) -> URL:
+    """Construct the fixed loopback disposable CI PostgreSQL URL from CI-only inputs.
+
+    Refuses execution unless GitHub Actions and explicit opt-in are set, rejects
+    any inherited DATABASE_URL, and validates the mapped loopback TCP port and
+    ephemeral CI password without printing credentials.
+    """
+    if env.get("GITHUB_ACTIONS") != "true":
+        raise SafetyGuardError(
+            "Refusing to run CI migration verification: GITHUB_ACTIONS must be 'true'."
+        )
+    if env.get("VIRALFLOW_ALLOW_CI_MIGRATION_TEST") != "1":
+        raise SafetyGuardError(
+            "Refusing to run CI migration verification: "
+            "VIRALFLOW_ALLOW_CI_MIGRATION_TEST must be '1'."
+        )
+    if env.get("DATABASE_URL", "").strip():
+        raise SafetyGuardError(
+            "Refusing to run CI migration verification: inherited DATABASE_URL "
+            "must not be set in the verifier environment."
+        )
+
+    raw_port = env.get("VIRALFLOW_CI_PG_PORT", "").strip()
+    if not re.fullmatch(r"[0-9]{1,5}", raw_port):
+        raise SafetyGuardError(
+            "VIRALFLOW_CI_PG_PORT must be set to a numeric TCP port (1-65535)."
+        )
+    port = int(raw_port)
+    if not (1 <= port <= 65535):
+        raise SafetyGuardError("VIRALFLOW_CI_PG_PORT must be between 1 and 65535.")
+
+    password = env.get("VIRALFLOW_CI_PG_PASSWORD", "")
+    if not password or password.strip() != password or any(ch.isspace() for ch in password):
+        raise SafetyGuardError(
+            "VIRALFLOW_CI_PG_PASSWORD must be set to a non-empty CI credential "
+            "without whitespace."
+        )
+
+    return URL.create(
+        drivername="postgresql+psycopg",
+        username=CI_PG_USER,
+        password=password,
+        host=CI_PG_HOST,
+        port=port,
+        database=CI_PG_DATABASE,
+    )
+
+
+def build_alembic_subprocess_env(
+    url: URL,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build an isolated subprocess environment passing the verified CI URL explicitly."""
+    source = os.environ if base_env is None else base_env
+    sub_env: dict[str, str] = {}
+    for key in _SAFE_SUBPROCESS_ENV_KEYS:
+        if key in source:
+            sub_env[key] = source[key]
+
+    sub_env.update(
+        {
+            "APP_ENV": "testing",
+            "DEBUG": "false",
+            "LOG_LEVEL": "INFO",
+            "API_DOCS_ENABLED": "false",
+            "DB_ECHO": "false",
+            "GEMINI_API_KEY": "",
+            "DATABASE_URL": url.render_as_string(hide_password=False),
+        }
+    )
+    return sub_env
+
+
+def verify_target_identity(
+    conn: Connection,
+    *,
+    require_empty_schema: bool,
+    allowed_tables: frozenset[str] | None = None,
+) -> None:
+    """Verify the connected server is the disposable PostgreSQL 17 CI target."""
+    row = conn.execute(
+        text(
+            "SELECT current_database(), current_user, "
+            "current_setting('server_version_num')::int, current_schema()"
+        )
+    ).one()
+    db_name, user_name, version_num, schema_name = row
+
+    if db_name != CI_PG_DATABASE:
+        raise SafetyGuardError(
+            f"Unexpected database target '{db_name}'; expected '{CI_PG_DATABASE}'."
+        )
+    if user_name != CI_PG_USER:
+        raise SafetyGuardError(
+            f"Unexpected database role '{user_name}'; expected '{CI_PG_USER}'."
+        )
+    major_version = int(version_num) // 10000
+    if major_version != EXPECTED_PG_MAJOR:
+        raise SafetyGuardError(
+            f"Unexpected PostgreSQL major version {major_version}; "
+            f"expected {EXPECTED_PG_MAJOR}."
+        )
+    if schema_name != CI_PG_SCHEMA:
+        raise SafetyGuardError(
+            f"Unexpected active schema '{schema_name}'; expected '{CI_PG_SCHEMA}'."
+        )
+
+    extra_schemas = [
+        r[0]
+        for r in conn.execute(
+            text(
+                "SELECT nspname FROM pg_namespace "
+                "WHERE nspname NOT LIKE 'pg_%' "
+                "AND nspname NOT IN ('information_schema', 'public') "
+                "ORDER BY nspname"
+            )
+        ).all()
+    ]
+    if extra_schemas:
+        raise SafetyGuardError(
+            f"Unexpected non-system schemas present: {extra_schemas}."
+        )
+
+    public_objects = [
+        (r[0], r[1])
+        for r in conn.execute(
+            text(
+                "SELECT c.relname, c.relkind "
+                "FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' "
+                "AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+                "ORDER BY c.relname"
+            )
+        ).all()
+    ]
+
+    if require_empty_schema:
+        if public_objects:
+            raise SafetyGuardError(
+                f"Expected clean empty 'public' schema before DDL, found: {public_objects}."
+            )
+        return
+
+    if allowed_tables is not None:
+        non_tables = [obj for obj in public_objects if obj[1] != "r"]
+        if non_tables:
+            raise SafetyGuardError(
+                f"Unexpected non-table objects in 'public' schema: {non_tables}."
+            )
+        actual_tables = {obj[0] for obj in public_objects}
+        if actual_tables != set(allowed_tables):
+            raise SafetyGuardError(
+                f"Unexpected table set in 'public' schema: {sorted(actual_tables)}; "
+                f"expected {sorted(allowed_tables)}."
+            )
+
+
+def _redact(text_value: str, secret: str) -> str:
+    """Redact the ephemeral CI password from any subprocess diagnostic output."""
+    if secret and secret in text_value:
+        return text_value.replace(secret, "***REDACTED***")
+    return text_value
+
+
+def run_alembic(
+    args: list[str],
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> str:
+    """Execute the real Alembic CLI as a subprocess using explicit CI settings."""
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND_DIR,
+        env=dict(alembic_env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    stdout = _redact(result.stdout, password_to_redact)
+    stderr = _redact(result.stderr, password_to_redact)
+    if result.returncode != 0:
+        raise VerificationError(
+            f"Command 'alembic {' '.join(args)}' failed with exit code "
+            f"{result.returncode}.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        )
+    return stdout
+
+
+def verify_upgraded_schema(conn: Connection) -> None:
+    """Introspect PostgreSQL system catalogs to verify tables, columns, constraints, and indexes."""
+    # 1. Verify alembic_version separately.
+    versions = [
+        r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version")).all()
+    ]
+    if versions != [EXPECTED_REVISION]:
+        raise VerificationError(
+            f"Expected alembic_version [{EXPECTED_REVISION!r}], got {versions!r}."
+        )
+
+    # 2. Verify exact application tables and alembic_version separately.
+    all_tables = {
+        r[0]
+        for r in conn.execute(
+            text(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = 'public' ORDER BY tablename"
+            )
+        ).all()
+    }
+    if "alembic_version" not in all_tables:
+        raise VerificationError("Missing alembic_version table in public schema.")
+    app_tables = all_tables - {"alembic_version"}
+    if app_tables != set(EXPECTED_APP_TABLES):
+        raise VerificationError(
+            f"Expected application tables {sorted(EXPECTED_APP_TABLES)}, "
+            f"got {sorted(app_tables)}."
+        )
+
+    # 3. Verify all 34 columns (order, PostgreSQL type, nullability, defaults).
+    total_columns = 0
+    for table_name in EXPECTED_APP_TABLES:
+        col_rows = conn.execute(
+            text(
+                "SELECT a.attname, "
+                "       format_type(a.atttypid, a.atttypmod) AS pg_type, "
+                "       NOT a.attnotnull AS is_nullable, "
+                "       pg_get_expr(ad.adbin, ad.adrelid) AS col_default "
+                "FROM pg_attribute a "
+                "JOIN pg_class c ON c.oid = a.attrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
+                "WHERE n.nspname = 'public' "
+                "  AND c.relname = :table_name "
+                "  AND a.attnum > 0 "
+                "  AND NOT a.attisdropped "
+                "ORDER BY a.attnum"
+            ),
+            {"table_name": table_name},
+        ).all()
+        actual_cols = [
+            (r[0], r[1], bool(r[2]), _normalize_pg_default(r[3])) for r in col_rows
+        ]
+        expected_cols = EXPECTED_COLUMNS[table_name]
+        if actual_cols != expected_cols:
+            raise VerificationError(
+                f"Column mismatch on '{table_name}'.\n"
+                f"Expected: {expected_cols}\nActual:   {actual_cols}"
+            )
+        total_columns += len(actual_cols)
+
+    if total_columns != 34:
+        raise VerificationError(f"Expected 34 columns total, got {total_columns}.")
+
+    # 4. Verify all 16 named constraints (PK, FK targets/order/RESTRICT, UNIQUE order, CHECKs).
+    total_constraints = 0
+    for table_name in EXPECTED_APP_TABLES:
+        con_rows = conn.execute(
+            text(
+                "SELECT c.conname, "
+                "       c.contype, "
+                "       c.confdeltype, "
+                "       ref_rel.relname AS ref_table, "
+                "       pg_get_constraintdef(c.oid) AS condef, "
+                "       COALESCE(("
+                "           SELECT array_agg(a.attname ORDER BY k.ord) "
+                "           FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) "
+                "           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum"
+                "       ), ARRAY[]::text[]) AS local_cols, "
+                "       COALESCE(("
+                "           SELECT array_agg(ra.attname ORDER BY rk.ord) "
+                "           FROM unnest(c.confkey) WITH ORDINALITY AS rk(attnum, ord) "
+                "           JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = rk.attnum"
+                "       ), ARRAY[]::text[]) AS ref_cols "
+                "FROM pg_constraint c "
+                "JOIN pg_class rel ON rel.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = rel.relnamespace "
+                "LEFT JOIN pg_class ref_rel ON ref_rel.oid = c.confrelid "
+                "WHERE n.nspname = 'public' "
+                "  AND rel.relname = :table_name "
+                "  AND c.contype IN ('p', 'f', 'u', 'c') "
+                "ORDER BY c.conname"
+            ),
+            {"table_name": table_name},
+        ).all()
+
+        actual_map = {
+            r[0]: {
+                "type": r[1],
+                "delete_rule": r[2],
+                "ref_table": r[3],
+                "condef": r[4],
+                "columns": list(r[5]),
+                "ref_columns": list(r[6]),
+            }
+            for r in con_rows
+        }
+        expected_map = EXPECTED_CONSTRAINTS[table_name]
+        if set(actual_map.keys()) != set(expected_map.keys()):
+            raise VerificationError(
+                f"Constraint set mismatch on '{table_name}'.\n"
+                f"Expected: {sorted(expected_map.keys())}\n"
+                f"Actual:   {sorted(actual_map.keys())}"
+            )
+
+        for con_name, expected_spec in expected_map.items():
+            actual = actual_map[con_name]
+            if actual["type"] != expected_spec["type"]:
+                raise VerificationError(
+                    f"Constraint '{con_name}' type mismatch: "
+                    f"expected {expected_spec['type']!r}, got {actual['type']!r}."
+                )
+            if "columns" in expected_spec and actual["columns"] != expected_spec["columns"]:
+                raise VerificationError(
+                    f"Constraint '{con_name}' column order mismatch: "
+                    f"expected {expected_spec['columns']}, got {actual['columns']}."
+                )
+            if expected_spec["type"] == "f":
+                if actual["ref_table"] != expected_spec["ref_table"]:
+                    raise VerificationError(
+                        f"FK '{con_name}' target table mismatch: "
+                        f"expected {expected_spec['ref_table']}, got {actual['ref_table']}."
+                    )
+                if actual["ref_columns"] != expected_spec["ref_columns"]:
+                    raise VerificationError(
+                        f"FK '{con_name}' target columns mismatch: "
+                        f"expected {expected_spec['ref_columns']}, got {actual['ref_columns']}."
+                    )
+                if actual["delete_rule"] != expected_spec["delete_rule"]:
+                    raise VerificationError(
+                        f"FK '{con_name}' delete rule mismatch: "
+                        f"expected 'r' (RESTRICT), got {actual['delete_rule']!r}."
+                    )
+            if expected_spec["type"] == "c":
+                condef = str(actual["condef"])
+                tokens = expected_spec["tokens"]
+                assert isinstance(tokens, tuple)
+                for token in tokens:
+                    if token not in condef:
+                        raise VerificationError(
+                            f"CHECK '{con_name}' missing token {token!r} in {condef!r}."
+                        )
+
+        total_constraints += len(actual_map)
+
+    if total_constraints != 16:
+        raise VerificationError(
+            f"Expected 16 named constraints total, got {total_constraints}."
+        )
+
+    # 5. Verify indexes: separate alembic_version, 7 PK/UNIQUE backing indexes, 4 explicit indexes.
+    idx_rows = conn.execute(
+        text(
+            "SELECT tbl.relname AS table_name, "
+            "       idx.relname AS index_name, "
+            "       i.indisunique, "
+            "       con.conname AS backing_constraint, "
+            "       pg_get_indexdef(i.indexrelid) AS indexdef, "
+            "       pg_get_expr(i.indpred, i.indrelid) AS predicate, "
+            "       COALESCE(("
+            "           SELECT array_agg(a.attname ORDER BY k.ord) "
+            "           FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) "
+            "           LEFT JOIN pg_attribute a "
+            "             ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+            "           WHERE k.ord <= i.indnkeyatts"
+            "       ), ARRAY[]::text[]) AS key_cols "
+            "FROM pg_index i "
+            "JOIN pg_class idx ON idx.oid = i.indexrelid "
+            "JOIN pg_class tbl ON tbl.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = tbl.relnamespace "
+            "LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid "
+            "WHERE n.nspname = 'public' "
+            "ORDER BY tbl.relname, idx.relname"
+        )
+    ).all()
+
+    alembic_version_indexes: list[str] = []
+    backing_indexes: set[str] = set()
+    explicit_indexes: dict[str, dict[str, object]] = {}
+
+    for tbl_name, idx_name, is_unique, backing_con, indexdef, pred, key_cols in idx_rows:
+        if tbl_name == "alembic_version":
+            alembic_version_indexes.append(idx_name)
+            continue
+        if backing_con is not None:
+            backing_indexes.add(idx_name)
+        else:
+            explicit_indexes[idx_name] = {
+                "table": tbl_name,
+                "unique": bool(is_unique),
+                "indexdef": indexdef,
+                "predicate": _normalize_pg_predicate(pred),
+                "columns": list(key_cols),
+            }
+
+    if alembic_version_indexes != ["alembic_version_pkc"]:
+        raise VerificationError(
+            f"Expected alembic_version index ['alembic_version_pkc'], "
+            f"got {alembic_version_indexes}."
+        )
+    if backing_indexes != EXPECTED_BACKING_INDEXES:
+        raise VerificationError(
+            f"PK/UNIQUE backing index mismatch.\n"
+            f"Expected: {sorted(EXPECTED_BACKING_INDEXES)}\n"
+            f"Actual:   {sorted(backing_indexes)}"
+        )
+    if set(explicit_indexes.keys()) != set(EXPECTED_EXPLICIT_INDEXES.keys()):
+        raise VerificationError(
+            f"Explicit index mismatch.\n"
+            f"Expected: {sorted(EXPECTED_EXPLICIT_INDEXES.keys())}\n"
+            f"Actual:   {sorted(explicit_indexes.keys())}"
+        )
+
+    for idx_name, spec in EXPECTED_EXPLICIT_INDEXES.items():
+        actual = explicit_indexes[idx_name]
+        if actual["table"] != spec["table"]:
+            raise VerificationError(
+                f"Index '{idx_name}' table mismatch: expected {spec['table']}, "
+                f"got {actual['table']}."
+            )
+        if actual["unique"] != spec["unique"]:
+            raise VerificationError(
+                f"Index '{idx_name}' uniqueness mismatch: expected {spec['unique']}, "
+                f"got {actual['unique']}."
+            )
+        if actual["predicate"] != spec["predicate"]:
+            raise VerificationError(
+                f"Index '{idx_name}' predicate mismatch: expected {spec['predicate']!r}, "
+                f"got {actual['predicate']!r}."
+            )
+        if "columns" in spec and actual["columns"] != spec["columns"]:
+            raise VerificationError(
+                f"Index '{idx_name}' column order mismatch: expected {spec['columns']}, "
+                f"got {actual['columns']}."
+            )
+        if "expression_contains" in spec:
+            expr = str(spec["expression_contains"])
+            if expr not in str(actual["indexdef"]).lower():
+                raise VerificationError(
+                    f"Index '{idx_name}' definition missing {expr!r}: "
+                    f"{actual['indexdef']!r}."
+                )
+
+
+def _expect_pg_error(
+    conn: Connection,
+    sql: str,
+    params: Mapping[str, object],
+    *,
+    expected_sqlstate: str,
+    expected_constraint: str,
+    case_name: str,
+) -> None:
+    """Execute SQL inside a SAVEPOINT and assert exact PostgreSQL SQLSTATE and constraint."""
+    try:
+        with conn.begin_nested():
+            conn.execute(text(sql), params)
+    except IntegrityError as exc:
+        orig = exc.orig
+        if not isinstance(orig, psycopg.errors.Error):
+            raise VerificationError(
+                f"Case '{case_name}' raised IntegrityError with unexpected driver error: "
+                f"{type(orig).__name__}."
+            ) from exc
+        actual_sqlstate = orig.sqlstate
+        actual_constraint = orig.diag.constraint_name
+        if actual_sqlstate != expected_sqlstate:
+            raise VerificationError(
+                f"Case '{case_name}' expected SQLSTATE {expected_sqlstate}, "
+                f"got {actual_sqlstate}."
+            ) from exc
+        if actual_constraint != expected_constraint:
+            raise VerificationError(
+                f"Case '{case_name}' expected constraint/index '{expected_constraint}', "
+                f"got '{actual_constraint}'."
+            ) from exc
+        return
+
+    raise VerificationError(
+        f"Case '{case_name}' succeeded unexpectedly; expected SQLSTATE "
+        f"{expected_sqlstate} on '{expected_constraint}'."
+    )
+
+
+def verify_runtime_constraints(engine: Engine) -> None:
+    """Verify synthetic inserts, defaults, uniqueness, CHECKs, and RESTRICT deletes."""
+    with engine.connect() as conn:
+        outer_tx = conn.begin()
+        try:
+            # 1. Valid synthetic inserts & server defaults verification.
+            user_row = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES (:email, :password_hash) "
+                    "RETURNING id, is_active, last_login_at, created_at, updated_at"
+                ),
+                {
+                    "email": "ci-owner@example.invalid",
+                    "password_hash": "synthetic-argon2id-hash-not-a-secret",
+                },
+            ).one()
+            user_id, is_active, last_login_at, user_created, user_updated = user_row
+            if not isinstance(user_id, uuid.UUID) or is_active is not True:
+                raise VerificationError("users defaults (UUID/is_active) did not apply.")
+            if last_login_at is not None or user_created is None or user_updated is None:
+                raise VerificationError("users timestamp defaults did not apply.")
+
+            ch1_row = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name) "
+                    "VALUES (:owner_id, :slug, :display_name) "
+                    "RETURNING id, status, created_at, updated_at"
+                ),
+                {
+                    "owner_id": user_id,
+                    "slug": "twistloop",
+                    "display_name": "TwistLoop",
+                },
+            ).one()
+            ch1_id, ch1_status, ch1_created, ch1_updated = ch1_row
+            if ch1_status != "draft" or ch1_created is None or ch1_updated is None:
+                raise VerificationError("channels defaults did not apply.")
+
+            # Second channel (for cross-channel social_accounts uniqueness & RESTRICT tests).
+            ch2_id = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status) "
+                    "VALUES (:owner_id, :slug, :display_name, 'active') RETURNING id"
+                ),
+                {
+                    "owner_id": user_id,
+                    "slug": "second-brand",
+                    "display_name": "Second Brand",
+                },
+            ).scalar_one()
+
+            # Third channel (settings-only) to test channels RESTRICT via channel_settings.
+            ch3_id = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name) "
+                    "VALUES (:owner_id, :slug, :display_name) RETURNING id"
+                ),
+                {
+                    "owner_id": user_id,
+                    "slug": "settings-only-brand",
+                    "display_name": "Settings Only",
+                },
+            ).scalar_one()
+
+            # Insert channel_settings on ch1 and ch3.
+            settings_row = conn.execute(
+                text(
+                    "INSERT INTO channel_settings (channel_id, categories, time_windows) "
+                    "VALUES (:channel_id, :categories, CAST(:time_windows AS jsonb)) "
+                    "RETURNING language, timezone, daily_target, retention_hours, auto_publish"
+                ),
+                {
+                    "channel_id": ch1_id,
+                    "categories": [
+                        "Interesting facts and mysteries",
+                        "Technology and AI trends",
+                    ],
+                    "time_windows": '[{"start": "09:00", "end": "11:00"}]',
+                },
+            ).one()
+            if settings_row != ("en", "Asia/Colombo", 2, 24, True):
+                raise VerificationError(
+                    f"channel_settings defaults mismatch: {settings_row!r}."
+                )
+
+            conn.execute(
+                text(
+                    "INSERT INTO channel_settings (channel_id, categories, time_windows) "
+                    "VALUES (:channel_id, :categories, CAST(:time_windows AS jsonb))"
+                ),
+                {
+                    "channel_id": ch3_id,
+                    "categories": ["What-if scenarios"],
+                    "time_windows": '[{"start": "18:00", "end": "20:00"}]',
+                },
+            )
+
+            # Insert active social account on ch1 (youtube) and ch2 (facebook).
+            sa1_row = conn.execute(
+                text(
+                    "INSERT INTO social_accounts "
+                    "(channel_id, platform, external_account_id, display_name, credential_ref) "
+                    "VALUES (:channel_id, 'youtube', 'UC_SYNTH_001', 'TwistLoop YT', 'vault://ci/yt-1') "
+                    "RETURNING id, status, token_expires_at"
+                ),
+                {"channel_id": ch1_id},
+            ).one()
+            if not isinstance(sa1_row[0], uuid.UUID) or sa1_row[1] != "active" or sa1_row[2] is not None:
+                raise VerificationError(
+                    f"social_accounts defaults mismatch: {sa1_row!r}."
+                )
+
+            conn.execute(
+                text(
+                    "INSERT INTO social_accounts "
+                    "(channel_id, platform, external_account_id, display_name, credential_ref) "
+                    "VALUES (:channel_id, 'facebook', 'FB_SYNTH_001', 'Second FB', 'vault://ci/fb-1')"
+                ),
+                {"channel_id": ch2_id},
+            )
+
+            # 2. Disconnected account on SAME (channel_id, platform) must coexist with active.
+            conn.execute(
+                text(
+                    "INSERT INTO social_accounts "
+                    "(channel_id, platform, external_account_id, display_name, credential_ref, status) "
+                    "VALUES (:channel_id, 'youtube', 'UC_SYNTH_OLD_001', 'Old YT', 'vault://ci/yt-old', 'disconnected')"
+                ),
+                {"channel_id": ch1_id},
+            )
+
+            # 3. Uniqueness & partial/expression index rejections (SQLSTATE 23505).
+            _expect_pg_error(
+                conn,
+                "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
+                {"email": "CI-Owner@Example.Invalid", "pw": "synthetic-hash-2"},
+                expected_sqlstate="23505",
+                expected_constraint="ux_users_email_lower",
+                case_name="case-insensitive email collision",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channels (owner_id, slug, display_name) "
+                "VALUES (:owner_id, 'twistloop', 'Duplicate')",
+                {"owner_id": user_id},
+                expected_sqlstate="23505",
+                expected_constraint="uq_channels_slug",
+                case_name="duplicate channel slug",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO social_accounts "
+                "(channel_id, platform, external_account_id, display_name, credential_ref) "
+                "VALUES (:channel_id, 'youtube', 'UC_SYNTH_001', 'Dup Ext ID', 'vault://ci/dup')",
+                {"channel_id": ch2_id},
+                expected_sqlstate="23505",
+                expected_constraint="uq_social_accounts_platform_external_account_id",
+                case_name="duplicate platform/external_account_id",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO social_accounts "
+                "(channel_id, platform, external_account_id, display_name, credential_ref, status) "
+                "VALUES (:channel_id, 'youtube', 'UC_SYNTH_DIFF_002', 'Second Active YT', 'vault://ci/yt-2', 'active')",
+                {"channel_id": ch1_id},
+                expected_sqlstate="23505",
+                expected_constraint="ux_social_accounts_channel_id_platform_active",
+                case_name="second active social account on same channel/platform with different external ID",
+            )
+
+            # 4. CHECK constraint rejections (SQLSTATE 23514).
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channels (owner_id, slug, display_name, status) "
+                "VALUES (:owner_id, 'bad-status', 'Bad Status', 'live')",
+                {"owner_id": user_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_channels_status",
+                case_name="invalid channel status",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO social_accounts "
+                "(channel_id, platform, external_account_id, display_name, credential_ref) "
+                "VALUES (:channel_id, 'tiktok', 'TT_001', 'Bad Platform', 'vault://ci/tt')",
+                {"channel_id": ch1_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_social_accounts_platform",
+                case_name="invalid social platform",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO social_accounts "
+                "(channel_id, platform, external_account_id, display_name, credential_ref, status) "
+                "VALUES (:channel_id, 'facebook', 'FB_BAD_STAT', 'Bad Status', 'vault://ci/fb-bad', 'expired')",
+                {"channel_id": ch1_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_social_accounts_status",
+                case_name="invalid social account status",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channel_settings (channel_id, categories, time_windows, daily_target) "
+                "VALUES (:channel_id, :categories, CAST(:tw AS jsonb), 0)",
+                {
+                    "channel_id": ch2_id,
+                    "categories": ["What-if scenarios"],
+                    "tw": "[]",
+                },
+                expected_sqlstate="23514",
+                expected_constraint="ck_channel_settings_daily_target_positive",
+                case_name="daily_target = 0",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channel_settings (channel_id, categories, time_windows, retention_hours) "
+                "VALUES (:channel_id, :categories, CAST(:tw AS jsonb), -1)",
+                {
+                    "channel_id": ch2_id,
+                    "categories": ["What-if scenarios"],
+                    "tw": "[]",
+                },
+                expected_sqlstate="23514",
+                expected_constraint="ck_channel_settings_retention_hours_non_negative",
+                case_name="negative retention_hours",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channel_settings (channel_id, categories, time_windows) "
+                "VALUES (:channel_id, ARRAY[]::text[], CAST(:tw AS jsonb))",
+                {"channel_id": ch2_id, "tw": "[]"},
+                expected_sqlstate="23514",
+                expected_constraint="ck_channel_settings_categories_non_empty",
+                case_name="empty categories array",
+            )
+
+            # 5. Foreign key orphan rejections & ON DELETE RESTRICT (SQLSTATE 23503).
+            missing_uuid = uuid.uuid4()
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channels (owner_id, slug, display_name) "
+                "VALUES (:owner_id, 'orphan-ch', 'Orphan')",
+                {"owner_id": missing_uuid},
+                expected_sqlstate="23503",
+                expected_constraint="fk_channels_owner_id_users",
+                case_name="orphan channels.owner_id",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channel_settings (channel_id, categories, time_windows) "
+                "VALUES (:channel_id, :categories, CAST(:tw AS jsonb))",
+                {
+                    "channel_id": missing_uuid,
+                    "categories": ["What-if scenarios"],
+                    "tw": "[]",
+                },
+                expected_sqlstate="23503",
+                expected_constraint="fk_channel_settings_channel_id_channels",
+                case_name="orphan channel_settings.channel_id",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO social_accounts "
+                "(channel_id, platform, external_account_id, display_name, credential_ref) "
+                "VALUES (:channel_id, 'youtube', 'UC_ORPHAN', 'Orphan SA', 'vault://ci/orphan')",
+                {"channel_id": missing_uuid},
+                expected_sqlstate="23503",
+                expected_constraint="fk_social_accounts_channel_id_channels",
+                case_name="orphan social_accounts.channel_id",
+            )
+            _expect_pg_error(
+                conn,
+                "DELETE FROM users WHERE id = :user_id",
+                {"user_id": user_id},
+                expected_sqlstate="23503",
+                expected_constraint="fk_channels_owner_id_users",
+                case_name="restricted delete on users referenced by channels",
+            )
+            _expect_pg_error(
+                conn,
+                "DELETE FROM channels WHERE id = :channel_id",
+                {"channel_id": ch3_id},
+                expected_sqlstate="23503",
+                expected_constraint="fk_channel_settings_channel_id_channels",
+                case_name="restricted delete on channels referenced by channel_settings",
+            )
+            _expect_pg_error(
+                conn,
+                "DELETE FROM channels WHERE id = :channel_id",
+                {"channel_id": ch2_id},
+                expected_sqlstate="23503",
+                expected_constraint="fk_social_accounts_channel_id_channels",
+                case_name="restricted delete on channels referenced by social_accounts",
+            )
+        finally:
+            outer_tx.rollback()
+
+    # Confirm rollback left zero synthetic rows behind.
+    with engine.connect() as conn:
+        for table_name in EXPECTED_APP_TABLES:
+            count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
+            if count != 0:
+                raise VerificationError(
+                    f"Expected 0 rows in '{table_name}' after rollback, found {count}."
+                )
+
+
+def verify_downgraded_schema(conn: Connection) -> None:
+    """Confirm downgrade to base removed all app tables/indexes and cleared alembic_version."""
+    tables = {
+        r[0]
+        for r in conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        ).all()
+    }
+    remaining_app_tables = tables - {"alembic_version"}
+    if remaining_app_tables:
+        raise VerificationError(
+            f"Application tables still exist after downgrade: {sorted(remaining_app_tables)}."
+        )
+
+    indexes = {
+        r[0]
+        for r in conn.execute(
+            text(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+            )
+        ).all()
+    }
+    if indexes:
+        raise VerificationError(
+            f"Application indexes still exist after downgrade: {sorted(indexes)}."
+        )
+
+    if "alembic_version" in tables:
+        version_rows = conn.execute(
+            text("SELECT version_num FROM alembic_version")
+        ).all()
+        if version_rows:
+            raise VerificationError(
+                f"Expected empty alembic_version after downgrade, found {version_rows!r}."
+            )
+
+
+def main() -> int:
+    """Run full isolated PostgreSQL 17 migration verification end-to-end."""
+    url = build_ci_database_url(os.environ)
+    password = url.password or ""
+    alembic_env = build_alembic_subprocess_env(url)
+
+    engine = create_engine(
+        url,
+        poolclass=NullPool,
+        hide_parameters=True,
+        connect_args={"connect_timeout": 10},
+    )
+    try:
+        # 1. Pre-flight target identity and clean empty schema verification.
+        with engine.connect() as conn:
+            verify_target_identity(conn, require_empty_schema=True)
+        print("OK: Verified clean disposable PostgreSQL 17 CI target.")
+
+        # 2. Upgrade base -> head using the real Alembic environment.
+        run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
+        current_out = run_alembic(
+            ["current"], alembic_env, password_to_redact=password
+        ).strip()
+        if EXPECTED_REVISION not in current_out:
+            raise VerificationError(
+                f"Expected alembic current to include {EXPECTED_REVISION}, "
+                f"got: {current_out!r}."
+            )
+        print(f"OK: Upgraded base -> {EXPECTED_REVISION}.")
+
+        # 3. Full catalog introspection.
+        with engine.connect() as conn:
+            verify_upgraded_schema(conn)
+        print("OK: Verified 4 tables, 34 columns, 16 constraints, 7 backing + 4 explicit indexes.")
+
+        # 4. Runtime constraint and savepoint tests.
+        verify_runtime_constraints(engine)
+        print("OK: Verified all positive/negative runtime constraints and rollback cleanup.")
+
+        # 5. Revalidate target before downgrade, then downgrade head -> base.
+        with engine.connect() as conn:
+            verify_target_identity(
+                conn,
+                require_empty_schema=False,
+                allowed_tables=EXPECTED_UPGRADED_TABLES,
+            )
+        run_alembic(["downgrade", "base"], alembic_env, password_to_redact=password)
+        post_down_current = run_alembic(
+            ["current"], alembic_env, password_to_redact=password
+        ).strip()
+        if post_down_current:
+            raise VerificationError(
+                f"Expected empty alembic current after downgrade, got: {post_down_current!r}."
+            )
+        with engine.connect() as conn:
+            verify_downgraded_schema(conn)
+        print("OK: Revalidated target, downgraded to base, and verified clean removal.")
+
+        # 6. Upgrade base -> head again and repeat full schema introspection.
+        run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
+        reupgrade_current = run_alembic(
+            ["current"], alembic_env, password_to_redact=password
+        ).strip()
+        if EXPECTED_REVISION not in reupgrade_current:
+            raise VerificationError(
+                f"Expected alembic current to include {EXPECTED_REVISION} after re-upgrade, "
+                f"got: {reupgrade_current!r}."
+            )
+        with engine.connect() as conn:
+            verify_upgraded_schema(conn)
+        print(f"OK: Re-upgraded base -> {EXPECTED_REVISION} and re-verified catalog schema.")
+
+        # 7. Run alembic check for ORM metadata drift.
+        run_alembic(["check"], alembic_env, password_to_redact=password)
+        print("OK: 'alembic check' confirmed zero schema drift against ORM metadata.")
+    finally:
+        engine.dispose()
+
+    print("ALL POSTGRESQL 17 MIGRATION VERIFICATION CHECKS PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

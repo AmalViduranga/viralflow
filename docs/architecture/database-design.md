@@ -11,7 +11,7 @@
 | Shared `Base(DeclarativeBase)` with PostgreSQL constraint naming convention | Implemented (`backend/app/db/base.py`) |
 | Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented & verified offline (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
 | Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
-| Isolated live PostgreSQL 17 migration/constraint verification & live database schema application | **Pending (VF-008.1 live check)** |
+| Isolated live PostgreSQL 17 migration/constraint verification & live database schema application | **Pending (CI workflow `.github/workflows/backend-migrations.yml` ready; awaiting passing GitHub Actions run)** |
 | Remaining 13 ORM domain models and subsequent Alembic migrations | **Planned (VF-009+)** |
 | Auth, scheduler, AI worker, quota reservations, publishing, and media cleanup | **Planned (VF-009+)** |
 
@@ -488,7 +488,7 @@ VF-007 delivers architecture documentation only. Permanent Alembic migrations mu
 | --- | --- | --- |
 | **VF-007** *(completed)* | Architecture docs, ERDs, ADR only | Approved 17-table design, ER diagrams, and ADR-0001 |
 | **VF-008** *(implemented)* | `users` → `channels` → `channel_settings` → `social_accounts` | First 4 ORM models implemented with explicit composite constraint/index names and offline PostgreSQL DDL tests (`backend/app/models/`, `backend/tests/test_models.py`) |
-| **VF-008.1** *(in progress — offline verified)* | Initial Alembic revision `c6706b1eb6ae` (`create initial core tables`) | Self-contained upgrade/downgrade migration implemented and verified offline; isolated live PostgreSQL 17 execution and live database application pending |
+| **VF-008.1** *(in progress — offline verified; CI run pending)* | Initial Alembic revision `c6706b1eb6ae` (`create initial core tables`) & CI PG 17 verifier | Self-contained upgrade/downgrade migration implemented and verified offline; GitHub Actions PostgreSQL 17 verification workflow (`.github/workflows/backend-migrations.yml`) and isolated verifier (`backend/scripts/verify_ci_migrations.py`) added; awaiting first passing CI run before marking complete |
 | **VF-009 / VF-010** | Private admin auth, access controls, channel & preference APIs | Uses VF-008 tables |
 | **Later Increment 1** | `trends`, `schedules`, `content_ideas`, `scripts`, `videos`, `media_assets` | Strictly ordered by FK dependencies |
 | **Later Increment 2** | `publications` | Depends on `channels`, `videos`, `social_accounts` |

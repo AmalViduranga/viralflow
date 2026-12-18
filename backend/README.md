@@ -69,9 +69,13 @@ backend/
 │       └── routes/
 │           ├── __init__.py
 │           └── health.py     # GET /health liveness and GET /ready database readiness routes
+├── scripts/
+│   ├── __init__.py
+│   └── verify_ci_migrations.py  # Isolated GitHub Actions PostgreSQL 17 migration verifier (outside pytest)
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py           # Pre-collection and per-test environment isolation
+│   ├── test_ci_migration_verifier.py  # Offline safeguard and target-guard tests for CI verifier
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
@@ -162,17 +166,25 @@ Set-Location backend
 
 Offline SQL generation (`--sql`) uses the PostgreSQL + Psycopg 3 dialect directly and requires no `DATABASE_URL` or live database connection.
 
-### Isolated PostgreSQL 17 Migration Verification Procedure
+### Isolated PostgreSQL 17 Migration Verification (GitHub Actions CI)
 
-Before applying any revision to a shared development or production database, verify it against a fresh, disposable local PostgreSQL 17 instance using an explicit test `DATABASE_URL` (never inherit `backend/.env` and never target Neon or production):
+Live PostgreSQL 17 migration and constraint verification is automated via `.github/workflows/backend-migrations.yml` and `backend/scripts/verify_ci_migrations.py` against a fresh, disposable `postgres:17` service container on `ubuntu-latest` (Python `3.13`, `permissions: contents: read`, `persist-credentials: false`, zero repository secrets, zero Neon credentials):
 
-1. Start a fresh disposable PostgreSQL 17 instance (for example, a temporary local container or cluster with no existing data) and set `DATABASE_URL` explicitly in the test shell to that disposable loopback target.
-2. Run `.\.venv\Scripts\python.exe -m alembic upgrade head` and confirm all four tables (`users`, `channels`, `channel_settings`, `social_accounts`), 34 columns, 16 constraints, 4 indexes, and server defaults exist via PostgreSQL introspection.
-3. Verify runtime enforcement of `ux_users_email_lower` (case-insensitive email uniqueness), `ux_social_accounts_channel_id_platform_active` (partial unique active destination), `CHECK` constraints (invalid statuses, `daily_target <= 0`, `retention_hours < 0`, empty `categories`), and `ON DELETE RESTRICT`.
-4. Run `.\.venv\Scripts\python.exe -m alembic downgrade base`, confirm all four tables and indexes are removed cleanly, then run `.\.venv\Scripts\python.exe -m alembic upgrade head` again.
-5. Check schema drift against `Base.metadata` (for example, via `alembic check` or `compare_metadata`) and remove the disposable test instance afterward.
+- **Triggers:** `push` to `feature/database-foundation` and `pull_request` targeting `dev` or `main` when relevant backend files or the workflow itself change.
+- **Job Separation:** The workflow installs `requirements-dev.txt`, runs `pip check`, and runs the offline `pytest` suite **without** any live database URL. A separate mandatory step then invokes `python scripts/verify_ci_migrations.py` from `backend/`.
+- **Strict Target Safeguards (Fail-Closed):**
+  - Lives under `backend/scripts/` outside default `pytest` discovery so normal local `pytest` stays 100% offline.
+  - Requires `GITHUB_ACTIONS=true` and explicit `VIRALFLOW_ALLOW_CI_MIGRATION_TEST=1`; fails closed locally (never silently skips).
+  - Refuses execution if `DATABASE_URL` is inherited in the verifier environment, never reads `backend/.env`, and constructs the connection exclusively from fixed loopback `127.0.0.1`, a validated mapped port (`VIRALFLOW_CI_PG_PORT`), fixed disposable role/database `viralflow_ci_test`, and ephemeral CI credentials (`VIRALFLOW_CI_PG_PASSWORD`).
+  - Verifies `current_database() == 'viralflow_ci_test'`, `current_user == 'viralflow_ci_test'`, PostgreSQL major version `17`, `public` schema, and an empty initial schema before any DDL—and revalidates the target before `downgrade base`.
+- **Verification Coverage:** Upgrades `base → head` via the real Alembic environment, introspects all 4 tables, 34 columns, 16 named constraints, 7 constraint-backing indexes, 4 explicit indexes (`ux_users_email_lower`, `ix_channels_owner_id_status`, `ix_social_accounts_channel_id_status`, `ux_social_accounts_channel_id_platform_active`), and `alembic_version`; exercises positive inserts, savepoint-isolated negative SQLSTATE/constraint rejections, and rollback cleanup; downgrades `head → base` and confirms clean removal; re-upgrades `base → head` and repeats schema introspection; and runs `alembic check` for ORM metadata drift.
+- **Inspecting CI Results:** After pushing to `feature/database-foundation` or opening a PR to `dev`/`main`, inspect results under the repository's GitHub **Actions → Backend Migrations (PostgreSQL 17)** tab, or via GitHub CLI:
+  ```powershell
+  gh run list --workflow backend-migrations.yml --limit 5
+  gh run view <run-id> --log
+  ```
 
-*Current limitation:* On environments without a local PostgreSQL 17 installation or a running Docker daemon, only offline SQL compilation and metadata-consistency checks run; isolated live PostgreSQL verification remains pending until a disposable local PostgreSQL 17 instance is available.
+*Current status:* Live PostgreSQL 17 verification remains **pending** until the workflow is pushed and completes a passing run on GitHub Actions. No live Neon or production database is touched by this workflow.
 
 ### Creating, Reviewing & Applying Future Migrations
 
