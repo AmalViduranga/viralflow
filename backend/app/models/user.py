@@ -13,6 +13,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.audit_log import AuditLog
+    from app.models.auth_challenge import AuthChallenge
+    from app.models.auth_recovery_code import AuthRecoveryCode
+    from app.models.auth_session import AuthSession
+    from app.models.auth_totp_credential import AuthTotpCredential
     from app.models.channel import Channel
 
 
@@ -61,9 +66,36 @@ class User(Base):
         back_populates="owner",
         passive_deletes="all",
     )
+    auth_sessions: Mapped[list[AuthSession]] = relationship(
+        "AuthSession",
+        back_populates="user",
+        passive_deletes="all",
+    )
+    auth_challenges: Mapped[list[AuthChallenge]] = relationship(
+        "AuthChallenge",
+        back_populates="user",
+        passive_deletes="all",
+    )
+    auth_totp_credentials: Mapped[list[AuthTotpCredential]] = relationship(
+        "AuthTotpCredential",
+        back_populates="user",
+        foreign_keys="[AuthTotpCredential.user_id]",
+        passive_deletes="all",
+    )
+    auth_recovery_codes: Mapped[list[AuthRecoveryCode]] = relationship(
+        "AuthRecoveryCode",
+        back_populates="user",
+        passive_deletes="all",
+    )
+    audit_logs: Mapped[list[AuditLog]] = relationship(
+        "AuditLog",
+        back_populates="actor",
+        passive_deletes="all",
+    )
 
     __table_args__ = (
         Index("ux_users_email_lower", func.lower(email), unique=True),
+        Index("ux_users_single_admin", text("(true)"), unique=True),
     )
 
     def __repr__(self) -> str:

@@ -1,6 +1,7 @@
 """Offline behavioral tests for the ViralFlow Alembic migration framework."""
 
 import ast
+import hashlib
 import importlib.util
 import io
 import logging
@@ -642,61 +643,80 @@ def test_alembic_logging_preserves_application_logger_and_app_startup(
 
 
 INITIAL_REVISION_ID = "c6706b1eb6ae"
+INITIAL_REVISION_SHA256 = (
+    "d61e710e25da3e15588a3e596f5b266fc73aa5d2ff2c630c3ac47e17979f8b50"
+)
+AUTH_REVISION_ID = "41b22b63caf2"
 EXPECTED_INITIAL_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
+EXPECTED_AUTH_TABLES = [
+    "auth_sessions",
+    "auth_challenges",
+    "auth_totp_credentials",
+    "auth_recovery_codes",
+    "auth_rate_limits",
+    "audit_logs",
+]
+EXPECTED_ALL_TABLES = [*EXPECTED_INITIAL_TABLES, *EXPECTED_AUTH_TABLES]
 
 
-def _load_initial_revision_module() -> tuple[Path, object]:
-    """Load the initial permanent revision module directly from alembic/versions/."""
+def _load_revision_module(revision_id: str) -> tuple[Path, object]:
+    """Load a permanent revision module directly from alembic/versions/."""
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
-    rev = script.get_revision(INITIAL_REVISION_ID)
+    rev = script.get_revision(revision_id)
     assert rev is not None
     rev_path = Path(rev.path)
-    spec = importlib.util.spec_from_file_location("vf_initial_migration", rev_path)
+    spec = importlib.util.spec_from_file_location(f"vf_migration_{revision_id}", rev_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return rev_path, module
 
 
-def test_initial_permanent_revision_structure_and_self_containment() -> None:
-    """Initial revision is the single root/head and imports no application models."""
+def test_permanent_revision_chain_structure_self_containment_and_history_immutability() -> None:
+    """Linear two-revision chain preserves historical c6706b1eb6ae byte-for-byte."""
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
     _assert_linear_or_empty_revision_graph(script)
 
     revisions = list(script.walk_revisions())
-    assert len(revisions) == 1
+    assert [rev.revision for rev in revisions] == [AUTH_REVISION_ID, INITIAL_REVISION_ID]
     assert script.get_bases() == [INITIAL_REVISION_ID]
-    assert script.get_heads() == [INITIAL_REVISION_ID]
-    assert revisions[0].revision == INITIAL_REVISION_ID
-    assert revisions[0].down_revision is None
+    assert script.get_heads() == [AUTH_REVISION_ID]
 
-    rev_path = Path(revisions[0].path)
-    source = rev_path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("app"), (
-                    f"Migration must be self-contained, found import {alias.name}"
+    auth_rev, initial_rev = revisions
+    assert initial_rev.down_revision is None
+    assert auth_rev.down_revision == INITIAL_REVISION_ID
+
+    # Verify historical initial revision file has not been modified byte-for-byte.
+    initial_bytes = Path(initial_rev.path).read_bytes()
+    assert hashlib.sha256(initial_bytes).hexdigest() == INITIAL_REVISION_SHA256
+
+    for rev in revisions:
+        source = Path(rev.path).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("app"), (
+                        f"Migration {rev.revision} must be self-contained, found import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                assert not node.module.startswith("app"), (
+                    f"Migration {rev.revision} must be self-contained, found from-import {node.module}"
                 )
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            assert not node.module.startswith("app"), (
-                f"Migration must be self-contained, found from-import {node.module}"
-            )
-    assert "create_all" not in source
-    assert "drop_all" not in source
+        assert "create_all" not in source
+        assert "drop_all" not in source
 
 
 def test_initial_permanent_upgrade_sql_matches_core_schema_and_order(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Offline upgrade --sql produces exact PostgreSQL DDL in FK order without DB access."""
+    """Offline upgrade to c6706b1eb6ae produces exact PostgreSQL DDL in FK order."""
     cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
     with (
         patch("app.db.migrations.get_settings") as mock_get_settings,
         patch("app.db.migrations.create_engine") as mock_create_engine,
     ):
-        command.upgrade(cfg, "head", sql=True)
+        command.upgrade(cfg, INITIAL_REVISION_ID, sql=True)
 
     mock_get_settings.assert_not_called()
     mock_create_engine.assert_not_called()
@@ -754,13 +774,13 @@ def test_initial_permanent_upgrade_sql_matches_core_schema_and_order(
 def test_initial_permanent_downgrade_sql_drops_in_reverse_dependency_order(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Offline downgrade head:base --sql drops indexes and tables in reverse FK order."""
+    """Offline downgrade c6706b1eb6ae:base drops core objects in reverse FK order."""
     cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
     with (
         patch("app.db.migrations.get_settings") as mock_get_settings,
         patch("app.db.migrations.create_engine") as mock_create_engine,
     ):
-        command.downgrade(cfg, "head:base", sql=True)
+        command.downgrade(cfg, f"{INITIAL_REVISION_ID}:base", sql=True)
 
     mock_get_settings.assert_not_called()
     mock_create_engine.assert_not_called()
@@ -784,21 +804,171 @@ def test_initial_permanent_downgrade_sql_drops_in_reverse_dependency_order(
     assert drop_positions == sorted(drop_positions)
 
 
-def test_initial_migration_schema_matches_orm_metadata_counts_and_definitions() -> None:
-    """Replaying upgrade() onto an empty MetaData matches Base.metadata across all 4 tables."""
+def test_auth_migration_offline_upgrade_sql_includes_precheck_single_admin_and_six_tables(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline upgrade c6706b1eb6ae:41b22b63caf2 compiles valid PostgreSQL DDL offline."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.upgrade(cfg, f"{INITIAL_REVISION_ID}:{AUTH_REVISION_ID}", sql=True)
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    sql = capsys.readouterr().out
+
+    assert "BEGIN;" in sql
+    assert "COMMIT;" in sql
+    assert (
+        f"UPDATE alembic_version SET version_num='{AUTH_REVISION_ID}' "
+        f"WHERE alembic_version.version_num = '{INITIAL_REVISION_ID}';"
+    ) in sql
+    assert "END $$;;" not in sql
+
+    # Single-admin precheck runs before index creation and never deletes/modifies rows.
+    precheck_pos = sql.index("SELECT COUNT(*) INTO user_count FROM users;")
+    single_admin_idx_pos = sql.index(
+        "CREATE UNIQUE INDEX ux_users_single_admin ON users ((true));"
+    )
+    assert precheck_pos < single_admin_idx_pos
+    assert "DELETE FROM users" not in sql
+    assert "UPDATE users" not in sql
+    assert "USING ERRCODE = '23505'" in sql
+
+    positions = [sql.index(f"CREATE TABLE {table} (") for table in EXPECTED_AUTH_TABLES]
+    assert positions == sorted(positions)
+    assert single_admin_idx_pos < positions[0]
+
+    expected_fragments = [
+        "CONSTRAINT uq_auth_sessions_token_digest UNIQUE (token_digest)",
+        "CONSTRAINT ck_auth_sessions_idle_expires_at_bounds CHECK (idle_expires_at > created_at AND idle_expires_at <= absolute_expires_at)",
+        "CONSTRAINT fk_auth_sessions_user_id_users FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE RESTRICT",
+        "CREATE INDEX ix_auth_sessions_user_id_revoked_at_absolute_expires_at ON auth_sessions (user_id, revoked_at, absolute_expires_at);",
+        "CONSTRAINT uq_auth_challenges_user_id_id UNIQUE (user_id, id)",
+        "CONSTRAINT ck_auth_challenges_consumed_and_revoked_mutually_exclusive CHECK (NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL))",
+        "CONSTRAINT fk_auth_totp_credentials_enrollment_challenge FOREIGN KEY(user_id, enrollment_challenge_id) REFERENCES auth_challenges (user_id, id) ON DELETE RESTRICT",
+        "CONSTRAINT ck_auth_totp_credentials_pending_requires_challenge CHECK ((status = 'pending' AND enrollment_challenge_id IS NOT NULL) OR (status <> 'pending' AND enrollment_challenge_id IS NULL))",
+        "CREATE UNIQUE INDEX ux_auth_totp_credentials_user_active ON auth_totp_credentials (user_id) WHERE status = 'active';",
+        "CREATE UNIQUE INDEX ux_auth_totp_credentials_user_pending ON auth_totp_credentials (user_id) WHERE status = 'pending';",
+        "CREATE UNIQUE INDEX ux_auth_totp_credentials_enrollment_challenge ON auth_totp_credentials (enrollment_challenge_id) WHERE enrollment_challenge_id IS NOT NULL;",
+        "CONSTRAINT uq_auth_recovery_codes_user_id_code_digest UNIQUE (user_id, code_digest)",
+        "CREATE INDEX ix_auth_recovery_codes_user_id_unused ON auth_recovery_codes (user_id) WHERE used_at IS NULL AND revoked_at IS NULL;",
+        "CONSTRAINT uq_auth_rate_limits_scope_bucket_key UNIQUE (scope, bucket_key)",
+        "details JSONB DEFAULT '{}'::jsonb NOT NULL",
+        "CONSTRAINT fk_audit_logs_actor_id_users FOREIGN KEY(actor_id) REFERENCES users (id) ON DELETE RESTRICT",
+        "CONSTRAINT fk_audit_logs_channel_id_channels FOREIGN KEY(channel_id) REFERENCES channels (id) ON DELETE RESTRICT",
+    ]
+    for fragment in expected_fragments:
+        assert fragment in sql, f"Missing expected auth SQL fragment: {fragment}"
+
+    for prefix in ("pk", "fk", "uq", "ck", "ix", "ux"):
+        assert re.search(rf"\b{prefix}_[a-z_]+_{prefix}_", sql) is None
+
+
+def test_auth_migration_offline_downgrade_sql_preserves_four_core_tables(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline downgrade 41b22b63caf2:c6706b1eb6ae removes only auth/audit objects."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.downgrade(cfg, f"{AUTH_REVISION_ID}:{INITIAL_REVISION_ID}", sql=True)
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    sql = capsys.readouterr().out
+
+    assert "BEGIN;" in sql
+    assert "COMMIT;" in sql
+    assert (
+        f"UPDATE alembic_version SET version_num='{INITIAL_REVISION_ID}' "
+        f"WHERE alembic_version.version_num = '{AUTH_REVISION_ID}';"
+    ) in sql
+
+    ordered_drops = [
+        "DROP INDEX ix_audit_logs_entity_type_entity_id;",
+        "DROP INDEX ix_audit_logs_actor_id_created_at;",
+        "DROP INDEX ix_audit_logs_channel_id_created_at;",
+        "DROP TABLE audit_logs;",
+        "DROP INDEX ix_auth_rate_limits_last_attempt_at;",
+        "DROP INDEX ix_auth_rate_limits_blocked_until;",
+        "DROP TABLE auth_rate_limits;",
+        "DROP INDEX ix_auth_recovery_codes_user_id_unused;",
+        "DROP INDEX ix_auth_recovery_codes_user_id_batch_id;",
+        "DROP TABLE auth_recovery_codes;",
+        "DROP INDEX ix_auth_totp_credentials_user_id_status;",
+        "DROP INDEX ux_auth_totp_credentials_enrollment_challenge;",
+        "DROP INDEX ux_auth_totp_credentials_user_pending;",
+        "DROP INDEX ux_auth_totp_credentials_user_active;",
+        "DROP TABLE auth_totp_credentials;",
+        "DROP INDEX ix_auth_challenges_expires_at;",
+        "DROP INDEX ix_auth_challenges_user_id_expires_at;",
+        "DROP TABLE auth_challenges;",
+        "DROP INDEX ix_auth_sessions_idle_expires_at;",
+        "DROP INDEX ix_auth_sessions_absolute_expires_at;",
+        "DROP INDEX ix_auth_sessions_user_id_revoked_at_absolute_expires_at;",
+        "DROP TABLE auth_sessions;",
+        "DROP INDEX ux_users_single_admin;",
+    ]
+    drop_positions = [sql.index(stmt) for stmt in ordered_drops]
+    assert drop_positions == sorted(drop_positions)
+
+    # Confirm the four core tables and ux_users_email_lower are untouched.
+    for preserved in (
+        "DROP TABLE users",
+        "DROP TABLE channels",
+        "DROP TABLE channel_settings",
+        "DROP TABLE social_accounts",
+        "DROP INDEX ux_users_email_lower",
+    ):
+        assert preserved not in sql
+
+
+def test_full_chain_head_to_base_downgrade_sql_compiles_cleanly(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline downgrade head:base tears down both revisions cleanly without DB access."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.downgrade(cfg, "head:base", sql=True)
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    sql = capsys.readouterr().out
+    assert sql.index("DROP TABLE audit_logs;") < sql.index("DROP TABLE auth_totp_credentials;")
+    assert sql.index("DROP TABLE auth_totp_credentials;") < sql.index("DROP TABLE auth_challenges;")
+    assert sql.index("DROP INDEX ux_users_single_admin;") < sql.index("DROP TABLE users;")
+    assert f"DELETE FROM alembic_version WHERE alembic_version.version_num = '{INITIAL_REVISION_ID}'" in sql
+
+
+def test_full_migration_chain_schema_matches_orm_metadata_across_all_ten_tables() -> None:
+    """Replaying c6706b1eb6ae + 41b22b63caf2 onto MetaData matches Base.metadata exactly."""
     assert db_models.Base is Base
-    _, module = _load_initial_revision_module()
+    _, initial_mod = _load_revision_module(INITIAL_REVISION_ID)
+    _, auth_mod = _load_revision_module(AUTH_REVISION_ID)
 
     migrated_meta = sa.MetaData()
     created_tables: list[str] = []
+    executed_sql: list[str] = []
     recorded_indexes: dict[str, dict[str, tuple[bool, str | None]]] = {
-        name: {} for name in EXPECTED_INITIAL_TABLES
+        name: {} for name in EXPECTED_ALL_TABLES
     }
 
     class _RecorderOp:
         @staticmethod
         def f(name: str) -> str:
             return name
+
+        @staticmethod
+        def execute(sql_text: str) -> None:
+            executed_sql.append(str(sql_text))
 
         @staticmethod
         def create_table(table_name: str, *items: object) -> sa.Table:
@@ -825,19 +995,29 @@ def test_initial_migration_schema_matches_orm_metadata_counts_and_definitions() 
             )
             return sa.Index(index_name, *resolved, unique=unique, **kw)
 
-    with patch.object(module, "op", _RecorderOp):
-        module.upgrade()  # type: ignore[attr-defined]
+    with patch.object(initial_mod, "op", _RecorderOp):
+        initial_mod.upgrade()  # type: ignore[attr-defined]
 
+    # Historical c6706b1eb6ae produces exact 4 tables, 34 columns, 16 constraints, 4 indexes.
     assert created_tables == EXPECTED_INITIAL_TABLES
-    assert [t.name for t in migrated_meta.sorted_tables] == EXPECTED_INITIAL_TABLES
-    assert [t.name for t in Base.metadata.sorted_tables] == EXPECTED_INITIAL_TABLES
+    assert sum(len(migrated_meta.tables[t].columns) for t in EXPECTED_INITIAL_TABLES) == 34
+    assert sum(len(recorded_indexes[t]) for t in EXPECTED_INITIAL_TABLES) == 4
+
+    with patch.object(auth_mod, "op", _RecorderOp):
+        auth_mod.upgrade()  # type: ignore[attr-defined]
+
+    assert len(executed_sql) == 1
+    assert "ux_users_single_admin" in executed_sql[0]
+    assert created_tables == EXPECTED_ALL_TABLES
+    assert set(migrated_meta.tables.keys()) == set(EXPECTED_ALL_TABLES)
+    assert set(Base.metadata.tables.keys()) == set(EXPECTED_ALL_TABLES)
 
     dialect = postgresql.dialect()
     total_columns = 0
     total_constraints = 0
     total_indexes = 0
 
-    for table_name in EXPECTED_INITIAL_TABLES:
+    for table_name in EXPECTED_ALL_TABLES:
         mig_table = migrated_meta.tables[table_name]
         orm_table = Base.metadata.tables[table_name]
 
@@ -911,6 +1091,6 @@ def test_initial_migration_schema_matches_orm_metadata_counts_and_definitions() 
         assert mig_indexes == orm_indexes
         total_indexes += len(mig_indexes)
 
-    assert total_columns == 34
-    assert total_constraints == 16
-    assert total_indexes == 4
+    assert total_columns == 96
+    assert total_constraints == 62
+    assert total_indexes == 21

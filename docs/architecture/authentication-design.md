@@ -171,13 +171,13 @@ sequenceDiagram
         API->>DB: BEGIN: Lock auth_challenges & auth_totp_credentials (FOR UPDATE)
         API->>API: Decrypt secret_ciphertext (AEAD) & verify step > last_used_step
         alt Invalid, replayed, or expired challenge/TOTP
-            API->>DB: ROLLBACK promotion; increment attempt_count & rate limit
+            API->>DB: ROLLBACK promotion and increment attempt_count & rate limit
             API-->>Admin: 401 invalid_mfa_code / invalid_challenge
         else TOTP verified
             API->>DB: Atomic UPDATE auth_challenges SET consumed_at=now() WHERE unconsumed & unexpired
-            API->>DB: Update last_used_step; enforce max 10 active sessions (evict oldest if needed)
+            API->>DB: Update last_used_step and enforce max 10 active sessions (evict oldest if needed)
             API->>DB: INSERT auth_sessions (rotated 256-bit token_digest + csrf_token, idle 30m, abs 24h)
-            API->>DB: UPDATE users.last_login_at & INSERT audit_logs; COMMIT
+            API->>DB: UPDATE users.last_login_at & INSERT audit_logs then COMMIT
             API-->>Admin: 200 Authenticated + Clear __Host-vf_challenge (Path=/) + Set-Cookie(__Host-vf_session, Path=/)
         end
     end
@@ -280,8 +280,8 @@ sequenceDiagram
     else Logout All Devices (POST /api/v1/auth/logout-all)
         Admin->>API: POST /logout-all (Cookie A + session X-CSRF-Token)
         API->>DB: BEGIN: Revoke all active auth_sessions (logout_all) & invalidate open auth_challenges
-        API->>DB: INSERT audit_logs (action='auth.logout_all'); COMMIT
-        API-->>Admin: 204 No Content + Expire Cookie A (Path=/, no Domain; all devices & challenges revoked)
+        API->>DB: INSERT audit_logs (action='auth.logout_all') then COMMIT
+        API-->>Admin: 204 No Content + Expire Cookie A (Path=/, no Domain, all devices & challenges revoked)
     end
 ```
 

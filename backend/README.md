@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, four core ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) registered on `Base.metadata`, Alembic migration framework (`alembic==1.20.1`) with the initial schema revision (`c6706b1eb6ae`, verified in GitHub Actions PostgreSQL 17 CI and applied with zero drift to the development PostgreSQL 17 database), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 13 domain models, subsequent migrations, authentication, AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models implemented locally and verified offline in `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (implemented locally and verified offline only — **pending live PostgreSQL 17 CI verification and not yet applied to Neon**), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, authentication runtime services/endpoints (`VF-011`–`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
 
 ## Purpose
 
@@ -14,8 +14,10 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Single-source application metadata and version (`0.1.0`) in `app/__init__.py`
 - Centralized, validated environment configuration (`app/core/config.py`) using Pydantic v2 and `pydantic-settings` with `lru_cache`-backed `get_settings()`
 - PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), central model import hub (`models.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), Alembic `NullPool` migration engine helper (`migrations.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
-- Core SQLAlchemy 2.x ORM models (`app/models/`): `User` (`users`), `Channel` (`channels`), `ChannelSettings` (`channel_settings`), and `SocialAccount` (`social_accounts`) with PostgreSQL UUIDs (`gen_random_uuid()`), UTC `timestamptz` timestamps, `ON DELETE RESTRICT` foreign keys, named `CHECK` constraints, expression/partial unique indexes, and safe `__repr__` redaction
-- Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including the initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the development PostgreSQL 17 database
+- Core and authentication SQLAlchemy 2.x ORM models (`app/models/`): `User` (`users`, including additive `ux_users_single_admin` expression index), `Channel` (`channels`), `ChannelSettings` (`channel_settings`), `SocialAccount` (`social_accounts`), plus `VF-010` models `AuthSession` (`auth_sessions`), `AuthChallenge` (`auth_challenges`), `AuthTotpCredential` (`auth_totp_credentials`), `AuthRecoveryCode` (`auth_recovery_codes`), `AuthRateLimit` (`auth_rate_limits`), and `AuditLog` (`audit_logs`) with PostgreSQL UUIDs (`gen_random_uuid()`), UTC `timestamptz` timestamps, `ON DELETE RESTRICT` foreign keys, named `CHECK` constraints, expression/partial unique indexes, and safe `__repr__` redaction
+- Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including:
+  - Initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the Neon development PostgreSQL 17 database
+  - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — implemented locally and verified offline (SQL compilation and metadata replay); **not yet verified against live PostgreSQL 17 CI and not yet applied to Neon**
 - Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
@@ -25,8 +27,8 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ## Planned Functionality (Not Yet Implemented)
 
-- Remaining 13 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`, `audit_logs`) and their dependency-ordered migrations
-- User authentication, authorization, and administrative sessions
+- Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
+- Authentication runtime services, Argon2id CLI bootstrap/recovery, session/MFA endpoints, CSRF middleware, and rate-limiting enforcement (`VF-011`–`VF-014`)
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
 - Containerization (`Dockerfile` / Docker Compose), AWS EC2 deployment, and CI checks
@@ -42,7 +44,8 @@ backend/
 │   ├── script.py.mako        # Revision template
 │   └── versions/
 │       ├── .gitkeep          # Keeps versions directory tracked
-│       └── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (users, channels, channel_settings, social_accounts)
+│       ├── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (4 core tables — verified on PG 17 CI & applied to dev DB)
+│       └── 41b22b63caf2_add_authentication_and_audit_tables.py  # Additive VF-010 revision (ux_users_single_admin + 6 auth/audit tables — verified offline only)
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -58,11 +61,17 @@ backend/
 │   │   ├── session.py        # Lazy DatabaseManager, session_scope, get_db_manager, get_db
 │   │   └── check.py          # Optional explicit CLI connectivity check (python -m app.db.check)
 │   ├── models/
-│   │   ├── __init__.py       # Exports core ORM models and status/platform enums
+│   │   ├── __init__.py       # Exports core & auth ORM models and status/scope enums
 │   │   ├── user.py           # User ORM model (users)
 │   │   ├── channel.py        # Channel ORM model and ChannelStatus enum (channels)
 │   │   ├── channel_settings.py  # ChannelSettings 1:1 ORM model (channel_settings)
-│   │   └── social_account.py # SocialAccount ORM model and enums (social_accounts)
+│   │   ├── social_account.py # SocialAccount ORM model and enums (social_accounts)
+│   │   ├── auth_session.py   # AuthSession ORM model and revoke reason enum (auth_sessions)
+│   │   ├── auth_challenge.py # AuthChallenge ORM model and purpose enum (auth_challenges)
+│   │   ├── auth_totp_credential.py  # AuthTotpCredential ORM model and enums (auth_totp_credentials)
+│   │   ├── auth_recovery_code.py    # AuthRecoveryCode ORM model (auth_recovery_codes)
+│   │   ├── auth_rate_limit.py       # AuthRateLimit ORM model and scope enum (auth_rate_limits)
+│   │   └── audit_log.py      # AuditLog append-only ORM model (audit_logs)
 │   └── api/
 │       ├── __init__.py
 │       └── routes/
@@ -74,6 +83,7 @@ backend/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py           # Pre-collection and per-test environment isolation
+│   ├── test_auth_models.py   # Offline auth/audit ORM metadata, constraints, repr, and PG DDL tests
 │   ├── test_ci_migration_verifier.py  # Offline safeguard and target-guard tests for CI verifier
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests

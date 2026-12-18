@@ -2,7 +2,7 @@
 
 Central technical documentation for ViralFlow architecture, APIs, deployment procedures, development workflows, and engineering decisions.
 
-> **Status:** Milestone 01 (Database Foundation: VF-007 architecture, VF-008 four core ORM models, VF-008.1 initial Alembic revision `c6706b1eb6ae`) is implemented and merged on `dev`. Milestone 02 authentication architecture, schema extension, API specification, STRIDE threat model, and ADR-0002 (VF-009) are **designed and proposed for review**—authentication runtime code, auth ORM models, and auth migrations are not yet implemented.
+> **Status:** Milestone 01 (Database Foundation: VF-007 architecture, VF-008 four core ORM models, VF-008.1 initial Alembic revision `c6706b1eb6ae`) is implemented, verified on PostgreSQL 17 CI, and applied to the development database. Milestone 02 authentication architecture, API contract, STRIDE threat model, and ADR-0002 (VF-009 / VF-009.1) are **designed and in review**; VF-010 authentication/audit ORM models and additive Alembic revision `41b22b63caf2` are **implemented locally and verified offline only** (**not yet verified on live PostgreSQL 17 CI and not yet applied to Neon**). Authentication runtime services, endpoints, and CLI commands (`VF-011`–`VF-014`) are not yet implemented.
 
 ## Directory Layout
 

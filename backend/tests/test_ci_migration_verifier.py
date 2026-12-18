@@ -14,6 +14,8 @@ from scripts.verify_ci_migrations import (
     CI_PG_DATABASE,
     CI_PG_HOST,
     CI_PG_USER,
+    EXPECTED_HEAD_REVISION,
+    EXPECTED_HEAD_UPGRADED_TABLES,
     EXPECTED_UPGRADED_TABLES,
     SafetyGuardError,
     VerificationError,
@@ -23,6 +25,7 @@ from scripts.verify_ci_migrations import (
     build_ci_database_url,
     run_alembic,
     verify_downgraded_schema,
+    verify_head_schema,
     verify_target_identity,
 )
 
@@ -310,6 +313,28 @@ def test_running_verifier_script_locally_fails_closed_without_skip() -> None:
     assert result.returncode != 0
     assert "SafetyGuardError" in result.stderr
     assert "GITHUB_ACTIONS" in result.stderr
+
+
+def test_verify_head_schema_accepts_ten_app_tables_and_single_admin_index() -> None:
+    """Head verification accepts 41b22b63caf2 with 10 app tables + ux_users_single_admin."""
+    valid_conn = _mock_conn_with_results(
+        [
+            [(EXPECTED_HEAD_REVISION,)],
+            [(t,) for t in sorted(EXPECTED_HEAD_UPGRADED_TABLES)],
+            [("CREATE UNIQUE INDEX ux_users_single_admin ON public.users USING btree ((true))",)],
+        ]
+    )
+    verify_head_schema(valid_conn)
+
+    missing_idx_conn = _mock_conn_with_results(
+        [
+            [(EXPECTED_HEAD_REVISION,)],
+            [(t,) for t in sorted(EXPECTED_HEAD_UPGRADED_TABLES)],
+            [],
+        ]
+    )
+    with pytest.raises(VerificationError, match="ux_users_single_admin"):
+        verify_head_schema(missing_idx_conn)
 
 
 def test_pg_default_and_predicate_normalizers() -> None:

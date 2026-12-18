@@ -25,6 +25,7 @@ from sqlalchemy.pool import NullPool
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 EXPECTED_REVISION = "c6706b1eb6ae"
+EXPECTED_HEAD_REVISION = "41b22b63caf2"
 CI_PG_HOST = "127.0.0.1"
 CI_PG_USER = "viralflow_ci_test"
 CI_PG_DATABASE = "viralflow_ci_test"
@@ -37,8 +38,23 @@ EXPECTED_APP_TABLES: tuple[str, ...] = (
     "channel_settings",
     "social_accounts",
 )
+EXPECTED_AUTH_TABLES: tuple[str, ...] = (
+    "auth_sessions",
+    "auth_challenges",
+    "auth_totp_credentials",
+    "auth_recovery_codes",
+    "auth_rate_limits",
+    "audit_logs",
+)
+EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
+    *EXPECTED_APP_TABLES,
+    *EXPECTED_AUTH_TABLES,
+)
 EXPECTED_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_APP_TABLES, "alembic_version")
+)
+EXPECTED_HEAD_UPGRADED_TABLES: frozenset[str] = frozenset(
+    (*EXPECTED_HEAD_APP_TABLES, "alembic_version")
 )
 
 # Expected column definitions: (column_name, pg_type, nullable, normalized_default)
@@ -1075,6 +1091,73 @@ def verify_downgraded_schema(conn: Connection) -> None:
             )
 
 
+def verify_head_schema(conn: Connection) -> None:
+    """Verify head revision 41b22b63caf2 adds the 6 auth/audit tables and ux_users_single_admin.
+
+    Comprehensive authentication runtime constraint expansion remains planned for
+    VF-015; this check ensures existing PostgreSQL 17 CI validates the additive
+    migration cleanly alongside full historical c6706b1eb6ae verification.
+    """
+    versions = [
+        r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version")).all()
+    ]
+    if versions != [EXPECTED_HEAD_REVISION]:
+        raise VerificationError(
+            f"Expected alembic_version [{EXPECTED_HEAD_REVISION!r}], got {versions!r}."
+        )
+
+    all_tables = {
+        r[0]
+        for r in conn.execute(
+            text(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = 'public' ORDER BY tablename"
+            )
+        ).all()
+    }
+    if all_tables != set(EXPECTED_HEAD_UPGRADED_TABLES):
+        raise VerificationError(
+            f"Expected head tables {sorted(EXPECTED_HEAD_UPGRADED_TABLES)}, "
+            f"got {sorted(all_tables)}."
+        )
+
+    single_admin_idx = conn.execute(
+        text(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'users' "
+            "AND indexname = 'ux_users_single_admin'"
+        )
+    ).all()
+    if len(single_admin_idx) != 1 or "unique index" not in str(single_admin_idx[0][0]).lower():
+        raise VerificationError(
+            f"Expected unique index ux_users_single_admin on users, got {single_admin_idx!r}."
+        )
+
+
+def verify_single_admin_runtime_constraint(engine: Engine) -> None:
+    """Verify ux_users_single_admin rejects a second distinct user row and rolls back cleanly."""
+    with engine.connect() as conn:
+        outer_tx = conn.begin()
+        try:
+            conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES (:email, :pw)"
+                ),
+                {"email": "ci-admin-1@example.invalid", "pw": "synthetic-hash-1"},
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
+                {"email": "ci-admin-2@example.invalid", "pw": "synthetic-hash-2"},
+                expected_sqlstate="23505",
+                expected_constraint="ux_users_single_admin",
+                case_name="second administrator rejected by ux_users_single_admin",
+            )
+        finally:
+            outer_tx.rollback()
+
+
 def main() -> int:
     """Run full isolated PostgreSQL 17 migration verification end-to-end."""
     url = build_ci_database_url(os.environ)
@@ -1093,8 +1176,8 @@ def main() -> int:
             verify_target_identity(conn, require_empty_schema=True)
         print("OK: Verified clean disposable PostgreSQL 17 CI target.")
 
-        # 2. Upgrade base -> head using the real Alembic environment.
-        run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
+        # 2. Historical baseline verification: upgrade base -> c6706b1eb6ae.
+        run_alembic(["upgrade", EXPECTED_REVISION], alembic_env, password_to_redact=password)
         current_out = run_alembic(
             ["current"], alembic_env, password_to_redact=password
         ).strip()
@@ -1105,22 +1188,44 @@ def main() -> int:
             )
         print(f"OK: Upgraded base -> {EXPECTED_REVISION}.")
 
-        # 3. Full catalog introspection.
+        # 3. Full historical catalog introspection and runtime constraint checks.
         with engine.connect() as conn:
             verify_upgraded_schema(conn)
-        print("OK: Verified 4 tables, 34 columns, 16 constraints, 7 backing + 4 explicit indexes.")
+        print("OK: Verified 4 core tables, 34 columns, 16 constraints, 7 backing + 4 explicit indexes.")
 
-        # 4. Runtime constraint and savepoint tests.
         verify_runtime_constraints(engine)
-        print("OK: Verified all positive/negative runtime constraints and rollback cleanup.")
+        print("OK: Verified all historical positive/negative runtime constraints and rollback cleanup.")
 
-        # 5. Revalidate target before downgrade, then downgrade head -> base.
+        # 4. Additive authentication migration: upgrade c6706b1eb6ae -> head (41b22b63caf2).
+        run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
+        head_out = run_alembic(
+            ["current"], alembic_env, password_to_redact=password
+        ).strip()
+        if EXPECTED_HEAD_REVISION not in head_out:
+            raise VerificationError(
+                f"Expected alembic current to include {EXPECTED_HEAD_REVISION}, "
+                f"got: {head_out!r}."
+            )
+        with engine.connect() as conn:
+            verify_head_schema(conn)
+        verify_single_admin_runtime_constraint(engine)
+        print(
+            f"OK: Upgraded {EXPECTED_REVISION} -> {EXPECTED_HEAD_REVISION} "
+            "and verified 10 tables plus ux_users_single_admin."
+        )
+
+        # 5. Revalidate target before downgrade; test step-down to c6706b1eb6ae then base.
         with engine.connect() as conn:
             verify_target_identity(
                 conn,
                 require_empty_schema=False,
-                allowed_tables=EXPECTED_UPGRADED_TABLES,
+                allowed_tables=EXPECTED_HEAD_UPGRADED_TABLES,
             )
+        run_alembic(["downgrade", EXPECTED_REVISION], alembic_env, password_to_redact=password)
+        with engine.connect() as conn:
+            verify_upgraded_schema(conn)
+        print(f"OK: Downgraded {EXPECTED_HEAD_REVISION} -> {EXPECTED_REVISION} preserving 4 core tables.")
+
         run_alembic(["downgrade", "base"], alembic_env, password_to_redact=password)
         post_down_current = run_alembic(
             ["current"], alembic_env, password_to_redact=password
@@ -1133,21 +1238,21 @@ def main() -> int:
             verify_downgraded_schema(conn)
         print("OK: Revalidated target, downgraded to base, and verified clean removal.")
 
-        # 6. Upgrade base -> head again and repeat full schema introspection.
+        # 6. Upgrade base -> head directly and verify full head schema.
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
         reupgrade_current = run_alembic(
             ["current"], alembic_env, password_to_redact=password
         ).strip()
-        if EXPECTED_REVISION not in reupgrade_current:
+        if EXPECTED_HEAD_REVISION not in reupgrade_current:
             raise VerificationError(
-                f"Expected alembic current to include {EXPECTED_REVISION} after re-upgrade, "
+                f"Expected alembic current to include {EXPECTED_HEAD_REVISION} after re-upgrade, "
                 f"got: {reupgrade_current!r}."
             )
         with engine.connect() as conn:
-            verify_upgraded_schema(conn)
-        print(f"OK: Re-upgraded base -> {EXPECTED_REVISION} and re-verified catalog schema.")
+            verify_head_schema(conn)
+        print(f"OK: Re-upgraded base -> {EXPECTED_HEAD_REVISION} and re-verified head schema.")
 
-        # 7. Run alembic check for ORM metadata drift.
+        # 7. Run alembic check for ORM metadata drift across all 10 tables.
         run_alembic(["check"], alembic_env, password_to_redact=password)
         print("OK: 'alembic check' confirmed zero schema drift against ORM metadata.")
     finally:
