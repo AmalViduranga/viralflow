@@ -18,7 +18,7 @@ import sys
 import uuid
 
 import psycopg
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, bindparam, create_engine, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -1567,11 +1567,30 @@ def verify_multi_user_precheck(
     """Verify 41b22b63caf2 safely rejects a multi-user database without modifying rows."""
     email_1 = "ci-precheck-1@example.invalid"
     email_2 = "ci-precheck-2@example.invalid"
+    inserted_ids: list[uuid.UUID] = []
     with engine.begin() as conn:
-        conn.execute(
-            text("INSERT INTO users (email, password_hash) VALUES (:e1, 'h1'), (:e2, 'h2')"),
-            {"e1": email_1, "e2": email_2},
+        inserted_ids = [
+            row[0]
+            for row in conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES (:e1, 'h1'), (:e2, 'h2') RETURNING id"
+                ),
+                {"e1": email_1, "e2": email_2},
+            ).all()
+        ]
+    if len(inserted_ids) != 2:
+        raise VerificationError(
+            f"Expected 2 synthetic user IDs from precheck fixture insert, got {len(inserted_ids)}."
         )
+
+    scoped_count_stmt = text(
+        "SELECT COUNT(*) FROM users WHERE id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+    scoped_delete_stmt = text(
+        "DELETE FROM users WHERE id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+
     try:
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
@@ -1597,10 +1616,12 @@ def verify_multi_user_precheck(
             )
 
         with engine.connect() as conn:
-            remaining_count = conn.execute(text("SELECT COUNT(*) FROM users")).scalar_one()
+            remaining_count = conn.execute(
+                scoped_count_stmt, {"ids": inserted_ids}
+            ).scalar_one()
             if remaining_count != 2:
                 raise VerificationError(
-                    f"Expected multi-user precheck failure to preserve 2 user rows, found {remaining_count}."
+                    f"Expected multi-user precheck failure to preserve 2 synthetic user rows, found {remaining_count}."
                 )
             versions = [
                 r[0]
@@ -1611,36 +1632,27 @@ def verify_multi_user_precheck(
                     f"Expected alembic_version to remain [{EXPECTED_REVISION!r}] after precheck failure, got {versions!r}."
                 )
     finally:
-        with engine.begin() as conn:
-            conn.execute(text("DELETE FROM users"))
+        if inserted_ids:
+            with engine.begin() as conn:
+                conn.execute(scoped_delete_stmt, {"ids": inserted_ids})
 
 
 def verify_head_runtime_constraints(engine: Engine) -> None:
-    """Verify single-admin enforcement, TOTP ORM flushes, enrollment bindings, and partial uniques."""
+    """Verify single-admin enforcement, TOTP ORM flushes, enrollment bindings, and partial uniques.
+
+    Each negative assertion is ordered so that it violates exactly one database
+    constraint (avoiding overlapping partial-unique vs CHECK/FK collisions).
+    """
     now = datetime.now(UTC)
     with engine.connect() as conn:
         outer_tx = conn.begin()
         try:
             with Session(bind=conn, autoflush=False, expire_on_commit=False) as session:
-                # 1. Insert single administrator via real ORM model & verify single-admin index.
+                # 1. Insert single administrator & challenges via ORM (0 TOTP credentials exist yet).
                 user = User(
                     email="ci-admin-1@example.invalid",
                     password_hash="synthetic-argon2id-hash-1",
                 )
-                session.add(user)
-                session.flush()
-                user_id = user.id
-
-                _expect_pg_error(
-                    conn,
-                    "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
-                    {"email": "ci-admin-2@example.invalid", "pw": "synthetic-hash-2"},
-                    expected_sqlstate="23505",
-                    expected_constraint="ux_users_single_admin",
-                    case_name="second administrator rejected by ux_users_single_admin",
-                )
-
-                # 2. Successful pending TOTP enrollment binding via ORM.
                 challenge_1 = AuthChallenge(
                     user=user,
                     token_digest="ci-challenge-digest-001",
@@ -1655,37 +1667,23 @@ def verify_head_runtime_constraints(engine: Engine) -> None:
                     device_label="CI Mobile",
                     expires_at=now + timedelta(minutes=5),
                 )
-                cred_1 = AuthTotpCredential(
-                    user=user,
-                    enrollment_challenge=challenge_1,
-                    secret_ciphertext="ci-synthetic-aead-ciphertext-1",
-                    key_version="v1",
-                    algorithm=TotpAlgorithm.SHA1.value,
-                    digits=6,
-                    period_seconds=30,
-                    status=TotpCredentialStatus.PENDING.value,
-                )
-                session.add_all([challenge_1, challenge_2, cred_1])
+                session.add_all([user, challenge_1, challenge_2])
                 session.flush()
+                user_id = user.id
 
-                if cred_1.user_id != user_id or cred_1.enrollment_challenge_id != challenge_1.id:
-                    raise VerificationError(
-                        "Pending TOTP credential did not persist expected user_id and challenge binding."
-                    )
-
-                # 3. Partial unique index rejects second pending TOTP for the same user.
+                # 2. Single-admin expression unique index rejects a second user.
                 _expect_pg_error(
                     conn,
-                    "INSERT INTO auth_totp_credentials "
-                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status) "
-                    "VALUES (:u, :c, 'ci-cipher-dup-pending', 'v1', 'pending')",
-                    {"u": user_id, "c": challenge_2.id},
+                    "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
+                    {"email": "ci-admin-2@example.invalid", "pw": "synthetic-hash-2"},
                     expected_sqlstate="23505",
-                    expected_constraint="ux_auth_totp_credentials_user_pending",
-                    case_name="second pending TOTP credential rejected",
+                    expected_constraint="ux_users_single_admin",
+                    case_name="second administrator rejected by ux_users_single_admin",
                 )
 
-                # 4. Invalid enrollment bindings rejected (NULL on pending, non-existent challenge).
+                # 3. Pre-enrollment isolated negative checks (0 pending and 0 active TOTP rows exist).
+                #    Each insert below violates strictly one constraint without colliding with
+                #    ux_auth_totp_credentials_user_pending or ux_auth_totp_credentials_user_active.
                 _expect_pg_error(
                     conn,
                     "INSERT INTO auth_totp_credentials "
@@ -1706,8 +1704,49 @@ def verify_head_runtime_constraints(engine: Engine) -> None:
                     expected_constraint="fk_auth_totp_credentials_enrollment_challenge",
                     case_name="pending TOTP with unrelated/non-existent challenge rejected",
                 )
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status, confirmed_at) "
+                    "VALUES (:u, :c, 'ci-cipher-active-bound', 'v1', 'active', :confirmed_at)",
+                    {"u": user_id, "c": challenge_2.id, "confirmed_at": now},
+                    expected_sqlstate="23514",
+                    expected_constraint="ck_auth_totp_credentials_pending_requires_challenge",
+                    case_name="active TOTP with non-null enrollment_challenge_id rejected",
+                )
 
-                # 5. Pending -> active ORM flush clears enrollment_challenge while preserving user_id.
+                # 4. Successful pending TOTP enrollment binding via ORM.
+                cred_1 = AuthTotpCredential(
+                    user=user,
+                    enrollment_challenge=challenge_1,
+                    secret_ciphertext="ci-synthetic-aead-ciphertext-1",
+                    key_version="v1",
+                    algorithm=TotpAlgorithm.SHA1.value,
+                    digits=6,
+                    period_seconds=30,
+                    status=TotpCredentialStatus.PENDING.value,
+                )
+                session.add(cred_1)
+                session.flush()
+
+                if cred_1.user_id != user_id or cred_1.enrollment_challenge_id != challenge_1.id:
+                    raise VerificationError(
+                        "Pending TOTP credential did not persist expected user_id and challenge binding."
+                    )
+
+                # 5. Partial unique index rejects second pending TOTP (valid FK & CHECK; sole violation is 23505).
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status) "
+                    "VALUES (:u, :c, 'ci-cipher-dup-pending', 'v1', 'pending')",
+                    {"u": user_id, "c": challenge_2.id},
+                    expected_sqlstate="23505",
+                    expected_constraint="ux_auth_totp_credentials_user_pending",
+                    case_name="second pending TOTP credential rejected",
+                )
+
+                # 6. Pending -> active ORM flush clears enrollment_challenge while preserving user_id.
                 cred_1.status = TotpCredentialStatus.ACTIVE.value
                 cred_1.confirmed_at = now
                 cred_1.last_used_step = 59000000
@@ -1715,40 +1754,30 @@ def verify_head_runtime_constraints(engine: Engine) -> None:
                 session.flush()
 
                 persisted_active = conn.execute(
-                    text(
-                        "SELECT user_id, status, enrollment_challenge_id "
-                        "FROM auth_totp_credentials WHERE id = :cid"
-                    ),
-                    {"cid": cred_1.id},
+                    select(
+                        AuthTotpCredential.user_id,
+                        AuthTotpCredential.status,
+                        AuthTotpCredential.enrollment_challenge_id,
+                    ).where(AuthTotpCredential.id == cred_1.id)
                 ).one()
                 if persisted_active != (user_id, "active", None):
                     raise VerificationError(
                         f"Pending->active ORM flush persisted unexpected row: {persisted_active!r}."
                     )
 
-                # 6. Partial unique index rejects second active TOTP & check rejects active with challenge.
+                # 7. Partial unique index rejects second active TOTP (valid CHECK; sole violation is 23505).
                 _expect_pg_error(
                     conn,
                     "INSERT INTO auth_totp_credentials "
                     "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status, confirmed_at) "
-                    "VALUES (:u, NULL, 'ci-cipher-dup-active', 'v1', 'active', now())",
-                    {"u": user_id},
+                    "VALUES (:u, NULL, 'ci-cipher-dup-active', 'v1', 'active', :confirmed_at)",
+                    {"u": user_id, "confirmed_at": now},
                     expected_sqlstate="23505",
                     expected_constraint="ux_auth_totp_credentials_user_active",
                     case_name="second active TOTP credential rejected",
                 )
-                _expect_pg_error(
-                    conn,
-                    "INSERT INTO auth_totp_credentials "
-                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status, confirmed_at) "
-                    "VALUES (:u, :c, 'ci-cipher-active-bound', 'v1', 'active', now())",
-                    {"u": user_id, "c": challenge_2.id},
-                    expected_sqlstate="23514",
-                    expected_constraint="ck_auth_totp_credentials_pending_requires_challenge",
-                    case_name="active TOTP with non-null enrollment_challenge_id rejected",
-                )
 
-                # 7. Pending -> disabled ORM flush via inverse side clears binding & preserves user_id.
+                # 8. Pending -> disabled ORM flush via inverse side clears binding & preserves user_id.
                 cred_2 = AuthTotpCredential(
                     user=user,
                     enrollment_challenge=challenge_2,
@@ -1768,11 +1797,11 @@ def verify_head_runtime_constraints(engine: Engine) -> None:
                 session.flush()
 
                 persisted_disabled = conn.execute(
-                    text(
-                        "SELECT user_id, status, enrollment_challenge_id "
-                        "FROM auth_totp_credentials WHERE id = :cid"
-                    ),
-                    {"cid": cred_2.id},
+                    select(
+                        AuthTotpCredential.user_id,
+                        AuthTotpCredential.status,
+                        AuthTotpCredential.enrollment_challenge_id,
+                    ).where(AuthTotpCredential.id == cred_2.id)
                 ).one()
                 if persisted_disabled != (user_id, "disabled", None):
                     raise VerificationError(
