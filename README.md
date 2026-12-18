@@ -2,7 +2,7 @@
 
 AI-powered short-form video generation, trend discovery, automated publishing and analytics platform for YouTube Shorts and Facebook Reels.
 
-> **Project Status:** Early backend foundation phase. Monorepo scaffolding, FastAPI backend (`v0.1.0` with `GET /health` liveness, `GET /ready` database readiness, and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, standard-library console logging, and offline automated tests are implemented; Alembic migrations, ORM domain models, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
+> **Project Status:** Early backend foundation phase. Monorepo scaffolding, FastAPI backend (`v0.1.0` with `GET /health` liveness, `GET /ready` database readiness, and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, Alembic migration framework (no permanent schema revisions yet), standard-library console logging, and offline automated tests are implemented; business ORM domain models, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
 
 ## Project Overview
 
@@ -115,9 +115,10 @@ Although ViralFlow will launch with a single editorial brand (**TwistLoop**), th
 - Initial FastAPI backend setup (`v0.1.0`) with `GET /health` liveness endpoint, OpenAPI/Swagger docs, pinned dependencies, and `pytest` suite
 - Centralized backend environment configuration (`pydantic-settings`), `backend/.env.example`, production safeguards, and standard-library console logging
 - PostgreSQL database foundation with synchronous SQLAlchemy 2.x, Psycopg 3 (`psycopg[binary]`), lazy connection pooling, request-scoped sessions, `GET /ready` readiness endpoint, and offline database tests
+- Alembic migration framework (`alembic==1.20.1`) integrated with centralized settings, remote TLS validation, `Base.metadata`, and offline SQL generation tests (business models and initial schema revision planned)
 
 ### Planned (Not Yet Implemented)
-- Backend ORM domain models, Alembic migrations, authentication, and business APIs
+- Backend ORM domain models, initial schema migration revisions, authentication, and business APIs
 - Frontend React/TypeScript admin dashboard
 - AI worker, provider abstractions, and FFmpeg rendering pipeline
 - YouTube Shorts and Facebook Reels publishing & analytics integrations

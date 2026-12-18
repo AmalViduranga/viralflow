@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. Alembic migrations, ORM domain models, authentication, AI job coordination, containerization, and social publishing are planned for upcoming tasks and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, Alembic migration framework (`alembic==1.20.1`, no permanent schema revisions yet), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. Business ORM domain models, permanent schema migrations, authentication, AI job coordination, containerization, and social publishing are planned for upcoming tasks and are **not yet implemented**.
 
 ## Purpose
 
@@ -13,7 +13,8 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - FastAPI application factory (`create_app(settings=...)`) with lifespan resource cleanup and importable ASGI entry point (`app.main:app`)
 - Single-source application metadata and version (`0.1.0`) in `app/__init__.py`
 - Centralized, validated environment configuration (`app/core/config.py`) using Pydantic v2 and `pydantic-settings` with `lru_cache`-backed `get_settings()`
-- PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
+- PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), model import hub (`models.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), Alembic `NullPool` migration engine helper (`migrations.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
+- Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata` (no permanent schema revisions yet)
 - Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
@@ -23,8 +24,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ## Planned Functionality (Not Yet Implemented)
 
-- Alembic schema migrations (built on `app.db.base.Base.metadata`)
-- Multi-channel domain models (channels, content items, jobs, publishing records) starting with **TwistLoop**
+- Multi-channel ORM domain models (channels, content items, jobs, publishing records) starting with **TwistLoop** and their initial Alembic schema revisions
 - User authentication, authorization, and administrative sessions
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
@@ -34,6 +34,13 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ```text
 backend/
+├── alembic.ini               # Alembic config (no hardcoded database URL)
+├── alembic/
+│   ├── README                # Migration directory overview
+│   ├── env.py                # Online/offline migration runner reusing Settings & Base.metadata
+│   ├── script.py.mako        # Revision template
+│   └── versions/
+│       └── .gitkeep          # Placeholder until first approved schema revision
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -44,6 +51,8 @@ backend/
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── base.py           # Shared SQLAlchemy 2.x DeclarativeBase and naming conventions
+│   │   ├── models.py         # Central ORM model import hub for Alembic autogeneration
+│   │   ├── migrations.py     # NullPool migration engine and URL helpers for Alembic
 │   │   ├── session.py        # Lazy DatabaseManager, session_scope, get_db_manager, get_db
 │   │   └── check.py          # Optional explicit CLI connectivity check (python -m app.db.check)
 │   └── api/
@@ -58,6 +67,7 @@ backend/
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
 │   ├── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
+│   ├── test_migrations.py    # Offline Alembic config, SQL generation, TLS, and NullPool tests
 │   └── test_readiness.py     # GET /ready (200/503), /health independence, and redaction tests
 ├── .env.example              # Safe, tracked environment template (no real secrets)
 ├── requirements.txt          # Pinned runtime dependencies
@@ -72,7 +82,7 @@ backend/
 - **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
 - **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
 - **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container (prebuilt `cp313` `aarch64` wheels exist on PyPI for both `SQLAlchemy==2.1.10` and `psycopg-binary==3.3.10`, pending actual ARM64 testing)
-- **Direct Runtime Dependencies (`requirements.txt`):** `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
+- **Direct Runtime Dependencies (`requirements.txt`):** `alembic==1.20.1`, `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
 - **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
 
 ## Database Architecture
@@ -88,7 +98,7 @@ ViralFlow uses **synchronous SQLAlchemy 2.x** paired with **Psycopg 3 (`psycopg[
   - **Statement timeout (`DB_STATEMENT_TIMEOUT`, default `5s`):** Applied only inside readiness (`GET /ready`) and CLI (`app.db.check`) probes via transaction-local `SELECT set_config('statement_timeout', :timeout_ms, true)` so slow queries fail fast without imposing short timeouts on pooled connections, future Alembic migrations, or unrelated business transactions.
   No background keep-alive queries are run so Neon Free development compute can suspend automatically when idle.
 - **Session Lifecycle & Transaction Ownership:** `get_db()` yields a fresh request-scoped `Session` via `DatabaseManager.session_scope()`, rolls back on unhandled exceptions, and always closes the session in `finally`. Requests are **not** auto-committed; future service-layer code owns explicit commits and rollbacks.
-- **Future Alembic Integration:** `app/db/base.py` defines `Base(DeclarativeBase)` with explicit constraint naming conventions ready for future Alembic migrations (Alembic and domain models are not yet installed or implemented).
+- **Alembic Migration Framework:** `app/db/base.py` defines `Base(DeclarativeBase)` with explicit constraint naming conventions, `app/db/models.py` provides the model import hub for autogeneration, and `alembic/env.py` + `app/db/migrations.py` run migrations with a dedicated `NullPool` engine (business models and permanent schema revisions are not yet implemented).
 - **Provider Portability:** No Neon-specific hostnames, project IDs, or SDKs are hardcoded. The exact same `DATABASE_URL` and pool settings work for Neon PostgreSQL 17 in development and self-managed PostgreSQL on AWS EC2 ARM64 Docker Compose in production.
 
 ### Development Database Setup (Neon PostgreSQL Free) & TLS
@@ -109,6 +119,65 @@ Set-Location backend
 ```
 
 The command loads existing settings, runs only `SELECT 1` with bounded timeouts (`DB_CONNECT_TIMEOUT`, `DB_POOL_TIMEOUT`), disposes the engine on exit, prints only sanitized success or failure messages (never credentials or URLs), and returns exit code `0` on success or `1` on failure.
+
+## Database Migrations (Alembic)
+
+ViralFlow uses **Alembic** (`alembic==1.20.1`) for version-controlled, repeatable PostgreSQL schema evolution. Never use `Base.metadata.create_all()` as a substitute for migrations.
+
+### Architecture & Security Integration
+
+- **No Credentials in `alembic.ini`:** `sqlalchemy.url` is intentionally omitted from `backend/alembic.ini`.
+- **Centralized Settings & TLS Reuse:** Online migrations resolve `DATABASE_URL` through `app.core.config.get_settings()` and `app.db.migrations.create_migration_engine()`, preserving PostgreSQL + Psycopg 3 normalization, remote TLS enforcement, `%`-encoded passwords (passed directly as a SQLAlchemy `URL` object without `ConfigParser` interpolation), and `hide_parameters=True`.
+- **Dedicated `NullPool` Engine:** Online migrations use a short-lived `NullPool` engine with `DB_CONNECT_TIMEOUT`, always disposed in `finally`. The readiness probe's short `DB_STATEMENT_TIMEOUT` is intentionally **not** applied to migrations so long-running DDL is not prematurely canceled.
+- **No App Side Effects:** Running Alembic does not import `app.main`, does not initialize FastAPI, and preserves the `viralflow` logger (`disable_existing_loggers=False`). FastAPI never runs migrations automatically during startup or shutdown.
+- **Model Metadata Discovery:** Future ORM model modules will be imported in `backend/app/db/models.py` so their tables register on `Base.metadata` for autogeneration. Currently `backend/alembic/versions/` contains only `.gitkeep` (no permanent schema revisions yet).
+
+### Safe Offline & Inspection Commands (No Database Changes)
+
+Run from `backend/`:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m alembic --version
+.\.venv\Scripts\python.exe -m alembic heads
+.\.venv\Scripts\python.exe -m alembic history
+.\.venv\Scripts\python.exe -m alembic branches
+.\.venv\Scripts\python.exe -m alembic upgrade head --sql
+```
+
+Offline SQL generation (`--sql`) uses the PostgreSQL + Psycopg 3 dialect directly and requires no `DATABASE_URL` or live database connection.
+
+### Creating, Reviewing & Applying Future Migrations
+
+> **Target Verification Warning:** Before executing any online Alembic command, verify that `DATABASE_URL` points to the intended environment (e.g. `viralflow-dev` in development) and that no conflicting shell environment variable overrides `backend/.env`.
+
+1. **Register New Models:** Import new SQLAlchemy ORM model modules inside `backend/app/db/models.py`.
+2. **Generate a Revision *(connects to target DB for autogenerate — read/compare only)*:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m alembic revision --autogenerate -m "short descriptive summary"
+   ```
+   *(Or create a blank manual revision offline with `alembic revision -m "..."`.)*
+3. **Review Generated Scripts Manually:** Inspect every generated file in `backend/alembic/versions/` before committing—verify constraint/index names, column types, nullability, defaults, data backfills, and confirm no unintended destructive drops exist.
+4. **Preview SQL Offline *(no database changes)*:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m alembic upgrade head --sql
+   ```
+5. **Apply Migrations *(MODIFIES TARGET DATABASE!)*:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m alembic upgrade head
+   ```
+6. **Roll Back Safely *(MODIFIES TARGET DATABASE! — verify backup first)*:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m alembic downgrade -1
+   ```
+   Avoid destructive downgrades in production unless data impact is verified and a fresh backup exists.
+
+### Development Precautions & Production Deployment Strategy
+
+- **Development Precautions:** Never point local development `.env` files at production databases; review autogenerated DDL offline before applying to Neon `viralflow-dev`.
+- **Controlled Deployment Step:** In future production deployments (AWS EC2 / Docker Compose / GitHub Actions), run `alembic upgrade head` as an explicit, single-runner deployment step **before** starting updated application containers—never inside multi-worker web startup hooks.
+- **Single Migration Runner:** Ensure only one deployment job or container runs migrations at a time to avoid concurrent DDL lock contention or conflicting `alembic_version` updates.
+- **Backups & Failed Migrations:** Take a PostgreSQL backup/snapshot before risky or destructive schema changes. PostgreSQL transactional DDL automatically rolls back failed statements within a migration transaction; if a migration fails, inspect logs (without exposing secrets), fix or revert the revision, and re-verify before resuming rollout.
 
 ## Configuration Architecture
 

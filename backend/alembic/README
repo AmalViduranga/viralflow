@@ -1,0 +1,4 @@
+ViralFlow backend database migrations managed with Alembic (SQLAlchemy 2.x + Psycopg 3).
+
+No permanent schema revisions are committed yet. See backend/README.md for
+offline SQL generation, revision creation, review, and deployment procedures.
