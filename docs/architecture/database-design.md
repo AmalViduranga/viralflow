@@ -1,6 +1,6 @@
 # ViralFlow Database Design
 
-> **Status:** Approved architecture specification (VF-007). The initial four core ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) are implemented in `backend/app/models/` (VF-008), and the initial self-contained Alembic migration revision (`c6706b1eb6ae_create_initial_core_tables.py`) is implemented and verified offline (VF-008.1). Isolated live PostgreSQL 17 migration verification and live database application remain **pending**—no physical tables have been created in any live database yet. See [Database ER Diagrams](database-erd.md) and [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md).
+> **Status:** Approved architecture specification (VF-007). The initial four core ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) are implemented in `backend/app/models/` (VF-008), and the initial self-contained Alembic migration revision (`c6706b1eb6ae_create_initial_core_tables.py`) has passed GitHub Actions PostgreSQL 17 CI verification and has been applied and verified with zero schema drift (`alembic check`) on the dedicated development PostgreSQL 17 database (VF-008.1). The remaining 13 domain tables and production database deployment remain **planned** for future tasks. See [Database ER Diagrams](database-erd.md) and [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md).
 
 ## 1. Current Repository Baseline vs. Planned Schema
 
@@ -9,10 +9,10 @@
 | FastAPI backend, settings validation, UTC logging, `/health`, `/ready` | Implemented (`backend/`) |
 | Synchronous SQLAlchemy 2.x + Psycopg 3 engine/session manager (`NullPool` for Alembic) | Implemented (`backend/app/db/`) |
 | Shared `Base(DeclarativeBase)` with PostgreSQL constraint naming convention | Implemented (`backend/app/db/base.py`) |
-| Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented & verified offline (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
+| Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented, CI-verified on PostgreSQL 17, and applied to the development database (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
 | Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
-| Isolated live PostgreSQL 17 migration/constraint verification & live database schema application | **Pending (CI workflow `.github/workflows/backend-migrations.yml` ready; awaiting passing GitHub Actions run)** |
-| Remaining 13 ORM domain models and subsequent Alembic migrations | **Planned (VF-009+)** |
+| Disposable PostgreSQL 17 CI migration/constraint workflow | Implemented & verified (`.github/workflows/backend-migrations.yml`, `backend/scripts/verify_ci_migrations.py`) — VF-008.1 |
+| Remaining 13 ORM domain models, subsequent migrations, & production deployment | **Planned (VF-009+)** |
 | Auth, scheduler, AI worker, quota reservations, publishing, and media cleanup | **Planned (VF-009+)** |
 
 ## 2. Product Decisions Governing the Schema
@@ -488,7 +488,7 @@ VF-007 delivers architecture documentation only. Permanent Alembic migrations mu
 | --- | --- | --- |
 | **VF-007** *(completed)* | Architecture docs, ERDs, ADR only | Approved 17-table design, ER diagrams, and ADR-0001 |
 | **VF-008** *(implemented)* | `users` → `channels` → `channel_settings` → `social_accounts` | First 4 ORM models implemented with explicit composite constraint/index names and offline PostgreSQL DDL tests (`backend/app/models/`, `backend/tests/test_models.py`) |
-| **VF-008.1** *(in progress — offline verified; CI run pending)* | Initial Alembic revision `c6706b1eb6ae` (`create initial core tables`) & CI PG 17 verifier | Self-contained upgrade/downgrade migration implemented and verified offline; GitHub Actions PostgreSQL 17 verification workflow (`.github/workflows/backend-migrations.yml`) and isolated verifier (`backend/scripts/verify_ci_migrations.py`) added; awaiting first passing CI run before marking complete |
+| **VF-008.1** *(implemented & verified)* | Initial Alembic revision `c6706b1eb6ae` (`create initial core tables`) & CI PG 17 verifier | Self-contained migration verified on disposable PostgreSQL 17 in GitHub Actions CI (upgrade, runtime constraints, downgrade, re-upgrade, drift check) and applied once to the dedicated development PostgreSQL 17 database with read-only schema and zero-drift (`alembic check`) verification |
 | **VF-009 / VF-010** | Private admin auth, access controls, channel & preference APIs | Uses VF-008 tables |
 | **Later Increment 1** | `trends`, `schedules`, `content_ideas`, `scripts`, `videos`, `media_assets` | Strictly ordered by FK dependencies |
 | **Later Increment 2** | `publications` | Depends on `channels`, `videos`, `social_accounts` |
