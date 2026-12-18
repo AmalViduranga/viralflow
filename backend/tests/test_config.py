@@ -47,6 +47,10 @@ def test_default_development_settings_without_env_file() -> None:
     assert settings.log_level is LogLevel.INFO
     assert settings.api_docs_enabled is True
     assert settings.database_url is None
+    assert settings.argon2_memory_cost_kib == 19456
+    assert settings.argon2_time_cost == 2
+    assert settings.argon2_parallelism == 1
+    assert settings.argon2_max_concurrency == 2
     assert settings.gemini_api_key is None
 
 
@@ -178,6 +182,10 @@ def test_env_example_loads_cleanly_in_development() -> None:
     assert settings.log_level is LogLevel.INFO
     assert settings.api_docs_enabled is True
     assert settings.database_url is None
+    assert settings.argon2_memory_cost_kib == 19456
+    assert settings.argon2_time_cost == 2
+    assert settings.argon2_parallelism == 1
+    assert settings.argon2_max_concurrency == 2
     assert settings.gemini_api_key is None
 
     with TestClient(create_app(settings=settings)) as client:

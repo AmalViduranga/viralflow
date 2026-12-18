@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models implemented locally and verified offline in `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (implemented locally and verified offline only — **pending live PostgreSQL 17 CI verification and not yet applied to Neon**), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, authentication runtime services/endpoints (`VF-011`–`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models from `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (verified on PostgreSQL 17 CI — **not yet applied to the Neon development database**), **Argon2id password hashing service, offline password/email validation, and secure CLI-only single-administrator bootstrap & password reset (`VF-011`)**, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, HTTP authentication/session endpoints (`VF-012`), TOTP MFA runtime/encryption (`VF-013`), CSRF/CORS/rate-limiting middleware (`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
 
 ## Purpose
 
@@ -15,9 +15,13 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Centralized, validated environment configuration (`app/core/config.py`) using Pydantic v2 and `pydantic-settings` with `lru_cache`-backed `get_settings()`
 - PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), central model import hub (`models.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), Alembic `NullPool` migration engine helper (`migrations.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
 - Core and authentication SQLAlchemy 2.x ORM models (`app/models/`): `User` (`users`, including additive `ux_users_single_admin` expression index), `Channel` (`channels`), `ChannelSettings` (`channel_settings`), `SocialAccount` (`social_accounts`), plus `VF-010` models `AuthSession` (`auth_sessions`), `AuthChallenge` (`auth_challenges`), `AuthTotpCredential` (`auth_totp_credentials`), `AuthRecoveryCode` (`auth_recovery_codes`), `AuthRateLimit` (`auth_rate_limits`), and `AuditLog` (`audit_logs`) with PostgreSQL UUIDs (`gen_random_uuid()`), UTC `timestamptz` timestamps, `ON DELETE RESTRICT` foreign keys, named `CHECK` constraints, expression/partial unique indexes, and safe `__repr__` redaction
+- Password hashing, validation, and administrator CLI lifecycle (`VF-011`):
+  - Resource-bounded Argon2id password hashing service (`app/auth/passwords.py`) using `argon2-cffi==25.1.0` (`m=19456 KiB`, `t=2`, `p=1`, `hash_len=32`, `salt_len=16`, per-process `BoundedSemaphore` concurrency cap defaulting to `2`), genuine dummy hash verification, transparent rehash detection, over-budget/malformed hash protection, and `asyncio.to_thread` async helpers
+  - Offline NIST SP 800-63B / OWASP password policy and email normalization/validation (`app/auth/validation.py`) supporting 14–128 Unicode characters and spaces without silent trimming or external API calls
+  - Atomic single-administrator bootstrap (`python -m app.cli.auth bootstrap-admin`) and CLI password reset (`python -m app.cli.auth reset-password`) in `app/auth/admin_service.py` and `app/cli/auth.py` with TTY-enforced `getpass` entry, rejection of CLI password arguments, single-admin constraint enforcement, multi-device session & open-challenge revocation, active MFA/recovery-code preservation, and sanitized audit logging
 - Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including:
   - Initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the Neon development PostgreSQL 17 database
-  - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — implemented locally and verified offline (SQL compilation and metadata replay); **not yet verified against live PostgreSQL 17 CI and not yet applied to Neon**
+  - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI (`feature/authentication-access-control`); **not yet applied to the Neon development database**
 - Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
@@ -28,7 +32,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 ## Planned Functionality (Not Yet Implemented)
 
 - Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
-- Authentication runtime services, Argon2id CLI bootstrap/recovery, session/MFA endpoints, CSRF middleware, and rate-limiting enforcement (`VF-011`–`VF-014`)
+- HTTP authentication/session endpoints (`VF-012`), TOTP MFA verification/encryption & CLI `reset-mfa`/`rotate-totp-key` (`VF-013`), CSRF/CORS/trusted-proxy/rate-limiting enforcement (`VF-014`), end-to-end auth security tests (`VF-015`), and owner-authorized Neon dev migration application (`VF-016`)
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
 - Containerization (`Dockerfile` / Docker Compose), AWS EC2 deployment, and CI checks
@@ -49,6 +53,14 @@ backend/
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
+│   ├── auth/
+│   │   ├── __init__.py       # Public authentication domain exports
+│   │   ├── admin_service.py  # Atomic single-admin bootstrap and CLI password reset transactions
+│   │   ├── passwords.py      # Concurrency-bounded Argon2id hashing, verification, rehash, and dummy verify
+│   │   └── validation.py     # Offline email normalization and NIST SP 800-63B / OWASP password validation
+│   ├── cli/
+│   │   ├── __init__.py       # Administrative CLI package
+│   │   └── auth.py           # Secure interactive CLI (bootstrap-admin, reset-password)
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── config.py         # Pydantic BaseSettings, URL normalization, and cached get_settings()
@@ -83,7 +95,9 @@ backend/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py           # Pre-collection and per-test environment isolation
+│   ├── test_auth_cli.py      # Offline bootstrap, password reset, rollback, and CLI security tests
 │   ├── test_auth_models.py   # Offline auth/audit ORM metadata, constraints, repr, and PG DDL tests
+│   ├── test_auth_validation.py  # Offline password policy and email normalization/validation tests
 │   ├── test_ci_migration_verifier.py  # Offline safeguard and target-guard tests for CI verifier
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
@@ -91,6 +105,7 @@ backend/
 │   ├── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
 │   ├── test_migrations.py    # Offline Alembic config, SQL generation, TLS, and NullPool tests
 │   ├── test_models.py        # Offline ORM metadata, constraints, relationships, and PG DDL tests
+│   ├── test_password_hashing.py  # Offline Argon2id hashing, rehash, dummy verify, and concurrency tests
 │   └── test_readiness.py     # GET /ready (200/503), /health independence, and redaction tests
 ├── .env.example              # Safe, tracked environment template (no real secrets)
 ├── requirements.txt          # Pinned runtime dependencies
@@ -104,8 +119,8 @@ backend/
 
 - **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
 - **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
-- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container (prebuilt `cp313` `aarch64` wheels exist on PyPI for both `SQLAlchemy==2.1.10` and `psycopg-binary==3.3.10`, pending actual ARM64 testing)
-- **Direct Runtime Dependencies (`requirements.txt`):** `alembic==1.20.1`, `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
+- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container (prebuilt `aarch64` wheels exist on PyPI for `SQLAlchemy==2.1.10`, `psycopg-binary==3.3.10`, `argon2-cffi-bindings==26.2.0` (`cp310-abi3`), and `cffi==2.1.1` (`cp313`), alongside pure-Python `argon2-cffi==25.1.0`; actual ARM64 testing and Argon2id latency benchmarking remain pending)
+- **Direct Runtime Dependencies (`requirements.txt`):** `alembic==1.20.1`, `argon2-cffi==25.1.0`, `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
 - **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
 
 ## Database Architecture
@@ -251,6 +266,10 @@ Configuration is centralized in `backend/app/core/config.py`:
 | `DB_CONNECT_TIMEOUT` | `int` (`1..60`) | `10` | Optional | Psycopg TCP/TLS connection establishment timeout in seconds. |
 | `DB_STATEMENT_TIMEOUT` | `int` (`1..60`) | `5` | Optional | Transaction-local PostgreSQL `statement_timeout` (seconds) applied only to `GET /ready` and `app.db.check`. |
 | `DB_ECHO` | `bool` | `false` | Optional | Enables SQLAlchemy SQL statement logging (`hide_parameters=True` always protects bound parameters). |
+| `ARGON2_MEMORY_COST_KIB` | `int` (`19456..131072`) | `19456` | Optional | Argon2id memory cost in KiB (default `19456` KiB / 19 MiB). When `ARGON2_TIME_COST=1`, requires `>= 47104` KiB (46 MiB). |
+| `ARGON2_TIME_COST` | `int` (`1..10`) | `2` | Optional | Argon2id iteration count (`t=1` permitted only when `ARGON2_MEMORY_COST_KIB >= 47104`). |
+| `ARGON2_PARALLELISM` | `int` (`1..4`) | `1` | Optional | Argon2id lanes/parallelism parameter. |
+| `ARGON2_MAX_CONCURRENCY` | `int` (`1..8`) | `2` | Optional | Per-process semaphore limit on simultaneous Argon2id hash/verify calls (`memory * max_concurrency <= 262144` KiB). |
 | `GEMINI_API_KEY` | `SecretStr \| None` | `None` | Optional | Placeholder for future Gemini API credential (not yet used; blank values become `None`). |
 
 ### Configuration Precedence
@@ -277,6 +296,57 @@ From highest to lowest priority:
 - SQLAlchemy engines always set `hide_parameters=True` and never log raw engine URLs or credentials.
 - Blank placeholder values from `.env.example` (`DATABASE_URL=`, `GEMINI_API_KEY=`) are normalized to `None`.
 - Secrets are never logged, exposed in HTTP responses or OpenAPI metadata, or committed to Git.
+
+## Password Hashing & Administrator CLI (`VF-011`)
+
+ViralFlow implements private single-administrator credential management independently from HTTP routes (`backend/app/auth/` and `backend/app/cli/auth.py`).
+
+### Argon2id Password Hashing Architecture
+
+- **Library & Algorithm:** Uses `argon2-cffi==25.1.0` explicitly configured with `Type.ID` (**Argon2id**, RFC 9106) and library-generated cryptographically random 16-byte salts (`salt_len=16`) and 32-byte derived hashes (`hash_len=32`). Non-Argon2id hashes (`$argon2i$`, `$argon2d$`, bcrypt, scrypt, malformed strings) and tampered hashes exceeding safe memory/time/parallelism limits are rejected safely without raising raw library errors or allocating unbounded memory.
+- **EC2-Safe Defaults:** `ARGON2_MEMORY_COST_KIB=19456` (19 MiB), `ARGON2_TIME_COST=2`, `ARGON2_PARALLELISM=1`, and `ARGON2_MAX_CONCURRENCY=2` match the OWASP recommended minimum Argon2id tier while keeping peak simultaneous hashing RAM at ~38 MiB per process on a ~2 vCPU / 2 GiB RAM host. Configuration validation rejects weak parameters (such as `< 19456` KiB, or `t=1` below 46 MiB) and OOM-unsafe totals (`ARGON2_MEMORY_COST_KIB * ARGON2_MAX_CONCURRENCY > 262144` KiB).
+- **Rehash & Timing Side-Channel Protection:** `PasswordHashingService.needs_rehash()` detects parameter upgrades for future transparent rehashing on login, and `verify_dummy()` executes a genuine Argon2id verification against a lazily created dummy hash matching the active parameters (always returning `False`) to reduce unknown-account timing differences.
+- **Async Event-Loop Safety:** `hash_password_async()`, `verify_password_async()`, and `verify_dummy_async()` offload CPU/memory-intensive Argon2id work via `asyncio.to_thread()` while sharing the same thread-safe `threading.BoundedSemaphore` concurrency guard.
+- **Per-Process Concurrency Limitation:** `ARGON2_MAX_CONCURRENCY` enforces an **in-process** `BoundedSemaphore` (releasing permits deterministically on exceptions and raising `PasswordHashingConcurrencyError` on acquisition timeout). If future deployments run multiple Uvicorn/Gunicorn worker processes, total worst-case simultaneous hashing memory scales as `workers * ARGON2_MAX_CONCURRENCY * ARGON2_MEMORY_COST_KIB`; single-worker deployment or proportionally reduced settings must be maintained on 2 GiB RAM hosts. Exact Argon2id latency on target AWS EC2 Linux ARM64 hardware has not yet been benchmarked and should be measured before tuning parameters upward.
+
+### Offline Password Policy & Email Normalization
+
+- **Password Rules (`app/auth/validation.py`):** Aligned with NIST SP 800-63B and OWASP guidance — 14 to 128 Unicode characters, full Unicode and spaces supported, zero arbitrary uppercase/symbol quotas, rejects empty/whitespace-only inputs, rejects common breached passphrases/keyboard walks/repetitions/project defaults/email reuse using a strictly offline check (zero external API calls), and **never silently trims, truncates, or transforms passwords**.
+- **Email Normalization:** Strips surrounding whitespace and lowercases input (`strip().lower()`) while validating structure, matching `ux_users_email_lower` on `lower(email)`.
+
+### Single-Administrator Bootstrap CLI
+
+> **Prerequisite:** Configure `DATABASE_URL` in `backend/.env` (or runtime environment) and ensure Alembic revisions through `41b22b63caf2` are applied before running against a real database. Never pass credentials on the command line or in environment variables.
+
+From the repository root, change into `backend/` and run from an interactive terminal (TTY):
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.cli.auth bootstrap-admin
+```
+
+- Prompts interactively for the administrator email (for example, `admin@example.invalid`) and twice for a hidden password via `getpass`.
+- Fails closed if `stdin` is not a TTY, if hidden input would fall back to echoing (`GetPassWarning`), or if any password CLI flag (`--password`, `-p`, etc.) is supplied.
+- Enforces the single-administrator invariant via both an existence check and the PostgreSQL `ux_users_single_admin` unique index (race-safe against concurrent bootstrap attempts; never overwrites an existing administrator).
+- Persists only the Argon2id hash and records a sanitized `admin.bootstrapped` event in `audit_logs` within a single atomic transaction, rolling back completely on any failure.
+
+### Administrator Password Reset CLI
+
+From the repository root, change into `backend/` and run from an interactive terminal (TTY):
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.cli.auth reset-password
+```
+
+- Prompts twice for a new hidden password via `getpass`, validates exact confirmation and password policy (including rejecting reuse of the administrator's email), and hashes with Argon2id.
+- Executes inside one atomic PostgreSQL transaction: locks the existing `users` row (`SELECT ... FOR UPDATE`), updates `users.password_hash` and `updated_at = now()`, revokes all active `auth_sessions` across all devices (`revoke_reason = 'password_reset'`), disables any abandoned `pending` `auth_totp_credentials` bound to open challenges, revokes all outstanding unconsumed/unrevoked `auth_challenges` (preserving consumed/previously revoked history), **strictly preserves active `auth_totp_credentials` and `auth_recovery_codes`** (never disables MFA), and writes a sanitized `auth.password_reset_cli` event to `audit_logs`.
+- Rolls back completely on any failure and disposes SQLAlchemy sessions/engines cleanly in `finally`.
+
+### Authentication Implementation Status
+
+- **Implemented (`VF-010`, `VF-011`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), Argon2id password hashing service, offline password/email validation, and CLI `bootstrap-admin` / `reset-password`.
+- **Pending (`VF-012`–`VF-016`):** HTTP login/logout/session endpoints, TOTP enrollment/verification/encryption and CLI `reset-mfa`/`rotate-totp-key`/`revoke-all-sessions`, CSRF/CORS/rate-limiting enforcement, end-to-end auth security tests, and owner-authorized Neon development migration application.
 
 ## Logging Configuration
 

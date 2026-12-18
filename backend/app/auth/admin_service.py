@@ -1,0 +1,273 @@
+"""Atomic database operations for single-administrator bootstrap and password reset."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import uuid
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.auth.passwords import PasswordHashingService
+from app.auth.validation import normalize_and_validate_email, validate_password
+from app.models.audit_log import AuditLog
+from app.models.auth_challenge import AuthChallenge
+from app.models.auth_session import AuthSession, AuthSessionRevokeReason
+from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
+from app.models.user import User
+
+AUDIT_ACTION_ADMIN_BOOTSTRAPPED = "admin.bootstrapped"
+AUDIT_ACTION_PASSWORD_RESET_CLI = "auth.password_reset_cli"
+_SINGLE_ADMIN_CONSTRAINTS: frozenset[str] = frozenset(
+    {"ux_users_single_admin", "ux_users_email_lower"}
+)
+
+
+class AdminLifecycleError(RuntimeError):
+    """Base error for administrator bootstrap and CLI recovery operations."""
+
+
+class AdminAlreadyExistsError(AdminLifecycleError):
+    """Raised when attempting to bootstrap a second administrator account."""
+
+
+class AdminNotFoundError(AdminLifecycleError):
+    """Raised when CLI password reset is invoked with no administrator account."""
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapAdminResult:
+    """Sanitized result returned after bootstrapping the single administrator."""
+
+    user_id: uuid.UUID
+    email: str
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordResetResult:
+    """Sanitized summary returned after a CLI administrator password reset."""
+
+    user_id: uuid.UUID
+    email: str
+    revoked_sessions_count: int
+    revoked_challenges_count: int
+    disabled_pending_totp_count: int
+
+
+def _is_single_admin_conflict(exc: IntegrityError) -> bool:
+    """Identify PostgreSQL/unique-index conflicts enforcing single-admin uniqueness."""
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    if constraint_name in _SINGLE_ADMIN_CONSTRAINTS:
+        return True
+
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate == "23505" and (
+        constraint_name is None or constraint_name in _SINGLE_ADMIN_CONSTRAINTS
+    ):
+        return True
+
+    rendered = str(orig).lower()
+    if any(name in rendered for name in _SINGLE_ADMIN_CONSTRAINTS):
+        return True
+    if "unique constraint" in rendered and "users" in rendered:
+        return True
+    return False
+
+
+def bootstrap_admin(
+    session: Session,
+    *,
+    email: str,
+    password: str,
+    password_hasher: PasswordHashingService,
+) -> BootstrapAdminResult:
+    """Create the single private ViralFlow administrator in one atomic transaction.
+
+    Enforces the single-administrator invariant via both a pre-check and the
+    PostgreSQL ``ux_users_single_admin`` unique index so concurrent bootstrap
+    attempts can never create a second administrator or overwrite an existing
+    account. Persists only the Argon2id hash and records ``admin.bootstrapped``
+    in ``audit_logs`` atomically.
+    """
+    normalized_email = normalize_and_validate_email(email)
+    validate_password(password, email=normalized_email)
+    password_hash = password_hasher.hash_password(password)
+
+    try:
+        existing_admin_id = session.execute(
+            select(User.id).limit(1)
+        ).scalar_one_or_none()
+        if existing_admin_id is not None:
+            session.rollback()
+            raise AdminAlreadyExistsError(
+                "An administrator account already exists."
+            )
+
+        admin = User(
+            id=uuid.uuid4(),
+            email=normalized_email,
+            password_hash=password_hash,
+            is_active=True,
+        )
+        session.add(admin)
+        session.flush()
+
+        audit_event = AuditLog(
+            actor_id=admin.id,
+            channel_id=None,
+            action=AUDIT_ACTION_ADMIN_BOOTSTRAPPED,
+            entity_type="user",
+            entity_id=admin.id,
+            details={"method": "cli"},
+        )
+        session.add(audit_event)
+        session.commit()
+    except AdminAlreadyExistsError:
+        raise
+    except IntegrityError as exc:
+        session.rollback()
+        if _is_single_admin_conflict(exc):
+            raise AdminAlreadyExistsError(
+                "An administrator account already exists."
+            ) from None
+        raise
+    except Exception:
+        session.rollback()
+        raise
+
+    return BootstrapAdminResult(user_id=admin.id, email=normalized_email)
+
+
+def reset_admin_password(
+    session: Session,
+    *,
+    new_password: str,
+    password_hasher: PasswordHashingService,
+) -> PasswordResetResult:
+    """Reset the single administrator's password atomically via CLI recovery.
+
+    Within a single database transaction:
+    1. Locks the existing administrator row (``SELECT ... FOR UPDATE``).
+    2. Validates the password against ViralFlow's policy and administrator email.
+    3. Updates ``users.password_hash`` with a fresh Argon2id hash and sets
+       ``updated_at = now()``.
+    4. Revokes all active ``auth_sessions`` across all devices with
+       ``revoke_reason = 'password_reset'``.
+    5. Disables any abandoned ``pending`` ``auth_totp_credentials`` bound to
+       outstanding unconsumed challenges while strictly preserving ``active``
+       TOTP MFA credentials and ``auth_recovery_codes``.
+    6. Revokes all outstanding unconsumed/unrevoked ``auth_challenges`` while
+       preserving already consumed or previously revoked challenge history.
+    7. Records a sanitized ``auth.password_reset_cli`` event in ``audit_logs``.
+    """
+    validate_password(new_password)
+
+    try:
+        admin = session.execute(
+            select(User)
+            .order_by(User.created_at.asc(), User.id.asc())
+            .with_for_update()
+            .limit(1)
+        ).scalar_one_or_none()
+        if admin is None:
+            session.rollback()
+            raise AdminNotFoundError(
+                "No administrator account exists. Run 'bootstrap-admin' first."
+            )
+
+        validate_password(new_password, email=admin.email)
+        new_hash = password_hasher.hash_password(new_password)
+
+        session.execute(
+            update(User)
+            .where(User.id == admin.id)
+            .values(
+                password_hash=new_hash,
+                updated_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+        sessions_result = session.execute(
+            update(AuthSession)
+            .where(
+                AuthSession.user_id == admin.id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .values(
+                revoked_at=func.now(),
+                revoke_reason=AuthSessionRevokeReason.PASSWORD_RESET.value,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        revoked_sessions_count = max(int(sessions_result.rowcount or 0), 0)
+
+        outstanding_challenge_ids = select(AuthChallenge.id).where(
+            AuthChallenge.user_id == admin.id,
+            AuthChallenge.consumed_at.is_(None),
+            AuthChallenge.revoked_at.is_(None),
+        )
+        pending_totp_result = session.execute(
+            update(AuthTotpCredential)
+            .where(
+                AuthTotpCredential.user_id == admin.id,
+                AuthTotpCredential.status == TotpCredentialStatus.PENDING.value,
+                AuthTotpCredential.enrollment_challenge_id.in_(
+                    outstanding_challenge_ids
+                ),
+            )
+            .values(
+                status=TotpCredentialStatus.DISABLED.value,
+                disabled_at=func.now(),
+                enrollment_challenge_id=None,
+                updated_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        disabled_pending_totp_count = max(int(pending_totp_result.rowcount or 0), 0)
+
+        challenges_result = session.execute(
+            update(AuthChallenge)
+            .where(
+                AuthChallenge.user_id == admin.id,
+                AuthChallenge.consumed_at.is_(None),
+                AuthChallenge.revoked_at.is_(None),
+            )
+            .values(revoked_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        revoked_challenges_count = max(int(challenges_result.rowcount or 0), 0)
+
+        audit_event = AuditLog(
+            actor_id=admin.id,
+            channel_id=None,
+            action=AUDIT_ACTION_PASSWORD_RESET_CLI,
+            entity_type="user",
+            entity_id=admin.id,
+            details={
+                "method": "cli",
+                "revoked_sessions_count": revoked_sessions_count,
+                "revoked_challenges_count": revoked_challenges_count,
+                "disabled_pending_totp_count": disabled_pending_totp_count,
+                "mfa_preserved": True,
+            },
+        )
+        session.add(audit_event)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return PasswordResetResult(
+        user_id=admin.id,
+        email=admin.email,
+        revoked_sessions_count=revoked_sessions_count,
+        revoked_challenges_count=revoked_challenges_count,
+        disabled_pending_totp_count=disabled_pending_totp_count,
+    )

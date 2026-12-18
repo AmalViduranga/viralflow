@@ -24,6 +24,21 @@ SECURE_REMOTE_SSL_MODES: frozenset[str] = frozenset(
     {"require", "verify-ca", "verify-full"}
 )
 
+ARGON2_DEFAULT_MEMORY_COST_KIB = 19456
+ARGON2_DEFAULT_TIME_COST = 2
+ARGON2_DEFAULT_PARALLELISM = 1
+ARGON2_DEFAULT_MAX_CONCURRENCY = 2
+ARGON2_MIN_MEMORY_COST_KIB = 19456
+ARGON2_OWASP_T1_MIN_MEMORY_COST_KIB = 47104
+ARGON2_MAX_MEMORY_COST_KIB = 131072
+ARGON2_MAX_CONCURRENT_MEMORY_KIB = 262144
+ARGON2_MIN_TIME_COST = 1
+ARGON2_MAX_TIME_COST = 10
+ARGON2_MIN_PARALLELISM = 1
+ARGON2_MAX_PARALLELISM = 4
+ARGON2_MIN_CONCURRENCY = 1
+ARGON2_MAX_CONCURRENCY = 8
+
 
 def _get_single_query_param(url: URL, key: str) -> str | None:
     """Return a single query parameter value, rejecting duplicate definitions."""
@@ -181,6 +196,26 @@ class Settings(BaseSettings):
     db_connect_timeout: int = Field(default=10, ge=1, le=60)
     db_statement_timeout: int = Field(default=5, ge=1, le=60)
     db_echo: bool = Field(default=False)
+    argon2_memory_cost_kib: int = Field(
+        default=ARGON2_DEFAULT_MEMORY_COST_KIB,
+        ge=ARGON2_MIN_MEMORY_COST_KIB,
+        le=ARGON2_MAX_MEMORY_COST_KIB,
+    )
+    argon2_time_cost: int = Field(
+        default=ARGON2_DEFAULT_TIME_COST,
+        ge=ARGON2_MIN_TIME_COST,
+        le=ARGON2_MAX_TIME_COST,
+    )
+    argon2_parallelism: int = Field(
+        default=ARGON2_DEFAULT_PARALLELISM,
+        ge=ARGON2_MIN_PARALLELISM,
+        le=ARGON2_MAX_PARALLELISM,
+    )
+    argon2_max_concurrency: int = Field(
+        default=ARGON2_DEFAULT_MAX_CONCURRENCY,
+        ge=ARGON2_MIN_CONCURRENCY,
+        le=ARGON2_MAX_CONCURRENCY,
+    )
     gemini_api_key: SecretStr | None = Field(default=None)
 
     @field_validator("app_env", mode="before")
@@ -231,6 +266,32 @@ class Settings(BaseSettings):
                 )
             if "api_docs_enabled" not in self.model_fields_set:
                 object.__setattr__(self, "api_docs_enabled", False)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_argon2_resource_bounds(self) -> "Settings":
+        """Enforce OWASP strength floor and 2 GiB host memory ceiling for Argon2id."""
+        if (
+            self.argon2_time_cost == 1
+            and self.argon2_memory_cost_kib < ARGON2_OWASP_T1_MIN_MEMORY_COST_KIB
+        ):
+            raise ValueError(
+                "ARGON2_TIME_COST=1 requires ARGON2_MEMORY_COST_KIB >= "
+                f"{ARGON2_OWASP_T1_MIN_MEMORY_COST_KIB} (46 MiB) per OWASP Argon2id guidance."
+            )
+        if self.argon2_memory_cost_kib < 8 * self.argon2_parallelism:
+            raise ValueError(
+                "ARGON2_MEMORY_COST_KIB must be at least 8 * ARGON2_PARALLELISM."
+            )
+        if (
+            self.argon2_memory_cost_kib * self.argon2_max_concurrency
+            > ARGON2_MAX_CONCURRENT_MEMORY_KIB
+        ):
+            raise ValueError(
+                "Total concurrent Argon2id memory "
+                "(ARGON2_MEMORY_COST_KIB * ARGON2_MAX_CONCURRENCY) "
+                f"must not exceed {ARGON2_MAX_CONCURRENT_MEMORY_KIB} KiB (256 MiB)."
+            )
         return self
 
     def get_database_url(self) -> URL | None:
