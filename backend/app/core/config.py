@@ -39,6 +39,25 @@ ARGON2_MAX_PARALLELISM = 4
 ARGON2_MIN_CONCURRENCY = 1
 ARGON2_MAX_CONCURRENCY = 8
 
+AUTH_SESSION_DEFAULT_IDLE_TIMEOUT_SECONDS = 1800
+AUTH_SESSION_MIN_IDLE_TIMEOUT_SECONDS = 60
+AUTH_SESSION_MAX_IDLE_TIMEOUT_SECONDS = 86400
+AUTH_SESSION_DEFAULT_ABSOLUTE_LIFETIME_SECONDS = 86400
+AUTH_SESSION_MIN_ABSOLUTE_LIFETIME_SECONDS = 300
+AUTH_SESSION_MAX_ABSOLUTE_LIFETIME_SECONDS = 604800
+AUTH_SESSION_DEFAULT_ACTIVITY_UPDATE_INTERVAL_SECONDS = 60
+AUTH_SESSION_MIN_ACTIVITY_UPDATE_INTERVAL_SECONDS = 1
+AUTH_SESSION_MAX_ACTIVITY_UPDATE_INTERVAL_SECONDS = 3600
+AUTH_SESSION_DEFAULT_MAX_ACTIVE = 10
+AUTH_SESSION_MIN_MAX_ACTIVE = 1
+AUTH_SESSION_MAX_ACTIVE_CAP = 50
+AUTH_CHALLENGE_DEFAULT_TTL_SECONDS = 300
+AUTH_CHALLENGE_MIN_TTL_SECONDS = 60
+AUTH_CHALLENGE_MAX_TTL_SECONDS = 900
+AUTH_SESSION_DEFAULT_RETENTION_DAYS = 7
+AUTH_SESSION_MIN_RETENTION_DAYS = 1
+AUTH_SESSION_MAX_RETENTION_DAYS = 90
+
 
 def _get_single_query_param(url: URL, key: str) -> str | None:
     """Return a single query parameter value, rejecting duplicate definitions."""
@@ -216,6 +235,37 @@ class Settings(BaseSettings):
         ge=ARGON2_MIN_CONCURRENCY,
         le=ARGON2_MAX_CONCURRENCY,
     )
+    auth_session_idle_timeout_seconds: int = Field(
+        default=AUTH_SESSION_DEFAULT_IDLE_TIMEOUT_SECONDS,
+        ge=AUTH_SESSION_MIN_IDLE_TIMEOUT_SECONDS,
+        le=AUTH_SESSION_MAX_IDLE_TIMEOUT_SECONDS,
+    )
+    auth_session_absolute_lifetime_seconds: int = Field(
+        default=AUTH_SESSION_DEFAULT_ABSOLUTE_LIFETIME_SECONDS,
+        ge=AUTH_SESSION_MIN_ABSOLUTE_LIFETIME_SECONDS,
+        le=AUTH_SESSION_MAX_ABSOLUTE_LIFETIME_SECONDS,
+    )
+    auth_session_activity_update_interval_seconds: int = Field(
+        default=AUTH_SESSION_DEFAULT_ACTIVITY_UPDATE_INTERVAL_SECONDS,
+        ge=AUTH_SESSION_MIN_ACTIVITY_UPDATE_INTERVAL_SECONDS,
+        le=AUTH_SESSION_MAX_ACTIVITY_UPDATE_INTERVAL_SECONDS,
+    )
+    auth_session_max_active: int = Field(
+        default=AUTH_SESSION_DEFAULT_MAX_ACTIVE,
+        ge=AUTH_SESSION_MIN_MAX_ACTIVE,
+        le=AUTH_SESSION_MAX_ACTIVE_CAP,
+    )
+    auth_challenge_ttl_seconds: int = Field(
+        default=AUTH_CHALLENGE_DEFAULT_TTL_SECONDS,
+        ge=AUTH_CHALLENGE_MIN_TTL_SECONDS,
+        le=AUTH_CHALLENGE_MAX_TTL_SECONDS,
+    )
+    auth_session_retention_days: int = Field(
+        default=AUTH_SESSION_DEFAULT_RETENTION_DAYS,
+        ge=AUTH_SESSION_MIN_RETENTION_DAYS,
+        le=AUTH_SESSION_MAX_RETENTION_DAYS,
+    )
+    auth_cookie_secure: bool = Field(default=True)
     gemini_api_key: SecretStr | None = Field(default=None)
 
     @field_validator("app_env", mode="before")
@@ -291,6 +341,32 @@ class Settings(BaseSettings):
                 "Total concurrent Argon2id memory "
                 "(ARGON2_MEMORY_COST_KIB * ARGON2_MAX_CONCURRENCY) "
                 f"must not exceed {ARGON2_MAX_CONCURRENT_MEMORY_KIB} KiB (256 MiB)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_auth_session_settings(self) -> "Settings":
+        """Enforce coherent session lifetimes, activity throttling, and cookie TLS rules."""
+        if (
+            self.auth_session_idle_timeout_seconds
+            > self.auth_session_absolute_lifetime_seconds
+        ):
+            raise ValueError(
+                "AUTH_SESSION_IDLE_TIMEOUT_SECONDS must not exceed "
+                "AUTH_SESSION_ABSOLUTE_LIFETIME_SECONDS."
+            )
+        if (
+            self.auth_session_activity_update_interval_seconds
+            > self.auth_session_idle_timeout_seconds // 2
+        ):
+            raise ValueError(
+                "AUTH_SESSION_ACTIVITY_UPDATE_INTERVAL_SECONDS must not exceed half of "
+                "AUTH_SESSION_IDLE_TIMEOUT_SECONDS so interactive sessions can refresh safely."
+            )
+        if not self.auth_cookie_secure and self.app_env is not AppEnvironment.DEVELOPMENT:
+            raise ValueError(
+                "AUTH_COOKIE_SECURE=false is permitted only when APP_ENV is 'development' "
+                "for local HTTP development."
             )
         return self
 

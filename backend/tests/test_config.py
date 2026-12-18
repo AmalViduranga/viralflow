@@ -51,6 +51,13 @@ def test_default_development_settings_without_env_file() -> None:
     assert settings.argon2_time_cost == 2
     assert settings.argon2_parallelism == 1
     assert settings.argon2_max_concurrency == 2
+    assert settings.auth_session_idle_timeout_seconds == 1800
+    assert settings.auth_session_absolute_lifetime_seconds == 86400
+    assert settings.auth_session_activity_update_interval_seconds == 60
+    assert settings.auth_session_max_active == 10
+    assert settings.auth_challenge_ttl_seconds == 300
+    assert settings.auth_session_retention_days == 7
+    assert settings.auth_cookie_secure is True
     assert settings.gemini_api_key is None
 
 
@@ -186,6 +193,13 @@ def test_env_example_loads_cleanly_in_development() -> None:
     assert settings.argon2_time_cost == 2
     assert settings.argon2_parallelism == 1
     assert settings.argon2_max_concurrency == 2
+    assert settings.auth_session_idle_timeout_seconds == 1800
+    assert settings.auth_session_absolute_lifetime_seconds == 86400
+    assert settings.auth_session_activity_update_interval_seconds == 60
+    assert settings.auth_session_max_active == 10
+    assert settings.auth_challenge_ttl_seconds == 300
+    assert settings.auth_session_retention_days == 7
+    assert settings.auth_cookie_secure is True
     assert settings.gemini_api_key is None
 
     with TestClient(create_app(settings=settings)) as client:
