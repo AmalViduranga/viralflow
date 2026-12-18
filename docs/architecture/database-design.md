@@ -1,6 +1,6 @@
 # ViralFlow Database Design
 
-> **Status:** Proposed architecture specification for review (VF-007). No ORM models, tables, or permanent Alembic revisions are implemented yet. See [Database ER Diagrams](database-erd.md) and [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md).
+> **Status:** Approved architecture specification (VF-007). The initial four core ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) are now implemented in `backend/app/models/` and registered on `Base.metadata` (VF-008). No physical database tables, permanent Alembic revisions, or live PostgreSQL integration tests exist yet (planned for VF-008.1+). See [Database ER Diagrams](database-erd.md) and [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md).
 
 ## 1. Current Repository Baseline vs. Planned Schema
 
@@ -10,7 +10,9 @@
 | Synchronous SQLAlchemy 2.x + Psycopg 3 engine/session manager (`NullPool` for Alembic) | Implemented (`backend/app/db/`) |
 | Shared `Base(DeclarativeBase)` with PostgreSQL constraint naming convention | Implemented (`backend/app/db/base.py`) |
 | Alembic migration framework (`alembic==1.20.1`, empty `versions/` directory) | Implemented (`backend/alembic/`) |
-| Business ORM models, 17-table schema, and permanent Alembic migrations | **Planned (VF-008+)** |
+| Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
+| Initial Alembic schema migration, physical PostgreSQL tables, & live DB integration tests | **Planned (VF-008.1)** |
+| Remaining 13 ORM domain models and subsequent Alembic migrations | **Planned (VF-009+)** |
 | Auth, scheduler, AI worker, quota reservations, publishing, and media cleanup | **Planned (VF-009+)** |
 
 ## 2. Product Decisions Governing the Schema
@@ -485,7 +487,8 @@ VF-007 delivers architecture documentation only. Permanent Alembic migrations mu
 | Phase | Tables / Scope | Notes |
 | --- | --- | --- |
 | **VF-007** *(current)* | Architecture docs, ERDs, ADR only | No models, no migrations, no live DB commands |
-| **VF-008** | `users` → `channels` → `channel_settings` → `social_accounts` | First 4 tables only; resolve composite constraint naming in `base.py` or explicit names; review & test in isolation before applying; zero real credentials or default passwords in migrations |
+| **VF-008** *(implemented)* | `users` → `channels` → `channel_settings` → `social_accounts` | First 4 ORM models implemented with explicit composite constraint/index names and offline PostgreSQL DDL tests (`backend/app/models/`, `backend/tests/test_models.py`); no physical tables or permanent migrations yet |
+| **VF-008.1** *(next)* | Initial Alembic schema migration & isolated DB verification | Generate, review, and test upgrade/downgrade for the 4 VF-008 tables before applying; zero real credentials or default passwords in migrations |
 | **VF-009 / VF-010** | Private admin auth, access controls, channel & preference APIs | Uses VF-008 tables |
 | **Later Increment 1** | `trends`, `schedules`, `content_ideas`, `scripts`, `videos`, `media_assets` | Strictly ordered by FK dependencies |
 | **Later Increment 2** | `publications` | Depends on `channels`, `videos`, `social_accounts` |
