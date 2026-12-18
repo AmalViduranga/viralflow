@@ -111,7 +111,7 @@ For local development against a Neon PostgreSQL 17 project (for example, `viralf
 
 ### Optional Real Database Connection Verification
 
-After configuring `DATABASE_URL` in `backend/.env` (or in your shell environment), you can explicitly test live PostgreSQL connectivity using the built-in `SELECT 1` CLI check:
+After configuring `DATABASE_URL` in `backend/.env` (or in your shell environment), you can explicitly test live PostgreSQL connectivity using the built-in `SELECT 1` CLI check (from the repository root; skip `Set-Location backend` if you are already in `backend/`):
 
 ```powershell
 Set-Location backend
@@ -134,7 +134,7 @@ ViralFlow uses **Alembic** (`alembic==1.20.1`) for version-controlled, repeatabl
 
 ### Safe Offline & Inspection Commands (No Database Changes)
 
-Run from `backend/`:
+From the repository root, change into `backend/` (skip `Set-Location backend` if you are already inside `backend/`):
 
 ```powershell
 Set-Location backend
@@ -149,14 +149,14 @@ Offline SQL generation (`--sql`) uses the PostgreSQL + Psycopg 3 dialect directl
 
 ### Creating, Reviewing & Applying Future Migrations
 
-> **Target Verification Warning:** Before executing any online Alembic command, verify that `DATABASE_URL` points to the intended environment (e.g. `viralflow-dev` in development) and that no conflicting shell environment variable overrides `backend/.env`.
+> **Target Verification Warning:** Before executing any online Alembic command, verify that `DATABASE_URL` points to the intended environment (e.g. `viralflow-dev` in development) and that no conflicting shell environment variable overrides `backend/.env`. Run the commands below from inside `backend/`.
 
 1. **Register New Models:** Import new SQLAlchemy ORM model modules inside `backend/app/db/models.py`.
-2. **Generate a Revision *(connects to target DB for autogenerate — read/compare only)*:**
+2. **Generate a Revision *(connects to the configured target database)*:**
    ```powershell
    .\.venv\Scripts\python.exe -m alembic revision --autogenerate -m "short descriptive summary"
    ```
-   *(Or create a blank manual revision offline with `alembic revision -m "..."`.)*
+   `--autogenerate` connects to the configured target database and compares its live schema against the registered SQLAlchemy `Base.metadata`. Do not assume autogeneration is strictly read-only: with `compare_server_default=True` enabled, PostgreSQL server-default comparison may evaluate default expressions against the target database. Generating a revision writes only a local migration script under `backend/alembic/versions/` and does **not** automatically apply the schema migration to the database. *(You can also create a blank manual revision offline without a database connection using `.\.venv\Scripts\python.exe -m alembic revision -m "..."`.)*
 3. **Review Generated Scripts Manually:** Inspect every generated file in `backend/alembic/versions/` before committing—verify constraint/index names, column types, nullability, defaults, data backfills, and confirm no unintended destructive drops exist.
 4. **Preview SQL Offline *(no database changes)*:**
    ```powershell
@@ -289,14 +289,14 @@ In `backend/.env.example`, `API_DOCS_ENABLED` is intentionally commented out so 
 
 ### 4. Run the Application Locally
 
-From the `backend/` directory, start Uvicorn bound to `127.0.0.1` (localhost only) with auto-reload for development:
+From the repository root, change into `backend/` (skip `Set-Location backend` if you are already inside `backend/`) and start Uvicorn bound to `127.0.0.1` (localhost only) with auto-reload for development:
 
 ```powershell
 Set-Location backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Or run from the repository root without changing directories:
+Or run directly from the repository root without changing directories:
 
 ```powershell
 .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
@@ -304,7 +304,7 @@ Or run from the repository root without changing directories:
 
 ### 5. Run Automated Tests (Offline)
 
-From the `backend/` directory:
+From the repository root, change into `backend/` (skip `Set-Location backend` if you are already inside `backend/`):
 
 ```powershell
 Set-Location backend

@@ -26,11 +26,20 @@ target_metadata = Base.metadata
 
 
 def _get_injected_settings() -> Settings | None:
-    """Return an optional Settings instance injected via config.attributes."""
-    injected = config.attributes.get("settings")
-    if isinstance(injected, Settings):
-        return injected
-    return None
+    """Return an explicitly injected Settings instance, or None if omitted.
+
+    Raises a static TypeError when the 'settings' key is explicitly supplied
+    with an invalid value (including explicit None) so online migrations never
+    silently fall back to default environment credentials.
+    """
+    if "settings" not in config.attributes:
+        return None
+    injected = config.attributes["settings"]
+    if not isinstance(injected, Settings):
+        raise TypeError(
+            "Alembic config.attributes['settings'] must be a Settings instance."
+        )
+    return injected
 
 
 def run_migrations_offline() -> None:

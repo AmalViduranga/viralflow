@@ -12,13 +12,22 @@ from app.db.session import DatabaseNotConfiguredError
 OFFLINE_POSTGRESQL_URL = URL.create(drivername=PSYCOPG_DRIVER)
 
 
+def _resolve_settings(settings: Settings | None) -> Settings:
+    """Validate an optional Settings override or load centralized Settings."""
+    if settings is None:
+        return get_settings()
+    if not isinstance(settings, Settings):
+        raise TypeError("settings must be a Settings instance.")
+    return settings
+
+
 def get_migration_database_url(settings: Settings | None = None) -> URL:
     """Resolve and validate the PostgreSQL URL required for online migrations.
 
     Reuses the centralized Pydantic Settings validation and PostgreSQL/Psycopg 3
     TLS rules. Never falls back to an insecure or dummy connection string.
     """
-    resolved_settings = settings if settings is not None else get_settings()
+    resolved_settings = _resolve_settings(settings)
     db_url = resolved_settings.get_database_url()
     if db_url is None:
         raise DatabaseNotConfiguredError(
@@ -36,7 +45,7 @@ def create_migration_engine(settings: Settings | None = None) -> Engine:
     omitting the readiness probe's short ``DB_STATEMENT_TIMEOUT`` so schema
     migrations are not prematurely canceled.
     """
-    resolved_settings = settings if settings is not None else get_settings()
+    resolved_settings = _resolve_settings(settings)
     db_url = get_migration_database_url(resolved_settings)
     return create_engine(
         db_url,

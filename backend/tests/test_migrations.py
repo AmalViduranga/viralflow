@@ -31,21 +31,103 @@ from app.main import create_app
 
 ALEMBIC_INI_PATH = BACKEND_DIR / "alembic.ini"
 ALEMBIC_SCRIPT_DIR = BACKEND_DIR / "alembic"
+ALEMBIC_TEMPLATE_FILES: tuple[str, ...] = ("env.py", "script.py.mako", "README")
+
+
+def _create_isolated_alembic_dir(
+    tmp_path: Path,
+    *,
+    source_alembic_dir: Path = ALEMBIC_SCRIPT_DIR,
+    dir_name: str = "alembic",
+) -> Path:
+    """Create an isolated temporary Alembic script directory with an empty versions/."""
+    temp_dir = tmp_path / dir_name
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    for filename in ALEMBIC_TEMPLATE_FILES:
+        shutil.copy2(source_alembic_dir / filename, temp_dir / filename)
+    (temp_dir / "versions").mkdir(exist_ok=True)
+    return temp_dir
+
+
+def _write_temp_revision(
+    versions_dir: Path,
+    *,
+    revision_id: str,
+    down_revision: str | None,
+    table_name: str,
+) -> Path:
+    """Write a temporary Alembic revision creating and dropping a probe table."""
+    revision_file = versions_dir / f"{revision_id}_{table_name}.py"
+    down_rev_repr = repr(down_revision)
+    revision_file.write_text(
+        f'"""Temporary test revision {revision_id}.\n\n'
+        f"Revision ID: {revision_id}\n"
+        f"Revises: {down_revision or ''}\n"
+        "Create Date: 2026-01-01 00:00:00\n"
+        '"""\n\n'
+        "from typing import Sequence, Union\n\n"
+        "from alembic import op\n"
+        "import sqlalchemy as sa\n\n"
+        f"revision: str = {revision_id!r}\n"
+        f"down_revision: Union[str, Sequence[str], None] = {down_rev_repr}\n"
+        "branch_labels: Union[str, Sequence[str], None] = None\n"
+        "depends_on: Union[str, Sequence[str], None] = None\n\n\n"
+        "def upgrade() -> None:\n"
+        "    op.create_table(\n"
+        f"        {table_name!r},\n"
+        '        sa.Column("id", sa.Integer(), primary_key=True),\n'
+        '        sa.Column("slug", sa.String(length=64), nullable=False, unique=True),\n'
+        "    )\n\n\n"
+        "def downgrade() -> None:\n"
+        f"    op.drop_table({table_name!r})\n",
+        encoding="utf-8",
+    )
+    return revision_file
+
+
+def _snapshot_directory(directory: Path) -> dict[str, bytes]:
+    """Capture relative filenames and contents of a directory for invariance checks."""
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _assert_linear_or_empty_revision_graph(script: ScriptDirectory) -> None:
+    """Assert that a revision graph is either empty or strictly single-head linear."""
+    heads = script.get_heads()
+    bases = script.get_bases()
+    revisions = list(script.walk_revisions())
+
+    assert len(heads) <= 1, f"Multiple migration heads detected: {heads}"
+    assert len(bases) <= 1, f"Multiple migration roots detected: {bases}"
+    if revisions:
+        assert len(heads) == 1
+        assert len(bases) == 1
+        for rev in revisions:
+            assert not rev.is_branch_point, f"Unexpected branch point: {rev.revision}"
+            assert not rev.is_merge_point, f"Unexpected merge point: {rev.revision}"
+    else:
+        assert heads == []
+        assert bases == []
 
 
 def _build_alembic_config(
     *,
     script_location: Path = ALEMBIC_SCRIPT_DIR,
-    output_buffer: io.StringIO | None = None,
-    settings: Settings | None = None,
+    settings: object = ...,
+    connection: object = ...,
     configure_logger: bool = False,
 ) -> Config:
     """Create an Alembic Config pointing at the requested script directory."""
-    cfg = Config(str(ALEMBIC_INI_PATH), stdout=output_buffer)
+    cfg = Config(str(ALEMBIC_INI_PATH))
     cfg.set_main_option("script_location", str(script_location))
     cfg.attributes["configure_logger"] = configure_logger
-    if settings is not None:
+    if settings is not ...:
         cfg.attributes["settings"] = settings
+    if connection is not ...:
+        cfg.attributes["connection"] = connection
     return cfg
 
 
@@ -59,14 +141,113 @@ def test_alembic_config_has_no_hardcoded_url_and_discovers_script_directory() ->
     assert (ALEMBIC_SCRIPT_DIR / "versions").is_dir()
 
 
-def test_permanent_revision_graph_is_consistent_and_has_no_branches() -> None:
-    """Permanent repository migration history is linear/empty without branch conflicts."""
+def test_permanent_revision_graph_is_valid_empty_or_linear() -> None:
+    """Permanent repository migration history is either empty or single-head linear."""
     cfg = Config(str(ALEMBIC_INI_PATH))
     script = ScriptDirectory.from_config(cfg)
-    heads = script.get_heads()
-    revisions = list(script.walk_revisions())
-    assert len(heads) <= 1
-    assert len(revisions) == 0
+    _assert_linear_or_empty_revision_graph(script)
+
+
+def test_revision_graph_validation_allows_empty_history(tmp_path: Path) -> None:
+    """An isolated empty migration history passes linear graph validation."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    script = ScriptDirectory.from_config(_build_alembic_config(script_location=temp_dir))
+    _assert_linear_or_empty_revision_graph(script)
+    assert list(script.walk_revisions()) == []
+
+
+def test_revision_graph_validation_allows_single_revision(tmp_path: Path) -> None:
+    """A single valid revision passes linear graph validation."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    _write_temp_revision(
+        temp_dir / "versions",
+        revision_id="0001_init",
+        down_revision=None,
+        table_name="temp_single_table",
+    )
+    script = ScriptDirectory.from_config(_build_alembic_config(script_location=temp_dir))
+    _assert_linear_or_empty_revision_graph(script)
+    assert script.get_heads() == ["0001_init"]
+
+
+def test_revision_graph_validation_allows_sequential_revisions(tmp_path: Path) -> None:
+    """Sequential linear revisions pass graph validation with one head and one base."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    versions_dir = temp_dir / "versions"
+    _write_temp_revision(
+        versions_dir,
+        revision_id="0001_first",
+        down_revision=None,
+        table_name="temp_first_table",
+    )
+    _write_temp_revision(
+        versions_dir,
+        revision_id="0002_second",
+        down_revision="0001_first",
+        table_name="temp_second_table",
+    )
+
+    script = ScriptDirectory.from_config(_build_alembic_config(script_location=temp_dir))
+    _assert_linear_or_empty_revision_graph(script)
+    assert script.get_bases() == ["0001_first"]
+    assert script.get_heads() == ["0002_second"]
+    assert [rev.revision for rev in script.walk_revisions()] == [
+        "0002_second",
+        "0001_first",
+    ]
+
+
+def test_revision_graph_validation_detects_multiple_independent_heads(
+    tmp_path: Path,
+) -> None:
+    """Multiple independent heads are explicitly detected as a graph error."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    versions_dir = temp_dir / "versions"
+    _write_temp_revision(
+        versions_dir,
+        revision_id="0001_branch_a",
+        down_revision=None,
+        table_name="temp_branch_a",
+    )
+    _write_temp_revision(
+        versions_dir,
+        revision_id="0002_branch_b",
+        down_revision=None,
+        table_name="temp_branch_b",
+    )
+
+    script = ScriptDirectory.from_config(_build_alembic_config(script_location=temp_dir))
+    assert set(script.get_heads()) == {"0001_branch_a", "0002_branch_b"}
+    with pytest.raises(AssertionError, match="Multiple migration heads"):
+        _assert_linear_or_empty_revision_graph(script)
+
+
+def test_temp_migration_environment_is_isolated_when_permanent_revisions_exist(
+    tmp_path: Path,
+) -> None:
+    """Temporary environments exclude existing permanent revisions in source versions/."""
+    simulated_source = _create_isolated_alembic_dir(
+        tmp_path, dir_name="simulated_permanent_alembic"
+    )
+    _write_temp_revision(
+        simulated_source / "versions",
+        revision_id="perm_0001",
+        down_revision=None,
+        table_name="simulated_permanent_table",
+    )
+    source_before = _snapshot_directory(simulated_source / "versions")
+
+    isolated_dir = _create_isolated_alembic_dir(
+        tmp_path,
+        source_alembic_dir=simulated_source,
+        dir_name="isolated_test_alembic",
+    )
+    isolated_script = ScriptDirectory.from_config(
+        _build_alembic_config(script_location=isolated_dir)
+    )
+    assert isolated_script.get_heads() == []
+    assert list((isolated_dir / "versions").glob("*.py")) == []
+    assert _snapshot_directory(simulated_source / "versions") == source_before
 
 
 def test_base_metadata_naming_conventions_are_preserved_for_alembic() -> None:
@@ -79,15 +260,21 @@ def test_base_metadata_naming_conventions_are_preserved_for_alembic() -> None:
         assert key in conventions
 
 
-def test_offline_sql_generation_succeeds_on_empty_history_without_db_connection(
+def test_offline_sql_generation_succeeds_on_isolated_empty_history(
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Offline upgrade --sql uses PostgreSQL dialect without DATABASE_URL or engine."""
-    cfg = _build_alembic_config()
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir)
 
-    with patch("app.db.migrations.create_engine") as mock_create_engine:
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
         command.upgrade(cfg, "head", sql=True)
 
+    mock_get_settings.assert_not_called()
     mock_create_engine.assert_not_called()
     sql_output = capsys.readouterr().out
     assert "BEGIN;" in sql_output
@@ -99,40 +286,23 @@ def test_offline_upgrade_and_downgrade_sql_generation_with_temp_revision(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Temporary isolated revision generates valid PostgreSQL upgrade & downgrade SQL."""
-    temp_alembic_dir = tmp_path / "alembic"
-    shutil.copytree(ALEMBIC_SCRIPT_DIR, temp_alembic_dir)
-    versions_dir = temp_alembic_dir / "versions"
-
-    revision_file = versions_dir / "0001_temp_probe_table.py"
-    revision_file.write_text(
-        '"""Temporary test revision for offline SQL verification.\n\n'
-        "Revision ID: 0001_temp_probe\n"
-        "Revises:\n"
-        "Create Date: 2026-01-01 00:00:00\n"
-        '"""\n\n'
-        "from typing import Sequence, Union\n\n"
-        "from alembic import op\n"
-        "import sqlalchemy as sa\n\n"
-        'revision: str = "0001_temp_probe"\n'
-        "down_revision: Union[str, Sequence[str], None] = None\n"
-        "branch_labels: Union[str, Sequence[str], None] = None\n"
-        "depends_on: Union[str, Sequence[str], None] = None\n\n\n"
-        "def upgrade() -> None:\n"
-        '    op.create_table(\n'
-        '        "temp_migration_probe",\n'
-        '        sa.Column("id", sa.Integer(), primary_key=True),\n'
-        '        sa.Column("slug", sa.String(length=64), nullable=False, unique=True),\n'
-        "    )\n\n\n"
-        "def downgrade() -> None:\n"
-        '    op.drop_table("temp_migration_probe")\n',
-        encoding="utf-8",
+    """Isolated temp revision generates valid PostgreSQL upgrade/downgrade SQL."""
+    permanent_before = _snapshot_directory(ALEMBIC_SCRIPT_DIR / "versions")
+    temp_alembic_dir = _create_isolated_alembic_dir(tmp_path)
+    _write_temp_revision(
+        temp_alembic_dir / "versions",
+        revision_id="0001_temp_probe",
+        down_revision=None,
+        table_name="temp_migration_probe",
     )
 
     upgrade_cfg = _build_alembic_config(script_location=temp_alembic_dir)
     downgrade_cfg = _build_alembic_config(script_location=temp_alembic_dir)
 
-    with patch("app.db.migrations.create_engine") as mock_create_engine:
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
         script = ScriptDirectory.from_config(upgrade_cfg)
         assert script.get_heads() == ["0001_temp_probe"]
 
@@ -142,6 +312,7 @@ def test_offline_upgrade_and_downgrade_sql_generation_with_temp_revision(
         command.downgrade(downgrade_cfg, "head:base", sql=True)
         downgrade_sql = capsys.readouterr().out
 
+    mock_get_settings.assert_not_called()
     mock_create_engine.assert_not_called()
 
     assert "CREATE TABLE alembic_version" in upgrade_sql
@@ -158,9 +329,7 @@ def test_offline_upgrade_and_downgrade_sql_generation_with_temp_revision(
     assert "BEGIN;" in downgrade_sql
     assert "COMMIT;" in downgrade_sql
 
-    # Permanent versions directory must remain untouched
-    permanent_py = list((ALEMBIC_SCRIPT_DIR / "versions").glob("*.py"))
-    assert permanent_py == []
+    assert _snapshot_directory(ALEMBIC_SCRIPT_DIR / "versions") == permanent_before
 
 
 def test_migration_engine_preserves_percent_encoded_password_and_tls_with_nullpool() -> None:
@@ -201,13 +370,127 @@ def test_migration_engine_preserves_percent_encoded_password_and_tls_with_nullpo
     assert "options" not in kwargs["connect_args"]
 
 
-def test_online_migration_requires_configured_database_url() -> None:
+@pytest.mark.parametrize(
+    "invalid_settings",
+    [
+        {"database_url": "postgresql://user:FAKE_DICT_SECRET@db.invalid:5432/app"},
+        "postgresql://user:FAKE_STR_SECRET@db.invalid:5432/app",
+        None,
+        12345,
+    ],
+)
+def test_online_migration_rejects_invalid_injected_settings_without_fallback(
+    tmp_path: Path,
+    invalid_settings: object,
+) -> None:
+    """Explicit invalid config.attributes['settings'] raises TypeError without fallback."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir, settings=invalid_settings)
+
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        with pytest.raises(TypeError) as exc_info:
+            command.upgrade(cfg, "head")
+
+    error_text = str(exc_info.value)
+    assert "Settings instance" in error_text
+    assert "FAKE_DICT_SECRET" not in error_text
+    assert "FAKE_STR_SECRET" not in error_text
+    assert "db.invalid" not in error_text
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+
+
+def test_migration_helpers_reject_non_settings_objects_without_leaking_values() -> None:
+    """Direct migration helper calls reject non-Settings objects with a static TypeError."""
+    bad_payload = {"secret": "FAKE_HELPER_SECRET"}
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        with pytest.raises(TypeError) as url_exc:
+            get_migration_database_url(bad_payload)  # type: ignore[arg-type]
+        with pytest.raises(TypeError) as eng_exc:
+            create_migration_engine("FAKE_HELPER_SECRET")  # type: ignore[arg-type]
+
+    assert "FAKE_HELPER_SECRET" not in str(url_exc.value)
+    assert "FAKE_HELPER_SECRET" not in str(eng_exc.value)
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+
+
+def test_online_migration_uses_centralized_get_settings_when_attribute_omitted(
+    tmp_path: Path,
+) -> None:
+    """Normal CLI execution resolves centralized get_settings() when settings is omitted."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir)
+    assert "settings" not in cfg.attributes
+
+    resolved_settings = Settings(
+        database_url=(
+            "postgresql://fakeuser:fakepass@db.example.invalid:5432/viralflow_dev"
+            "?sslmode=require"
+        ),
+        _env_file=None,
+    )
+    fake_engine = MagicMock()
+    fake_conn = MagicMock()
+    fake_engine.connect.return_value.__enter__.return_value = fake_conn
+
+    with (
+        patch(
+            "app.db.migrations.get_settings",
+            return_value=resolved_settings,
+        ) as mock_get_settings,
+        patch("app.db.migrations.create_engine", return_value=fake_engine),
+        patch("alembic.context.configure"),
+        patch("alembic.context.begin_transaction"),
+        patch("alembic.context.run_migrations") as mock_run,
+    ):
+        command.upgrade(cfg, "head")
+
+    mock_get_settings.assert_called_once()
+    mock_run.assert_called_once()
+    fake_engine.connect.assert_called_once()
+    fake_engine.dispose.assert_called_once()
+
+
+def test_online_migration_preserves_caller_owned_injected_connection(
+    tmp_path: Path,
+) -> None:
+    """Injected SQLAlchemy connections run migrations without creating/disposing engines."""
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    caller_conn = MagicMock()
+    cfg = _build_alembic_config(script_location=temp_dir, connection=caller_conn)
+
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+        patch("alembic.context.configure") as mock_configure,
+        patch("alembic.context.begin_transaction"),
+        patch("alembic.context.run_migrations") as mock_run,
+    ):
+        command.upgrade(cfg, "head")
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    mock_configure.assert_called_once()
+    assert mock_configure.call_args.kwargs["connection"] is caller_conn
+    mock_run.assert_called_once()
+    caller_conn.close.assert_not_called()
+
+
+def test_online_migration_requires_configured_database_url(tmp_path: Path) -> None:
     """Online migrations reject missing DATABASE_URL with no insecure fallback."""
     empty_settings = Settings(_env_file=None)
     with pytest.raises(DatabaseNotConfiguredError):
         get_migration_database_url(empty_settings)
 
-    cfg = _build_alembic_config(settings=empty_settings)
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir, settings=empty_settings)
     with patch("app.db.migrations.create_engine") as mock_create_engine:
         with pytest.raises(DatabaseNotConfiguredError):
             command.upgrade(cfg, "head")
@@ -235,7 +518,7 @@ def test_migration_settings_reuse_tls_and_scheme_validation_without_leaking_secr
     assert "input_value=" not in rendered
 
 
-def test_online_migration_disposes_engine_on_success() -> None:
+def test_online_migration_disposes_engine_on_success(tmp_path: Path) -> None:
     """run_migrations_online disposes its NullPool engine after completing."""
     settings = Settings(
         database_url=(
@@ -248,7 +531,8 @@ def test_online_migration_disposes_engine_on_success() -> None:
     fake_conn = MagicMock()
     fake_engine.connect.return_value.__enter__.return_value = fake_conn
 
-    cfg = _build_alembic_config(settings=settings)
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir, settings=settings)
     with (
         patch("app.db.migrations.create_engine", return_value=fake_engine),
         patch("alembic.context.configure"),
@@ -262,7 +546,9 @@ def test_online_migration_disposes_engine_on_success() -> None:
     fake_engine.dispose.assert_called_once()
 
 
-def test_online_migration_disposes_engine_even_on_connection_error() -> None:
+def test_online_migration_disposes_engine_even_on_connection_error(
+    tmp_path: Path,
+) -> None:
     """run_migrations_online always disposes its NullPool engine when connect fails."""
     settings = Settings(
         database_url=(
@@ -276,7 +562,8 @@ def test_online_migration_disposes_engine_even_on_connection_error() -> None:
         "CONNECT", {}, Exception("simulated connection failure")
     )
 
-    cfg = _build_alembic_config(settings=settings)
+    temp_dir = _create_isolated_alembic_dir(tmp_path)
+    cfg = _build_alembic_config(script_location=temp_dir, settings=settings)
     with patch("app.db.migrations.create_engine", return_value=fake_engine):
         with pytest.raises(OperationalError):
             command.upgrade(cfg, "head")
@@ -297,11 +584,10 @@ def test_alembic_execution_does_not_import_fastapi_app() -> None:
     )
     probe = "\n".join(
         [
-            "import io, sys",
+            "import sys",
             "from alembic import command",
             "from alembic.config import Config",
-            "buf = io.StringIO()",
-            "cfg = Config('alembic.ini', stdout=buf)",
+            "cfg = Config('alembic.ini')",
             "command.upgrade(cfg, 'head', sql=True)",
             "assert 'app.main' not in sys.modules, 'app.main must not be imported by Alembic'",
             "print('OK')",
@@ -318,14 +604,16 @@ def test_alembic_execution_does_not_import_fastapi_app() -> None:
     assert result.stdout.strip().splitlines()[-1] == "OK"
 
 
-def test_alembic_logging_preserves_application_logger_and_app_startup() -> None:
+def test_alembic_logging_preserves_application_logger_and_app_startup(
+    tmp_path: Path,
+) -> None:
     """Alembic fileConfig preserves the viralflow logger and does not run migrations on app startup."""
     buffer = io.StringIO()
     app_logger = configure_logging(LogLevel.INFO, stream=buffer)
 
     try:
-        alembic_out = io.StringIO()
-        cfg = _build_alembic_config(output_buffer=alembic_out, configure_logger=True)
+        temp_dir = _create_isolated_alembic_dir(tmp_path)
+        cfg = _build_alembic_config(script_location=temp_dir, configure_logger=True)
         command.upgrade(cfg, "head", sql=True)
 
         assert app_logger.disabled is False
