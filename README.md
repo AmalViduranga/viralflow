@@ -1,8 +1,8 @@
-# ViralFlow
+ # ViralFlow
 
 AI-powered short-form video generation, trend discovery, automated publishing and analytics platform for YouTube Shorts and Facebook Reels.
 
-> **Project Status:** Early backend foundation phase. Monorepo scaffolding, initial FastAPI backend (`v0.1.0` with `GET /health` and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, standard-library console logging, and automated tests are implemented; database schemas, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
+> **Project Status:** Early backend foundation phase. Monorepo scaffolding, FastAPI backend (`v0.1.0` with `GET /health` liveness, `GET /ready` database readiness, and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, standard-library console logging, and offline automated tests are implemented; Alembic migrations, ORM domain models, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
 
 ## Project Overview
 
@@ -65,7 +65,7 @@ viralflow/
 │   ├── workflows/
 │   └── pull_request_template.md
 ├── frontend/                 # Planned React + TypeScript admin dashboard
-├── backend/                  # FastAPI backend (initialized with /health, config, logging, and tests; DB/auth planned)
+├── backend/                  # FastAPI backend (initialized with /health, /ready, config, DB layer, logging, and tests)
 ├── ai-worker/                # Planned background AI and FFmpeg media worker
 ├── infrastructure/           # Deployment, reverse proxy, IaC, and monitoring configs
 │   ├── docker/
@@ -114,9 +114,10 @@ Although ViralFlow will launch with a single editorial brand (**TwistLoop**), th
 - Pull request template for structured change reviews
 - Initial FastAPI backend setup (`v0.1.0`) with `GET /health` liveness endpoint, OpenAPI/Swagger docs, pinned dependencies, and `pytest` suite
 - Centralized backend environment configuration (`pydantic-settings`), `backend/.env.example`, production safeguards, and standard-library console logging
+- PostgreSQL database foundation with synchronous SQLAlchemy 2.x, Psycopg 3 (`psycopg[binary]`), lazy connection pooling, request-scoped sessions, `GET /ready` readiness endpoint, and offline database tests
 
 ### Planned (Not Yet Implemented)
-- Backend domain APIs, authentication, PostgreSQL schema, and Alembic migrations
+- Backend ORM domain models, Alembic migrations, authentication, and business APIs
 - Frontend React/TypeScript admin dashboard
 - AI worker, provider abstractions, and FFmpeg rendering pipeline
 - YouTube Shorts and Facebook Reels publishing & analytics integrations

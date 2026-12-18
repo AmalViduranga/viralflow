@@ -13,6 +13,12 @@ CONFIG_ENV_VARS: tuple[str, ...] = (
     "LOG_LEVEL",
     "API_DOCS_ENABLED",
     "DATABASE_URL",
+    "DB_POOL_SIZE",
+    "DB_MAX_OVERFLOW",
+    "DB_POOL_TIMEOUT",
+    "DB_CONNECT_TIMEOUT",
+    "DB_STATEMENT_TIMEOUT",
+    "DB_ECHO",
     "GEMINI_API_KEY",
 )
 
@@ -25,6 +31,12 @@ _SAFE_COLLECTION_ENV: dict[str, str] = {
     "LOG_LEVEL": "INFO",
     "API_DOCS_ENABLED": "true",
     "DATABASE_URL": "",
+    "DB_POOL_SIZE": "2",
+    "DB_MAX_OVERFLOW": "1",
+    "DB_POOL_TIMEOUT": "10",
+    "DB_CONNECT_TIMEOUT": "10",
+    "DB_STATEMENT_TIMEOUT": "5",
+    "DB_ECHO": "false",
     "GEMINI_API_KEY": "",
 }
 

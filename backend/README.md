@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Early backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), standard-library console logging, `GET /health` liveness endpoint, environment-aware OpenAPI/Swagger docs, and automated `pytest` tests. Database integration (PostgreSQL/SQLAlchemy/Alembic), authentication, AI job coordination, containerization, and social publishing are planned for upcoming tasks and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. Alembic migrations, ORM domain models, authentication, AI job coordination, containerization, and social publishing are planned for upcoming tasks and are **not yet implemented**.
 
 ## Purpose
 
@@ -10,20 +10,21 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ## Implemented Functionality
 
-- FastAPI application factory (`create_app(settings=...)`) and importable ASGI entry point (`app.main:app`)
+- FastAPI application factory (`create_app(settings=...)`) with lifespan resource cleanup and importable ASGI entry point (`app.main:app`)
 - Single-source application metadata and version (`0.1.0`) in `app/__init__.py`
 - Centralized, validated environment configuration (`app/core/config.py`) using Pydantic v2 and `pydantic-settings` with `lru_cache`-backed `get_settings()`
-- Safe secret handling (`SecretStr` masking, blank-to-`None` normalization) and tracked `backend/.env.example` template
+- PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
+- Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
-- Basic liveness endpoint (`GET /health`) with Pydantic response validation, available in all environments
-- Automated `pytest` + `TestClient` suites covering health contracts, configuration validation/precedence, secret protection, and logging behavior
+- Liveness (`GET /health`) and database readiness (`GET /ready`) endpoints with Pydantic response contracts and OpenAPI documentation
+- Offline automated `pytest` + `TestClient` suites covering health, readiness, configuration, database lifecycle, secret protection, and logging behavior
 - Pinned, lightweight runtime (`requirements.txt`) and development (`requirements-dev.txt`) dependency manifests tested locally on Windows and intended for Linux ARM64 deployment (ARM64 integration verification pending)
 
 ## Planned Functionality (Not Yet Implemented)
 
-- PostgreSQL persistence, SQLAlchemy models, and Alembic migrations
-- Multi-channel domain models and query isolation (starting with **TwistLoop**)
+- Alembic schema migrations (built on `app.db.base.Base.metadata`)
+- Multi-channel domain models (channels, content items, jobs, publishing records) starting with **TwistLoop**
 - User authentication, authorization, and administrative sessions
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
@@ -35,26 +36,33 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 backend/
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
-│   ├── main.py               # FastAPI application factory and ASGI entry point (app.main:app)
+│   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
 │   ├── core/
 │   │   ├── __init__.py
-│   │   ├── config.py         # Pydantic BaseSettings, validation, and cached get_settings()
+│   │   ├── config.py         # Pydantic BaseSettings, URL normalization, and cached get_settings()
 │   │   └── logging.py        # Idempotent standard-library UTC console logging
+│   ├── db/
+│   │   ├── __init__.py
+│   │   ├── base.py           # Shared SQLAlchemy 2.x DeclarativeBase and naming conventions
+│   │   ├── session.py        # Lazy DatabaseManager, session_scope, get_db_manager, get_db
+│   │   └── check.py          # Optional explicit CLI connectivity check (python -m app.db.check)
 │   └── api/
 │       ├── __init__.py
 │       └── routes/
 │           ├── __init__.py
-│           └── health.py     # GET /health liveness route
+│           └── health.py     # GET /health liveness and GET /ready database readiness routes
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py           # Pre-collection and per-test environment isolation
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
+│   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
-│   └── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
+│   ├── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
+│   └── test_readiness.py     # GET /ready (200/503), /health independence, and redaction tests
 ├── .env.example              # Safe, tracked environment template (no real secrets)
 ├── requirements.txt          # Pinned runtime dependencies
 ├── requirements-dev.txt      # Runtime + pinned test dependencies
-└── README.md                 # Backend setup, configuration, architecture, and usage guide
+└── README.md                 # Backend setup, configuration, database, and usage guide
 ```
 
 > Note: The local virtual environment (`backend/.venv/`), local environment files (`backend/.env`, `backend/.env.*`), Python bytecode (`__pycache__/`), and test caches (`.pytest_cache/`) are excluded from Git via the repository `.gitignore`.
@@ -63,9 +71,44 @@ backend/
 
 - **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
 - **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
-- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container
-- **Direct Runtime Dependencies (`requirements.txt`):** `fastapi==0.168.2`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `uvicorn==0.58.0`
+- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container (prebuilt `cp313` `aarch64` wheels exist on PyPI for both `SQLAlchemy==2.1.10` and `psycopg-binary==3.3.10`, pending actual ARM64 testing)
+- **Direct Runtime Dependencies (`requirements.txt`):** `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
 - **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
+
+## Database Architecture
+
+ViralFlow uses **synchronous SQLAlchemy 2.x** paired with **Psycopg 3 (`psycopg[binary]`)** and synchronous FastAPI route handlers (`def`) for blocking database I/O:
+
+- **SQLAlchemy 2.x (`app/db/`):** Manages URL parsing (`make_url`), connection pooling, engine lifecycle, `DeclarativeBase` metadata (`app/db/base.py`), and explicit request-scoped sessions (`app/db/session.py`).
+- **Psycopg 3 (`postgresql+psycopg://`):** Serves as the PostgreSQL DB-API driver. Standard `postgresql://` URLs are normalized safely to `postgresql+psycopg://` using SQLAlchemy's URL utilities while preserving URL-encoded passwords, ports, database names, and TLS query parameters.
+- **Lazy Initialization & Clean Shutdown:** No database engine is created or contacted during module import or FastAPI startup. Each FastAPI instance owns an isolated `DatabaseManager` on `app.state.db_manager`, lazily constructs a single thread-safe reusable engine on first database use, and disposes it gracefully inside a `try/finally` block during FastAPI lifespan shutdown (without creating a new engine if none was used).
+- **Connection Pooling & Bounded Timeouts:** Conservative defaults (`DB_POOL_SIZE=2`, `DB_MAX_OVERFLOW=1`, `pool_pre_ping=True`, `hide_parameters=True`) protect memory on ~2 vCPU / 2 GiB RAM hosts and prevent stale connections. Three distinct timeout layers protect availability without interfering with future migrations:
+  - **Connection timeout (`DB_CONNECT_TIMEOUT`, default `10s`):** Passed to Psycopg `connect_args` to bound TCP/TLS handshake establishment.
+  - **Connection pool timeout (`DB_POOL_TIMEOUT`, default `10s`):** Bounds how long a request waits to check out a connection from SQLAlchemy's pool.
+  - **Statement timeout (`DB_STATEMENT_TIMEOUT`, default `5s`):** Applied only inside readiness (`GET /ready`) and CLI (`app.db.check`) probes via transaction-local `SELECT set_config('statement_timeout', :timeout_ms, true)` so slow queries fail fast without imposing short timeouts on pooled connections, future Alembic migrations, or unrelated business transactions.
+  No background keep-alive queries are run so Neon Free development compute can suspend automatically when idle.
+- **Session Lifecycle & Transaction Ownership:** `get_db()` yields a fresh request-scoped `Session` via `DatabaseManager.session_scope()`, rolls back on unhandled exceptions, and always closes the session in `finally`. Requests are **not** auto-committed; future service-layer code owns explicit commits and rollbacks.
+- **Future Alembic Integration:** `app/db/base.py` defines `Base(DeclarativeBase)` with explicit constraint naming conventions ready for future Alembic migrations (Alembic and domain models are not yet installed or implemented).
+- **Provider Portability:** No Neon-specific hostnames, project IDs, or SDKs are hardcoded. The exact same `DATABASE_URL` and pool settings work for Neon PostgreSQL 17 in development and self-managed PostgreSQL on AWS EC2 ARM64 Docker Compose in production.
+
+### Development Database Setup (Neon PostgreSQL Free) & TLS
+
+For local development against a Neon PostgreSQL 17 project (for example, `viralflow-dev` in AWS Singapore using a direct connection):
+
+1. Copy `backend/.env.example` to `backend/.env` without overwriting an existing file.
+2. Paste your direct PostgreSQL connection string into `DATABASE_URL` in `backend/.env` (never commit `backend/.env`).
+3. **Enforced Remote TLS:** Remote TCP connections **must** specify a secure libpq `sslmode` (`require`, `verify-ca`, or `verify-full`). Insecure remote modes (`disable`, `allow`, `prefer`, or omitted `sslmode`), query-parameter bypasses (duplicate params or remote `host`/`hostaddr` overrides), and invalid libpq combinations (such as `sslrootcert=system` without `sslmode=verify-full`) are rejected during settings validation. Localhost/loopback addresses (`localhost`, `127.0.0.1`, `::1`) are explicitly permitted without remote TLS for local development. Never disable SSL (`sslmode=disable`) to bypass connection errors.
+
+### Optional Real Database Connection Verification
+
+After configuring `DATABASE_URL` in `backend/.env` (or in your shell environment), you can explicitly test live PostgreSQL connectivity using the built-in `SELECT 1` CLI check:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.db.check
+```
+
+The command loads existing settings, runs only `SELECT 1` with bounded timeouts (`DB_CONNECT_TIMEOUT`, `DB_POOL_TIMEOUT`), disposes the engine on exit, prints only sanitized success or failure messages (never credentials or URLs), and returns exit code `0` on success or `1` on failure.
 
 ## Configuration Architecture
 
@@ -73,8 +116,8 @@ Configuration is centralized in `backend/app/core/config.py`:
 
 - **`Settings(BaseSettings)`:** Immutable (`frozen=True`) Pydantic v2 settings model using `SettingsConfigDict`.
 - **Consistent `.env` Path Resolution:** `DEFAULT_ENV_FILE` resolves to `backend/.env` relative to `app/core/config.py`, so loading behaves identically whether started from the repository root or from `backend/`.
-- **Cached Access:** `get_settings()` uses `functools.lru_cache(maxsize=1)` to avoid re-reading `.env` files on every request. Tests can isolate state via `get_settings.cache_clear()`, `Settings(_env_file=None)`, and explicit `create_app(settings=...)` injection.
-- **Zero-Credential Startup:** The backend starts cleanly with no `.env` file and no external service credentials; optional placeholders remain unset (`None`) until those integrations are implemented.
+- **Cached Access:** `get_settings()` uses `functools.lru_cache(maxsize=1)` to avoid re-reading `.env` files on every request. Tests isolate state via `conftest.py`, `get_settings.cache_clear()`, `Settings(_env_file=None)`, and explicit `create_app(settings=...)` injection.
+- **Zero-Credential Startup:** The backend starts cleanly with no `.env` file and no database or external credentials; `GET /health` returns `200 OK` and `GET /ready` returns `503 Service Unavailable` (`not_configured`).
 
 ### Environment Variable Reference
 
@@ -84,7 +127,13 @@ Configuration is centralized in `backend/app/core/config.py`:
 | `DEBUG` | `bool` | `false` | Optional | Enables FastAPI debug mode. Forbidden (`ValidationError`) when `APP_ENV=production`. |
 | `LOG_LEVEL` | `DEBUG \| INFO \| WARNING \| ERROR \| CRITICAL` | `INFO` | Optional | Console logging threshold for the `viralflow` logger (case-insensitive). |
 | `API_DOCS_ENABLED` | `bool` | `true` (`development`/`testing`), `false` (`production`) | Optional | Controls `/docs`, `/redoc`, and `/openapi.json` together. |
-| `DATABASE_URL` | `SecretStr \| None` | `None` | Optional | Placeholder for future PostgreSQL connection string (not yet used; blank values become `None`). |
+| `DATABASE_URL` | `SecretStr \| None` | `None` | Optional | PostgreSQL URL (`postgresql://` or `postgresql+psycopg://`, normalized to Psycopg 3; blank values become `None`). |
+| `DB_POOL_SIZE` | `int` (`1..20`) | `2` | Optional | Persistent SQLAlchemy connection pool size. |
+| `DB_MAX_OVERFLOW` | `int` (`0..20`) | `1` | Optional | Maximum temporary overflow connections beyond `DB_POOL_SIZE`. |
+| `DB_POOL_TIMEOUT` | `int` (`1..120`) | `10` | Optional | Seconds to wait for a pooled connection before timing out. |
+| `DB_CONNECT_TIMEOUT` | `int` (`1..60`) | `10` | Optional | Psycopg TCP/TLS connection establishment timeout in seconds. |
+| `DB_STATEMENT_TIMEOUT` | `int` (`1..60`) | `5` | Optional | Transaction-local PostgreSQL `statement_timeout` (seconds) applied only to `GET /ready` and `app.db.check`. |
+| `DB_ECHO` | `bool` | `false` | Optional | Enables SQLAlchemy SQL statement logging (`hide_parameters=True` always protects bound parameters). |
 | `GEMINI_API_KEY` | `SecretStr \| None` | `None` | Optional | Placeholder for future Gemini API credential (not yet used; blank values become `None`). |
 
 ### Configuration Precedence
@@ -102,12 +151,13 @@ From highest to lowest priority:
 - **`production`:**
   - `DEBUG=true` is rejected with a validation error so debug tracebacks cannot be enabled in production.
   - `API_DOCS_ENABLED` defaults to `false` when unset, disabling `/docs`, `/redoc`, and `/openapi.json` consistently (returning HTTP `404`).
-  - `GET /health` remains available (`200 OK`) in every environment for liveness checks.
+  - `GET /health` and `GET /ready` remain available in every environment for liveness and readiness checks.
 
 ### Safe Secret Handling
 
 - Sensitive settings (`DATABASE_URL`, `GEMINI_API_KEY`) use Pydantic `SecretStr` so values are masked (`**********`) in `repr()`, `str()`, and serialized dumps.
 - `SettingsConfigDict` sets `hide_input_in_errors=True` so raw configuration inputs (including secrets) are omitted from `str(ValidationError)`, `repr(ValidationError)`, and startup `stderr` when configuration validation fails. If structured validation errors are ever serialized, pass `include_input=False` (`errors(include_input=False)` / `json(include_input=False)`) rather than logging raw `ValidationError.errors()`.
+- SQLAlchemy engines always set `hide_parameters=True` and never log raw engine URLs or credentials.
 - Blank placeholder values from `.env.example` (`DATABASE_URL=`, `GEMINI_API_KEY=`) are normalized to `None`.
 - Secrets are never logged, exposed in HTTP responses or OpenAPI metadata, or committed to Git.
 
@@ -158,7 +208,7 @@ Verify dependency consistency:
 
 ### 3. Optional `.env` File Setup
 
-No `.env` file is required to run or test the backend. If you want local overrides, copy `backend/.env.example` to `backend/.env` without overwriting an existing file:
+No `.env` file is required to run or test the backend. If you want local overrides (for example, to configure `DATABASE_URL` for Neon development), copy `backend/.env.example` to `backend/.env` without overwriting an existing file:
 
 ```powershell
 if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env }
@@ -183,7 +233,7 @@ Or run from the repository root without changing directories:
 .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
-### 5. Run Automated Tests
+### 5. Run Automated Tests (Offline)
 
 From the `backend/` directory:
 
@@ -192,13 +242,14 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Shared test configuration in `backend/tests/conftest.py` isolates the entire test suite from inherited host environment variables and cached settings before test collection and around every test, while individual tests use explicit `Settings(_env_file=None)`, `tmp_path`, and isolated subprocess checks.
+All default automated tests (`pytest`) run completely offline without contacting a real PostgreSQL server, using mocks, dependency overrides, and test doubles—even when `backend/.env` is configured. Live PostgreSQL connectivity is verified separately via the explicit `python -m app.db.check` CLI or live `GET /ready` requests. Shared test configuration in `backend/tests/conftest.py` isolates the entire test suite from inherited host environment variables and cached settings before test collection and around every test.
 
 ## Available Endpoints
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Basic application liveness check (available in all environments; does not check database or external services) |
+| `GET` | `/health` | Basic application liveness check (never queries the database; available in all environments) |
+| `GET` | `/ready` | Database readiness check executing `SELECT 1` (`200` when connected, `503` when not configured or unavailable) |
 | `GET` | `/docs` | Interactive Swagger UI documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/redoc` | ReDoc API documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/openapi.json` | Generated OpenAPI 3.1 JSON schema (enabled when `API_DOCS_ENABLED=true`) |
@@ -208,6 +259,7 @@ Shared test configuration in `backend/tests/conftest.py` isolates the entire tes
 When running on `127.0.0.1:8000` in development:
 
 - Health check: `http://127.0.0.1:8000/health`
+- Readiness check: `http://127.0.0.1:8000/ready`
 - Swagger UI: `http://127.0.0.1:8000/docs`
 - ReDoc: `http://127.0.0.1:8000/redoc`
 - OpenAPI JSON: `http://127.0.0.1:8000/openapi.json`
@@ -224,11 +276,17 @@ HTTP `200 OK` (`application/json`):
 }
 ```
 
+### Expected `/ready` Responses
+
+- **Connected (`200 OK`):** `{"status": "ready", "database": "connected"}`
+- **Not configured (`503 Service Unavailable`):** `{"status": "not_ready", "database": "not_configured"}`
+- **Unavailable (`503 Service Unavailable`):** `{"status": "not_ready", "database": "unavailable"}`
+
 ## Production, Docker & CI Configuration Considerations
 
 - **Runtime Injection (Planned):** Future Docker Compose, AWS EC2, and GitHub Actions workflows will inject configuration through runtime environment variables or secret stores rather than baking `.env` files into container images or committing them to the repository.
-- **Process Env Precedence:** Because OS environment variables always override `backend/.env`, container and CI environments can reliably control `APP_ENV`, `LOG_LEVEL`, `API_DOCS_ENABLED`, and future secrets at runtime.
-- **Production Checklist:** Always run production with `APP_ENV=production` and `DEBUG=false`, keep `API_DOCS_ENABLED` unset or `false` unless explicitly required behind access controls, and collect logs from container `stdout`.
+- **Process Env Precedence:** Because OS environment variables always override `backend/.env`, container and CI environments can reliably control `APP_ENV`, `LOG_LEVEL`, `API_DOCS_ENABLED`, `DATABASE_URL`, and pool settings at runtime.
+- **Production Checklist:** Always run production with `APP_ENV=production`, `DEBUG=false`, and `DB_ECHO=false`, keep `API_DOCS_ENABLED` unset or `false` unless explicitly required behind access controls, keep pool sizes small for 2 GiB RAM hosts, and collect logs from container `stdout`.
 
 ## Architectural Boundaries
 
@@ -236,7 +294,7 @@ HTTP `200 OK` (`application/json`):
 - **PostgreSQL Storage & Queue (Planned):** PostgreSQL will serve both as the persistent application datastore and as the lightweight job queue shared with `ai-worker/`, avoiding separate message broker overhead on a 2 vCPU / 2 GiB RAM deployment target.
 - **No Heavy Media Processing in Request Handlers:** CPU- and memory-intensive AI generation and FFmpeg rendering belong in `ai-worker/` rather than HTTP request lifecycles.
 - **Channel Isolation:** Channel-specific configuration, editorial assets, analytics, and publishing destinations will be logically isolated in the data model so multiple channels can coexist cleanly alongside **TwistLoop**.
-- **Server-Side Credential Management:** Publishing OAuth credentials, refresh tokens, and AI provider secrets will be handled strictly on the server via runtime environment configuration or encrypted storage and never returned to the frontend.
+- **Server-Side Credential Management:** Publishing OAuth credentials, refresh tokens, database credentials, and AI provider secrets are handled strictly on the server via runtime environment configuration or encrypted storage and never returned to the frontend.
 - **Version Control Hygiene:** Source code, tests, `.env.example`, dependency manifests, and future database migrations are tracked in Git; `.venv/`, runtime `.env` files, caches, local databases, and generated media remain excluded.
 
 ## Resource-Conscious Development Guidelines
@@ -244,12 +302,14 @@ HTTP `200 OK` (`application/json`):
 - Keep the virtual environment inside `backend/.venv/` on the repository drive rather than duplicating environments or installing packages globally.
 - Pass `--no-cache-dir` to `pip install` on storage-constrained machines to avoid accumulating pip wheel caches on the system drive.
 - Add only minimal, explicitly pinned direct dependencies without unnecessary platform-specific lock-in for Windows development and the planned Linux ARM64 production target (~2 vCPUs, 2 GiB RAM); verify Linux ARM64 compatibility once container/CI testing is introduced.
+- Keep connection pools small (`DB_POOL_SIZE=2`, `DB_MAX_OVERFLOW=1`) and avoid background keep-alive queries.
 - Keep the development server bound to `127.0.0.1` so it is not exposed on external network interfaces.
 
 ## Troubleshooting
 
 - **PowerShell blocks `Activate.ps1`:** Do not permanently relax system execution policies; invoke `.\.venv\Scripts\python.exe` directly instead of activating the environment.
 - **Port `8000` is already in use:** Pass another local port such as `--port 8001` to Uvicorn instead of terminating unrelated local processes.
-- **`ModuleNotFoundError: No module named 'app'`:** Run `uvicorn` and `pytest` from inside `backend/` (or pass `--app-dir backend` to Uvicorn) using `backend/.venv/Scripts/python.exe`.
+- **`ModuleNotFoundError: No module named 'app'`:** Run `uvicorn`, `pytest`, and `app.db.check` from inside `backend/` (or pass `--app-dir backend` to Uvicorn) using `backend/.venv/Scripts/python.exe`.
 - **`python` opens Microsoft Store on Windows:** Invoke the Python Launcher (`py -3.13`) or the explicit virtual environment interpreter `.\backend\.venv\Scripts\python.exe`.
-- **Startup fails with `ValidationError` on `APP_ENV`, `LOG_LEVEL`, or `DEBUG`:** Verify that `APP_ENV` is `development`, `testing`, or `production`, `LOG_LEVEL` is a valid standard Python log level, and `DEBUG` is `false` when `APP_ENV=production`.
+- **`GET /ready` returns `503` (`not_configured`):** `DATABASE_URL` is unset; this is expected when running without a database, and `GET /health` still returns `200 OK`.
+- **Startup fails with `ValidationError` on `DATABASE_URL`, `DB_*`, `APP_ENV`, `LOG_LEVEL`, or `DEBUG`:** Verify that `DATABASE_URL` uses `postgresql://` or `postgresql+psycopg://`, pool/timeout values are within bounds, `APP_ENV` is `development`/`testing`/`production`, `LOG_LEVEL` is a valid Python log level, and `DEBUG` is `false` in `production`.
