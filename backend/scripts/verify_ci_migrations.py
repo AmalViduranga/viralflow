@@ -9,6 +9,7 @@ backend/.env, and fails immediately on any unsafe target or schema mismatch.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
 import re
@@ -20,9 +21,21 @@ import psycopg
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.models import (  # noqa: E402
+    AuthChallenge,
+    AuthChallengePurpose,
+    AuthTotpCredential,
+    TotpAlgorithm,
+    TotpCredentialStatus,
+    User,
+)
 
 EXPECTED_REVISION = "c6706b1eb6ae"
 EXPECTED_HEAD_REVISION = "41b22b63caf2"
@@ -214,6 +227,407 @@ EXPECTED_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
         "unique": True,
         "columns": ["channel_id", "platform"],
         "predicate": "status = 'active'",
+    },
+}
+
+EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+    **EXPECTED_COLUMNS,
+    "auth_sessions": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("user_id", "uuid", False, None),
+        ("token_digest", "text", False, None),
+        ("csrf_token", "text", False, None),
+        ("device_label", "text", False, None),
+        ("ip_prefix", "text", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("last_activity_at", "timestamp with time zone", False, "now()"),
+        ("idle_expires_at", "timestamp with time zone", False, None),
+        ("absolute_expires_at", "timestamp with time zone", False, None),
+        ("revoked_at", "timestamp with time zone", True, None),
+        ("revoke_reason", "text", True, None),
+    ],
+    "auth_challenges": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("user_id", "uuid", False, None),
+        ("token_digest", "text", False, None),
+        ("purpose", "text", False, None),
+        ("attempt_count", "integer", False, "0"),
+        ("max_attempts", "integer", False, "5"),
+        ("device_label", "text", False, None),
+        ("ip_prefix", "text", True, None),
+        ("expires_at", "timestamp with time zone", False, None),
+        ("consumed_at", "timestamp with time zone", True, None),
+        ("revoked_at", "timestamp with time zone", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+    ],
+    "auth_totp_credentials": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("user_id", "uuid", False, None),
+        ("enrollment_challenge_id", "uuid", True, None),
+        ("secret_ciphertext", "text", False, None),
+        ("key_version", "text", False, None),
+        ("algorithm", "text", False, "'SHA1'"),
+        ("digits", "integer", False, "6"),
+        ("period_seconds", "integer", False, "30"),
+        ("status", "text", False, "'pending'"),
+        ("last_used_step", "bigint", True, None),
+        ("confirmed_at", "timestamp with time zone", True, None),
+        ("disabled_at", "timestamp with time zone", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "auth_recovery_codes": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("user_id", "uuid", False, None),
+        ("batch_id", "uuid", False, None),
+        ("code_digest", "text", False, None),
+        ("used_at", "timestamp with time zone", True, None),
+        ("revoked_at", "timestamp with time zone", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+    ],
+    "auth_rate_limits": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("scope", "text", False, None),
+        ("bucket_key", "text", False, None),
+        ("failure_count", "integer", False, "0"),
+        ("window_started_at", "timestamp with time zone", False, "now()"),
+        ("blocked_until", "timestamp with time zone", True, None),
+        ("last_attempt_at", "timestamp with time zone", False, "now()"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "audit_logs": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("actor_id", "uuid", True, None),
+        ("channel_id", "uuid", True, None),
+        ("action", "text", False, None),
+        ("entity_type", "text", False, None),
+        ("entity_id", "uuid", True, None),
+        ("details", "jsonb", False, "'{}'::jsonb"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+    ],
+}
+
+EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+    **EXPECTED_CONSTRAINTS,
+    "auth_sessions": {
+        "pk_auth_sessions": {"type": "p", "columns": ["id"]},
+        "fk_auth_sessions_user_id_users": {
+            "type": "f",
+            "columns": ["user_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "uq_auth_sessions_token_digest": {"type": "u", "columns": ["token_digest"]},
+        "ck_auth_sessions_last_activity_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("last_activity_at", "created_at"),
+        },
+        "ck_auth_sessions_idle_expires_at_bounds": {
+            "type": "c",
+            "tokens": ("idle_expires_at", "created_at", "absolute_expires_at"),
+        },
+        "ck_auth_sessions_absolute_expires_at_gt_created_at": {
+            "type": "c",
+            "tokens": ("absolute_expires_at", "created_at"),
+        },
+        "ck_auth_sessions_revoked_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("revoked_at", "created_at"),
+        },
+        "ck_auth_sessions_revoke_reason": {
+            "type": "c",
+            "tokens": ("revoke_reason", "'logout'", "'session_limit_exceeded'", "'mfa_recovery'"),
+        },
+        "ck_auth_sessions_revoked_requires_reason": {
+            "type": "c",
+            "tokens": ("revoked_at", "revoke_reason"),
+        },
+    },
+    "auth_challenges": {
+        "pk_auth_challenges": {"type": "p", "columns": ["id"]},
+        "fk_auth_challenges_user_id_users": {
+            "type": "f",
+            "columns": ["user_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "uq_auth_challenges_token_digest": {"type": "u", "columns": ["token_digest"]},
+        "uq_auth_challenges_user_id_id": {"type": "u", "columns": ["user_id", "id"]},
+        "ck_auth_challenges_purpose": {
+            "type": "c",
+            "tokens": ("purpose", "'mfa_verify'", "'mfa_enroll'"),
+        },
+        "ck_auth_challenges_attempt_count_bounds": {
+            "type": "c",
+            "tokens": ("attempt_count", "max_attempts"),
+        },
+        "ck_auth_challenges_max_attempts_positive": {
+            "type": "c",
+            "tokens": ("max_attempts", "> 0"),
+        },
+        "ck_auth_challenges_expires_at_gt_created_at": {
+            "type": "c",
+            "tokens": ("expires_at", "created_at"),
+        },
+        "ck_auth_challenges_consumed_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("consumed_at", "created_at"),
+        },
+        "ck_auth_challenges_revoked_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("revoked_at", "created_at"),
+        },
+        "ck_auth_challenges_consumed_and_revoked_mutually_exclusive": {
+            "type": "c",
+            "tokens": ("consumed_at", "revoked_at"),
+        },
+    },
+    "auth_totp_credentials": {
+        "pk_auth_totp_credentials": {"type": "p", "columns": ["id"]},
+        "fk_auth_totp_credentials_user_id_users": {
+            "type": "f",
+            "columns": ["user_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_auth_totp_credentials_enrollment_challenge": {
+            "type": "f",
+            "columns": ["user_id", "enrollment_challenge_id"],
+            "ref_table": "auth_challenges",
+            "ref_columns": ["user_id", "id"],
+            "delete_rule": "r",
+        },
+        "ck_auth_totp_credentials_algorithm": {
+            "type": "c",
+            "tokens": ("algorithm", "'SHA1'", "'SHA256'", "'SHA512'"),
+        },
+        "ck_auth_totp_credentials_digits": {
+            "type": "c",
+            "tokens": ("digits", "6", "8"),
+        },
+        "ck_auth_totp_credentials_period_seconds": {
+            "type": "c",
+            "tokens": ("period_seconds", "30"),
+        },
+        "ck_auth_totp_credentials_status": {
+            "type": "c",
+            "tokens": ("status", "'pending'", "'active'", "'disabled'"),
+        },
+        "ck_auth_totp_credentials_last_used_step_non_negative": {
+            "type": "c",
+            "tokens": ("last_used_step", ">= 0"),
+        },
+        "ck_auth_totp_credentials_active_requires_confirmed_at": {
+            "type": "c",
+            "tokens": ("status", "'active'", "confirmed_at"),
+        },
+        "ck_auth_totp_credentials_disabled_requires_disabled_at": {
+            "type": "c",
+            "tokens": ("status", "'disabled'", "disabled_at"),
+        },
+        "ck_auth_totp_credentials_pending_requires_challenge": {
+            "type": "c",
+            "tokens": ("status", "'pending'", "enrollment_challenge_id"),
+        },
+    },
+    "auth_recovery_codes": {
+        "pk_auth_recovery_codes": {"type": "p", "columns": ["id"]},
+        "fk_auth_recovery_codes_user_id_users": {
+            "type": "f",
+            "columns": ["user_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "uq_auth_recovery_codes_user_id_code_digest": {
+            "type": "u",
+            "columns": ["user_id", "code_digest"],
+        },
+        "ck_auth_recovery_codes_used_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("used_at", "created_at"),
+        },
+        "ck_auth_recovery_codes_revoked_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("revoked_at", "created_at"),
+        },
+        "ck_auth_recovery_codes_used_and_revoked_mutually_exclusive": {
+            "type": "c",
+            "tokens": ("used_at", "revoked_at"),
+        },
+    },
+    "auth_rate_limits": {
+        "pk_auth_rate_limits": {"type": "p", "columns": ["id"]},
+        "uq_auth_rate_limits_scope_bucket_key": {
+            "type": "u",
+            "columns": ["scope", "bucket_key"],
+        },
+        "ck_auth_rate_limits_scope": {
+            "type": "c",
+            "tokens": (
+                "scope",
+                "'login_account'",
+                "'login_ip'",
+                "'mfa_verify'",
+                "'recovery_verify'",
+            ),
+        },
+        "ck_auth_rate_limits_failure_count_non_negative": {
+            "type": "c",
+            "tokens": ("failure_count", ">= 0"),
+        },
+        "ck_auth_rate_limits_blocked_until_gte_last_attempt": {
+            "type": "c",
+            "tokens": ("blocked_until", "last_attempt_at"),
+        },
+        "ck_auth_rate_limits_last_attempt_gte_window_start": {
+            "type": "c",
+            "tokens": ("last_attempt_at", "window_started_at"),
+        },
+    },
+    "audit_logs": {
+        "pk_audit_logs": {"type": "p", "columns": ["id"]},
+        "fk_audit_logs_actor_id_users": {
+            "type": "f",
+            "columns": ["actor_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_audit_logs_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+    },
+}
+
+EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
+    {
+        *EXPECTED_BACKING_INDEXES,
+        "pk_auth_sessions",
+        "uq_auth_sessions_token_digest",
+        "pk_auth_challenges",
+        "uq_auth_challenges_token_digest",
+        "uq_auth_challenges_user_id_id",
+        "pk_auth_totp_credentials",
+        "pk_auth_recovery_codes",
+        "uq_auth_recovery_codes_user_id_code_digest",
+        "pk_auth_rate_limits",
+        "uq_auth_rate_limits_scope_bucket_key",
+        "pk_audit_logs",
+    }
+)
+
+EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+    **EXPECTED_EXPLICIT_INDEXES,
+    "ux_users_single_admin": {
+        "table": "users",
+        "unique": True,
+        "expression_contains": "true",
+        "predicate": None,
+    },
+    "ix_auth_sessions_user_id_revoked_at_absolute_expires_at": {
+        "table": "auth_sessions",
+        "unique": False,
+        "columns": ["user_id", "revoked_at", "absolute_expires_at"],
+        "predicate": None,
+    },
+    "ix_auth_sessions_absolute_expires_at": {
+        "table": "auth_sessions",
+        "unique": False,
+        "columns": ["absolute_expires_at"],
+        "predicate": None,
+    },
+    "ix_auth_sessions_idle_expires_at": {
+        "table": "auth_sessions",
+        "unique": False,
+        "columns": ["idle_expires_at"],
+        "predicate": None,
+    },
+    "ix_auth_challenges_user_id_expires_at": {
+        "table": "auth_challenges",
+        "unique": False,
+        "columns": ["user_id", "expires_at"],
+        "predicate": None,
+    },
+    "ix_auth_challenges_expires_at": {
+        "table": "auth_challenges",
+        "unique": False,
+        "columns": ["expires_at"],
+        "predicate": None,
+    },
+    "ux_auth_totp_credentials_user_active": {
+        "table": "auth_totp_credentials",
+        "unique": True,
+        "columns": ["user_id"],
+        "predicate": "status = 'active'",
+    },
+    "ux_auth_totp_credentials_user_pending": {
+        "table": "auth_totp_credentials",
+        "unique": True,
+        "columns": ["user_id"],
+        "predicate": "status = 'pending'",
+    },
+    "ux_auth_totp_credentials_enrollment_challenge": {
+        "table": "auth_totp_credentials",
+        "unique": True,
+        "columns": ["enrollment_challenge_id"],
+        "predicate": "enrollment_challenge_id IS NOT NULL",
+    },
+    "ix_auth_totp_credentials_user_id_status": {
+        "table": "auth_totp_credentials",
+        "unique": False,
+        "columns": ["user_id", "status"],
+        "predicate": None,
+    },
+    "ix_auth_recovery_codes_user_id_batch_id": {
+        "table": "auth_recovery_codes",
+        "unique": False,
+        "columns": ["user_id", "batch_id"],
+        "predicate": None,
+    },
+    "ix_auth_recovery_codes_user_id_unused": {
+        "table": "auth_recovery_codes",
+        "unique": False,
+        "columns": ["user_id"],
+        "predicate_tokens": ("used_at IS NULL", "revoked_at IS NULL"),
+    },
+    "ix_auth_rate_limits_blocked_until": {
+        "table": "auth_rate_limits",
+        "unique": False,
+        "columns": ["blocked_until"],
+        "predicate": None,
+    },
+    "ix_auth_rate_limits_last_attempt_at": {
+        "table": "auth_rate_limits",
+        "unique": False,
+        "columns": ["last_attempt_at"],
+        "predicate": None,
+    },
+    "ix_audit_logs_channel_id_created_at": {
+        "table": "audit_logs",
+        "unique": False,
+        "columns": ["channel_id", "created_at"],
+        "predicate": None,
+    },
+    "ix_audit_logs_actor_id_created_at": {
+        "table": "audit_logs",
+        "unique": False,
+        "columns": ["actor_id", "created_at"],
+        "predicate": None,
+    },
+    "ix_audit_logs_entity_type_entity_id": {
+        "table": "audit_logs",
+        "unique": False,
+        "columns": ["entity_type", "entity_id"],
+        "predicate": None,
     },
 }
 
@@ -450,15 +864,26 @@ def run_alembic(
     return stdout
 
 
-def verify_upgraded_schema(conn: Connection) -> None:
-    """Introspect PostgreSQL system catalogs to verify tables, columns, constraints, and indexes."""
+def _verify_schema_snapshot(
+    conn: Connection,
+    *,
+    expected_revision: str,
+    expected_app_tables: tuple[str, ...],
+    expected_columns: dict[str, list[tuple[str, str, bool, str | None]]],
+    expected_column_count: int,
+    expected_constraints: dict[str, dict[str, dict[str, object]]],
+    expected_constraint_count: int,
+    expected_backing_indexes: frozenset[str],
+    expected_explicit_indexes: dict[str, dict[str, object]],
+) -> None:
+    """Introspect PostgreSQL catalogs to verify tables, columns, constraints, and indexes."""
     # 1. Verify alembic_version separately.
     versions = [
         r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version")).all()
     ]
-    if versions != [EXPECTED_REVISION]:
+    if versions != [expected_revision]:
         raise VerificationError(
-            f"Expected alembic_version [{EXPECTED_REVISION!r}], got {versions!r}."
+            f"Expected alembic_version [{expected_revision!r}], got {versions!r}."
         )
 
     # 2. Verify exact application tables and alembic_version separately.
@@ -474,15 +899,15 @@ def verify_upgraded_schema(conn: Connection) -> None:
     if "alembic_version" not in all_tables:
         raise VerificationError("Missing alembic_version table in public schema.")
     app_tables = all_tables - {"alembic_version"}
-    if app_tables != set(EXPECTED_APP_TABLES):
+    if app_tables != set(expected_app_tables):
         raise VerificationError(
-            f"Expected application tables {sorted(EXPECTED_APP_TABLES)}, "
+            f"Expected application tables {sorted(expected_app_tables)}, "
             f"got {sorted(app_tables)}."
         )
 
-    # 3. Verify all 34 columns (order, PostgreSQL type, nullability, defaults).
+    # 3. Verify all expected columns (order, PostgreSQL type, nullability, defaults).
     total_columns = 0
-    for table_name in EXPECTED_APP_TABLES:
+    for table_name in expected_app_tables:
         col_rows = conn.execute(
             text(
                 "SELECT a.attname, "
@@ -504,7 +929,7 @@ def verify_upgraded_schema(conn: Connection) -> None:
         actual_cols = [
             (r[0], r[1], bool(r[2]), _normalize_pg_default(r[3])) for r in col_rows
         ]
-        expected_cols = EXPECTED_COLUMNS[table_name]
+        expected_cols = expected_columns[table_name]
         if actual_cols != expected_cols:
             raise VerificationError(
                 f"Column mismatch on '{table_name}'.\n"
@@ -512,12 +937,14 @@ def verify_upgraded_schema(conn: Connection) -> None:
             )
         total_columns += len(actual_cols)
 
-    if total_columns != 34:
-        raise VerificationError(f"Expected 34 columns total, got {total_columns}.")
+    if total_columns != expected_column_count:
+        raise VerificationError(
+            f"Expected {expected_column_count} columns total, got {total_columns}."
+        )
 
-    # 4. Verify all 16 named constraints (PK, FK targets/order/RESTRICT, UNIQUE order, CHECKs).
+    # 4. Verify all named constraints (PK, FK targets/order/RESTRICT, UNIQUE order, CHECKs).
     total_constraints = 0
-    for table_name in EXPECTED_APP_TABLES:
+    for table_name in expected_app_tables:
         con_rows = conn.execute(
             text(
                 "SELECT c.conname, "
@@ -558,7 +985,7 @@ def verify_upgraded_schema(conn: Connection) -> None:
             }
             for r in con_rows
         }
-        expected_map = EXPECTED_CONSTRAINTS[table_name]
+        expected_map = expected_constraints[table_name]
         if set(actual_map.keys()) != set(expected_map.keys()):
             raise VerificationError(
                 f"Constraint set mismatch on '{table_name}'.\n"
@@ -606,12 +1033,13 @@ def verify_upgraded_schema(conn: Connection) -> None:
 
         total_constraints += len(actual_map)
 
-    if total_constraints != 16:
+    if total_constraints != expected_constraint_count:
         raise VerificationError(
-            f"Expected 16 named constraints total, got {total_constraints}."
+            f"Expected {expected_constraint_count} named constraints total, "
+            f"got {total_constraints}."
         )
 
-    # 5. Verify indexes: separate alembic_version, 7 PK/UNIQUE backing indexes, 4 explicit indexes.
+    # 5. Verify indexes: separate alembic_version, PK/UNIQUE backing indexes, explicit indexes.
     idx_rows = conn.execute(
         text(
             "SELECT tbl.relname AS table_name, "
@@ -661,20 +1089,20 @@ def verify_upgraded_schema(conn: Connection) -> None:
             f"Expected alembic_version index ['alembic_version_pkc'], "
             f"got {alembic_version_indexes}."
         )
-    if backing_indexes != EXPECTED_BACKING_INDEXES:
+    if backing_indexes != expected_backing_indexes:
         raise VerificationError(
             f"PK/UNIQUE backing index mismatch.\n"
-            f"Expected: {sorted(EXPECTED_BACKING_INDEXES)}\n"
+            f"Expected: {sorted(expected_backing_indexes)}\n"
             f"Actual:   {sorted(backing_indexes)}"
         )
-    if set(explicit_indexes.keys()) != set(EXPECTED_EXPLICIT_INDEXES.keys()):
+    if set(explicit_indexes.keys()) != set(expected_explicit_indexes.keys()):
         raise VerificationError(
             f"Explicit index mismatch.\n"
-            f"Expected: {sorted(EXPECTED_EXPLICIT_INDEXES.keys())}\n"
+            f"Expected: {sorted(expected_explicit_indexes.keys())}\n"
             f"Actual:   {sorted(explicit_indexes.keys())}"
         )
 
-    for idx_name, spec in EXPECTED_EXPLICIT_INDEXES.items():
+    for idx_name, spec in expected_explicit_indexes.items():
         actual = explicit_indexes[idx_name]
         if actual["table"] != spec["table"]:
             raise VerificationError(
@@ -686,7 +1114,16 @@ def verify_upgraded_schema(conn: Connection) -> None:
                 f"Index '{idx_name}' uniqueness mismatch: expected {spec['unique']}, "
                 f"got {actual['unique']}."
             )
-        if actual["predicate"] != spec["predicate"]:
+        if "predicate_tokens" in spec:
+            actual_pred = str(actual["predicate"] or "")
+            tokens = spec["predicate_tokens"]
+            assert isinstance(tokens, tuple)
+            for token in tokens:
+                if token not in actual_pred:
+                    raise VerificationError(
+                        f"Index '{idx_name}' predicate missing {token!r}: {actual_pred!r}."
+                    )
+        elif actual["predicate"] != spec["predicate"]:
             raise VerificationError(
                 f"Index '{idx_name}' predicate mismatch: expected {spec['predicate']!r}, "
                 f"got {actual['predicate']!r}."
@@ -703,6 +1140,21 @@ def verify_upgraded_schema(conn: Connection) -> None:
                     f"Index '{idx_name}' definition missing {expr!r}: "
                     f"{actual['indexdef']!r}."
                 )
+
+
+def verify_upgraded_schema(conn: Connection) -> None:
+    """Introspect PostgreSQL catalogs to verify historical revision c6706b1eb6ae."""
+    _verify_schema_snapshot(
+        conn,
+        expected_revision=EXPECTED_REVISION,
+        expected_app_tables=EXPECTED_APP_TABLES,
+        expected_columns=EXPECTED_COLUMNS,
+        expected_column_count=34,
+        expected_constraints=EXPECTED_CONSTRAINTS,
+        expected_constraint_count=16,
+        expected_backing_indexes=EXPECTED_BACKING_INDEXES,
+        expected_explicit_indexes=EXPECTED_EXPLICIT_INDEXES,
+    )
 
 
 def _expect_pg_error(
@@ -1092,70 +1544,251 @@ def verify_downgraded_schema(conn: Connection) -> None:
 
 
 def verify_head_schema(conn: Connection) -> None:
-    """Verify head revision 41b22b63caf2 adds the 6 auth/audit tables and ux_users_single_admin.
+    """Introspect PostgreSQL catalogs to verify all 10 tables, 96 columns, 62 constraints, and indexes."""
+    _verify_schema_snapshot(
+        conn,
+        expected_revision=EXPECTED_HEAD_REVISION,
+        expected_app_tables=EXPECTED_HEAD_APP_TABLES,
+        expected_columns=EXPECTED_HEAD_COLUMNS,
+        expected_column_count=96,
+        expected_constraints=EXPECTED_HEAD_CONSTRAINTS,
+        expected_constraint_count=62,
+        expected_backing_indexes=EXPECTED_HEAD_BACKING_INDEXES,
+        expected_explicit_indexes=EXPECTED_HEAD_EXPLICIT_INDEXES,
+    )
 
-    Comprehensive authentication runtime constraint expansion remains planned for
-    VF-015; this check ensures existing PostgreSQL 17 CI validates the additive
-    migration cleanly alongside full historical c6706b1eb6ae verification.
-    """
-    versions = [
-        r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version")).all()
-    ]
-    if versions != [EXPECTED_HEAD_REVISION]:
-        raise VerificationError(
-            f"Expected alembic_version [{EXPECTED_HEAD_REVISION!r}], got {versions!r}."
+
+def verify_multi_user_precheck(
+    engine: Engine,
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> None:
+    """Verify 41b22b63caf2 safely rejects a multi-user database without modifying rows."""
+    email_1 = "ci-precheck-1@example.invalid"
+    email_2 = "ci-precheck-2@example.invalid"
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO users (email, password_hash) VALUES (:e1, 'h1'), (:e2, 'h2')"),
+            {"e1": email_1, "e2": email_2},
         )
-
-    all_tables = {
-        r[0]
-        for r in conn.execute(
-            text(
-                "SELECT tablename FROM pg_tables "
-                "WHERE schemaname = 'public' ORDER BY tablename"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = _redact(f"{result.stdout}\n{result.stderr}", password_to_redact)
+        if result.returncode == 0:
+            raise VerificationError(
+                "Expected upgrade head to fail when users already contains 2 rows."
             )
-        ).all()
-    }
-    if all_tables != set(EXPECTED_HEAD_UPGRADED_TABLES):
-        raise VerificationError(
-            f"Expected head tables {sorted(EXPECTED_HEAD_UPGRADED_TABLES)}, "
-            f"got {sorted(all_tables)}."
-        )
+        if "ux_users_single_admin" not in combined or "existing user data was not modified" not in combined:
+            raise VerificationError(
+                "Multi-user migration precheck did not emit the expected sanitized error.\n"
+                f"Output:\n{combined}"
+            )
+        if email_1 in combined or email_2 in combined:
+            raise VerificationError(
+                "Multi-user migration precheck leaked user email addresses into error output."
+            )
 
-    single_admin_idx = conn.execute(
-        text(
-            "SELECT indexdef FROM pg_indexes "
-            "WHERE schemaname = 'public' AND tablename = 'users' "
-            "AND indexname = 'ux_users_single_admin'"
-        )
-    ).all()
-    if len(single_admin_idx) != 1 or "unique index" not in str(single_admin_idx[0][0]).lower():
-        raise VerificationError(
-            f"Expected unique index ux_users_single_admin on users, got {single_admin_idx!r}."
-        )
+        with engine.connect() as conn:
+            remaining_count = conn.execute(text("SELECT COUNT(*) FROM users")).scalar_one()
+            if remaining_count != 2:
+                raise VerificationError(
+                    f"Expected multi-user precheck failure to preserve 2 user rows, found {remaining_count}."
+                )
+            versions = [
+                r[0]
+                for r in conn.execute(text("SELECT version_num FROM alembic_version")).all()
+            ]
+            if versions != [EXPECTED_REVISION]:
+                raise VerificationError(
+                    f"Expected alembic_version to remain [{EXPECTED_REVISION!r}] after precheck failure, got {versions!r}."
+                )
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM users"))
 
 
-def verify_single_admin_runtime_constraint(engine: Engine) -> None:
-    """Verify ux_users_single_admin rejects a second distinct user row and rolls back cleanly."""
+def verify_head_runtime_constraints(engine: Engine) -> None:
+    """Verify single-admin enforcement, TOTP ORM flushes, enrollment bindings, and partial uniques."""
+    now = datetime.now(UTC)
     with engine.connect() as conn:
         outer_tx = conn.begin()
         try:
-            conn.execute(
-                text(
-                    "INSERT INTO users (email, password_hash) "
-                    "VALUES (:email, :pw)"
-                ),
-                {"email": "ci-admin-1@example.invalid", "pw": "synthetic-hash-1"},
-            )
-            _expect_pg_error(
-                conn,
-                "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
-                {"email": "ci-admin-2@example.invalid", "pw": "synthetic-hash-2"},
-                expected_sqlstate="23505",
-                expected_constraint="ux_users_single_admin",
-                case_name="second administrator rejected by ux_users_single_admin",
-            )
+            with Session(bind=conn, autoflush=False, expire_on_commit=False) as session:
+                # 1. Insert single administrator via real ORM model & verify single-admin index.
+                user = User(
+                    email="ci-admin-1@example.invalid",
+                    password_hash="synthetic-argon2id-hash-1",
+                )
+                session.add(user)
+                session.flush()
+                user_id = user.id
+
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
+                    {"email": "ci-admin-2@example.invalid", "pw": "synthetic-hash-2"},
+                    expected_sqlstate="23505",
+                    expected_constraint="ux_users_single_admin",
+                    case_name="second administrator rejected by ux_users_single_admin",
+                )
+
+                # 2. Successful pending TOTP enrollment binding via ORM.
+                challenge_1 = AuthChallenge(
+                    user=user,
+                    token_digest="ci-challenge-digest-001",
+                    purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                    device_label="CI Desktop",
+                    expires_at=now + timedelta(minutes=5),
+                )
+                challenge_2 = AuthChallenge(
+                    user=user,
+                    token_digest="ci-challenge-digest-002",
+                    purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                    device_label="CI Mobile",
+                    expires_at=now + timedelta(minutes=5),
+                )
+                cred_1 = AuthTotpCredential(
+                    user=user,
+                    enrollment_challenge=challenge_1,
+                    secret_ciphertext="ci-synthetic-aead-ciphertext-1",
+                    key_version="v1",
+                    algorithm=TotpAlgorithm.SHA1.value,
+                    digits=6,
+                    period_seconds=30,
+                    status=TotpCredentialStatus.PENDING.value,
+                )
+                session.add_all([challenge_1, challenge_2, cred_1])
+                session.flush()
+
+                if cred_1.user_id != user_id or cred_1.enrollment_challenge_id != challenge_1.id:
+                    raise VerificationError(
+                        "Pending TOTP credential did not persist expected user_id and challenge binding."
+                    )
+
+                # 3. Partial unique index rejects second pending TOTP for the same user.
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status) "
+                    "VALUES (:u, :c, 'ci-cipher-dup-pending', 'v1', 'pending')",
+                    {"u": user_id, "c": challenge_2.id},
+                    expected_sqlstate="23505",
+                    expected_constraint="ux_auth_totp_credentials_user_pending",
+                    case_name="second pending TOTP credential rejected",
+                )
+
+                # 4. Invalid enrollment bindings rejected (NULL on pending, non-existent challenge).
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status) "
+                    "VALUES (:u, NULL, 'ci-cipher-null-pending', 'v1', 'pending')",
+                    {"u": user_id},
+                    expected_sqlstate="23514",
+                    expected_constraint="ck_auth_totp_credentials_pending_requires_challenge",
+                    case_name="pending TOTP without enrollment_challenge_id rejected",
+                )
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status) "
+                    "VALUES (:u, :missing_c, 'ci-cipher-orphan-pending', 'v1', 'pending')",
+                    {"u": user_id, "missing_c": uuid.uuid4()},
+                    expected_sqlstate="23503",
+                    expected_constraint="fk_auth_totp_credentials_enrollment_challenge",
+                    case_name="pending TOTP with unrelated/non-existent challenge rejected",
+                )
+
+                # 5. Pending -> active ORM flush clears enrollment_challenge while preserving user_id.
+                cred_1.status = TotpCredentialStatus.ACTIVE.value
+                cred_1.confirmed_at = now
+                cred_1.last_used_step = 59000000
+                cred_1.enrollment_challenge = None
+                session.flush()
+
+                persisted_active = conn.execute(
+                    text(
+                        "SELECT user_id, status, enrollment_challenge_id "
+                        "FROM auth_totp_credentials WHERE id = :cid"
+                    ),
+                    {"cid": cred_1.id},
+                ).one()
+                if persisted_active != (user_id, "active", None):
+                    raise VerificationError(
+                        f"Pending->active ORM flush persisted unexpected row: {persisted_active!r}."
+                    )
+
+                # 6. Partial unique index rejects second active TOTP & check rejects active with challenge.
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status, confirmed_at) "
+                    "VALUES (:u, NULL, 'ci-cipher-dup-active', 'v1', 'active', now())",
+                    {"u": user_id},
+                    expected_sqlstate="23505",
+                    expected_constraint="ux_auth_totp_credentials_user_active",
+                    case_name="second active TOTP credential rejected",
+                )
+                _expect_pg_error(
+                    conn,
+                    "INSERT INTO auth_totp_credentials "
+                    "(user_id, enrollment_challenge_id, secret_ciphertext, key_version, status, confirmed_at) "
+                    "VALUES (:u, :c, 'ci-cipher-active-bound', 'v1', 'active', now())",
+                    {"u": user_id, "c": challenge_2.id},
+                    expected_sqlstate="23514",
+                    expected_constraint="ck_auth_totp_credentials_pending_requires_challenge",
+                    case_name="active TOTP with non-null enrollment_challenge_id rejected",
+                )
+
+                # 7. Pending -> disabled ORM flush via inverse side clears binding & preserves user_id.
+                cred_2 = AuthTotpCredential(
+                    user=user,
+                    enrollment_challenge=challenge_2,
+                    secret_ciphertext="ci-synthetic-aead-ciphertext-2",
+                    key_version="v1",
+                    algorithm=TotpAlgorithm.SHA1.value,
+                    digits=6,
+                    period_seconds=30,
+                    status=TotpCredentialStatus.PENDING.value,
+                )
+                session.add(cred_2)
+                session.flush()
+
+                cred_2.status = TotpCredentialStatus.DISABLED.value
+                cred_2.disabled_at = now
+                challenge_2.pending_totp_credential = None
+                session.flush()
+
+                persisted_disabled = conn.execute(
+                    text(
+                        "SELECT user_id, status, enrollment_challenge_id "
+                        "FROM auth_totp_credentials WHERE id = :cid"
+                    ),
+                    {"cid": cred_2.id},
+                ).one()
+                if persisted_disabled != (user_id, "disabled", None):
+                    raise VerificationError(
+                        f"Pending->disabled ORM flush persisted unexpected row: {persisted_disabled!r}."
+                    )
         finally:
             outer_tx.rollback()
+
+    # Confirm rollback left zero synthetic rows behind across all 10 tables.
+    with engine.connect() as conn:
+        for table_name in EXPECTED_HEAD_APP_TABLES:
+            count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
+            if count != 0:
+                raise VerificationError(
+                    f"Expected 0 rows in '{table_name}' after head runtime rollback, found {count}."
+                )
 
 
 def main() -> int:
@@ -1196,7 +1829,11 @@ def main() -> int:
         verify_runtime_constraints(engine)
         print("OK: Verified all historical positive/negative runtime constraints and rollback cleanup.")
 
-        # 4. Additive authentication migration: upgrade c6706b1eb6ae -> head (41b22b63caf2).
+        # 4. Verify multi-user single-admin precheck rejects safely before upgrading.
+        verify_multi_user_precheck(engine, alembic_env, password_to_redact=password)
+        print("OK: Verified 41b22b63caf2 multi-user precheck rejects safely without modifying rows.")
+
+        # 5. Additive authentication migration: upgrade c6706b1eb6ae -> head (41b22b63caf2).
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
         head_out = run_alembic(
             ["current"], alembic_env, password_to_redact=password
@@ -1208,13 +1845,19 @@ def main() -> int:
             )
         with engine.connect() as conn:
             verify_head_schema(conn)
-        verify_single_admin_runtime_constraint(engine)
         print(
-            f"OK: Upgraded {EXPECTED_REVISION} -> {EXPECTED_HEAD_REVISION} "
-            "and verified 10 tables plus ux_users_single_admin."
+            f"OK: Upgraded {EXPECTED_REVISION} -> {EXPECTED_HEAD_REVISION} and verified "
+            "10 tables, 96 columns, 62 constraints, 18 backing + 21 explicit indexes."
         )
 
-        # 5. Revalidate target before downgrade; test step-down to c6706b1eb6ae then base.
+        # 6. Head runtime constraint & ORM Session.flush() verification.
+        verify_head_runtime_constraints(engine)
+        print(
+            "OK: Verified single-admin constraint, pending->active/disabled ORM flushes, "
+            "enrollment bindings, partial unique indexes, and rollback cleanup."
+        )
+
+        # 7. Revalidate target before downgrade; test step-down to c6706b1eb6ae then base.
         with engine.connect() as conn:
             verify_target_identity(
                 conn,
@@ -1238,7 +1881,7 @@ def main() -> int:
             verify_downgraded_schema(conn)
         print("OK: Revalidated target, downgraded to base, and verified clean removal.")
 
-        # 6. Upgrade base -> head directly and verify full head schema.
+        # 8. Upgrade base -> head directly and repeat complete 10-table verification.
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
         reupgrade_current = run_alembic(
             ["current"], alembic_env, password_to_redact=password
@@ -1250,9 +1893,9 @@ def main() -> int:
             )
         with engine.connect() as conn:
             verify_head_schema(conn)
-        print(f"OK: Re-upgraded base -> {EXPECTED_HEAD_REVISION} and re-verified head schema.")
+        print(f"OK: Re-upgraded base -> {EXPECTED_HEAD_REVISION} and re-verified full 10-table schema.")
 
-        # 7. Run alembic check for ORM metadata drift across all 10 tables.
+        # 9. Run alembic check for ORM metadata drift across all 10 tables.
         run_alembic(["check"], alembic_env, password_to_redact=password)
         print("OK: 'alembic check' confirmed zero schema drift against ORM metadata.")
     finally:

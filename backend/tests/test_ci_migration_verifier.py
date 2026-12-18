@@ -14,6 +14,11 @@ from scripts.verify_ci_migrations import (
     CI_PG_DATABASE,
     CI_PG_HOST,
     CI_PG_USER,
+    EXPECTED_HEAD_APP_TABLES,
+    EXPECTED_HEAD_BACKING_INDEXES,
+    EXPECTED_HEAD_COLUMNS,
+    EXPECTED_HEAD_CONSTRAINTS,
+    EXPECTED_HEAD_EXPLICIT_INDEXES,
     EXPECTED_HEAD_REVISION,
     EXPECTED_HEAD_UPGRADED_TABLES,
     EXPECTED_UPGRADED_TABLES,
@@ -315,26 +320,56 @@ def test_running_verifier_script_locally_fails_closed_without_skip() -> None:
     assert "GITHUB_ACTIONS" in result.stderr
 
 
-def test_verify_head_schema_accepts_ten_app_tables_and_single_admin_index() -> None:
-    """Head verification accepts 41b22b63caf2 with 10 app tables + ux_users_single_admin."""
-    valid_conn = _mock_conn_with_results(
-        [
-            [(EXPECTED_HEAD_REVISION,)],
-            [(t,) for t in sorted(EXPECTED_HEAD_UPGRADED_TABLES)],
-            [("CREATE UNIQUE INDEX ux_users_single_admin ON public.users USING btree ((true))",)],
-        ]
+def test_verify_head_schema_specs_match_complete_ten_table_counts() -> None:
+    """Head schema specification matches Base.metadata across all 10 tables, 96 cols, 62 constraints."""
+    from sqlalchemy import (
+        CheckConstraint,
+        ForeignKeyConstraint,
+        PrimaryKeyConstraint,
+        UniqueConstraint,
     )
-    verify_head_schema(valid_conn)
 
-    missing_idx_conn = _mock_conn_with_results(
-        [
-            [(EXPECTED_HEAD_REVISION,)],
-            [(t,) for t in sorted(EXPECTED_HEAD_UPGRADED_TABLES)],
-            [],
-        ]
+    from app.db.models import Base
+
+    assert set(EXPECTED_HEAD_APP_TABLES) == set(Base.metadata.tables.keys())
+    assert len(EXPECTED_HEAD_APP_TABLES) == 10
+    assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 96
+    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 62
+    assert len(EXPECTED_HEAD_BACKING_INDEXES) == 18
+    assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 21
+
+    # Cross-check every column name, constraint name, and explicit index name against Base.metadata.
+    for table_name in EXPECTED_HEAD_APP_TABLES:
+        orm_table = Base.metadata.tables[table_name]
+        assert [c[0] for c in EXPECTED_HEAD_COLUMNS[table_name]] == list(orm_table.columns.keys())
+        orm_cons = {
+            c.name
+            for c in orm_table.constraints
+            if isinstance(
+                c,
+                (
+                    PrimaryKeyConstraint,
+                    ForeignKeyConstraint,
+                    UniqueConstraint,
+                    CheckConstraint,
+                ),
+            )
+        }
+        assert set(EXPECTED_HEAD_CONSTRAINTS[table_name].keys()) == orm_cons
+    orm_explicit_indexes = {
+        idx.name for t in Base.metadata.tables.values() for idx in t.indexes
+    }
+    assert set(EXPECTED_HEAD_EXPLICIT_INDEXES.keys()) == orm_explicit_indexes
+
+    wrong_version_conn = _mock_conn_with_results([[("c6706b1eb6ae",)]])
+    with pytest.raises(VerificationError, match=EXPECTED_HEAD_REVISION):
+        verify_head_schema(wrong_version_conn)
+
+    missing_table_conn = _mock_conn_with_results(
+        [[(EXPECTED_HEAD_REVISION,)], [("alembic_version",), ("users",)]]
     )
-    with pytest.raises(VerificationError, match="ux_users_single_admin"):
-        verify_head_schema(missing_idx_conn)
+    with pytest.raises(VerificationError, match="Expected application tables"):
+        verify_head_schema(missing_table_conn)
 
 
 def test_pg_default_and_predicate_normalizers() -> None:

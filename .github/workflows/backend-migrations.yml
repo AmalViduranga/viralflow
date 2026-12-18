@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/database-foundation
+      - feature/authentication-access-control
     paths:
       - "backend/alembic.ini"
       - "backend/alembic/**"
@@ -26,6 +27,10 @@ on:
       - "backend/requirements.txt"
       - "backend/requirements-dev.txt"
       - ".github/workflows/backend-migrations.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

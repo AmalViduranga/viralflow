@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import uuid
 import warnings
 
+import pytest
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -22,10 +23,15 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
+    create_engine,
+    event,
     inspect,
+    text,
 )
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.orm import configure_mappers
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, configure_mappers
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db import models as db_models
@@ -836,3 +842,366 @@ def test_auth_relationships_wire_cleanly_without_destructive_cascades() -> None:
     assert totp.enrollment_challenge is challenge
     assert recovery in user.auth_recovery_codes
     assert audit in user.audit_logs
+
+
+def _create_isolated_totp_sqlite_engine() -> Engine:
+    """Create an isolated in-memory SQLite engine mirroring users/challenges/totp constraints.
+
+    Uses raw SQLite DDL solely inside this test harness without modifying
+    production PostgreSQL metadata, allowing real SQLAlchemy Unit-of-Work flush
+    verification against the actual User, AuthChallenge, and AuthTotpCredential
+    ORM classes.
+    """
+    engine = create_engine("sqlite:///:memory:")
+    event.listen(
+        engine,
+        "connect",
+        lambda dbapi_conn, _record: dbapi_conn.execute("PRAGMA foreign_keys = ON"),
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE users ("
+                "id TEXT PRIMARY KEY, "
+                "email TEXT NOT NULL, "
+                "password_hash TEXT NOT NULL, "
+                "is_active BOOLEAN NOT NULL, "
+                "last_login_at DATETIME, "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE auth_challenges ("
+                "id TEXT PRIMARY KEY, "
+                "user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT, "
+                "token_digest TEXT NOT NULL UNIQUE, "
+                "purpose TEXT NOT NULL, "
+                "attempt_count INTEGER NOT NULL, "
+                "max_attempts INTEGER NOT NULL, "
+                "device_label TEXT NOT NULL, "
+                "ip_prefix TEXT, "
+                "expires_at DATETIME NOT NULL, "
+                "consumed_at DATETIME, "
+                "revoked_at DATETIME, "
+                "created_at DATETIME NOT NULL, "
+                "UNIQUE (user_id, id))"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE auth_totp_credentials ("
+                "id TEXT PRIMARY KEY, "
+                "user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT, "
+                "enrollment_challenge_id TEXT, "
+                "secret_ciphertext TEXT NOT NULL, "
+                "key_version TEXT NOT NULL, "
+                "algorithm TEXT NOT NULL, "
+                "digits INTEGER NOT NULL, "
+                "period_seconds INTEGER NOT NULL, "
+                "status TEXT NOT NULL, "
+                "last_used_step INTEGER, "
+                "confirmed_at DATETIME, "
+                "disabled_at DATETIME, "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL, "
+                "CHECK (status <> 'active' OR confirmed_at IS NOT NULL), "
+                "CHECK (status <> 'disabled' OR disabled_at IS NOT NULL), "
+                "CHECK ((status = 'pending' AND enrollment_challenge_id IS NOT NULL) "
+                "    OR (status <> 'pending' AND enrollment_challenge_id IS NULL)), "
+                "FOREIGN KEY (user_id, enrollment_challenge_id) "
+                "    REFERENCES auth_challenges(user_id, id) ON DELETE RESTRICT)"
+            )
+        )
+    return engine
+
+
+def test_totp_enrollment_relationship_join_predicates_and_synchronize_pairs() -> None:
+    """Enrollment relationship joins on (user_id, challenge_id) but synchronizes only challenge_id."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        configure_mappers()
+
+    totp_rel = inspect(AuthTotpCredential).relationships["enrollment_challenge"]
+    challenge_rel = inspect(AuthChallenge).relationships["pending_totp_credential"]
+    totp_user_rel = inspect(AuthTotpCredential).relationships["user"]
+    user_totp_rel = inspect(User).relationships["auth_totp_credentials"]
+
+    # Writable relationship (not hidden behind viewonly=True) without overlaps suppression.
+    assert totp_rel.viewonly is False
+    assert challenge_rel.viewonly is False
+    assert not totp_rel._overlaps
+    assert not challenge_rel._overlaps
+
+    # Loading join must preserve BOTH ownership and challenge identity predicates.
+    dialect = postgresql.dialect()
+    totp_join_sql = str(totp_rel.primaryjoin.compile(dialect=dialect))
+    challenge_join_sql = str(challenge_rel.primaryjoin.compile(dialect=dialect))
+    for join_sql in (totp_join_sql, challenge_join_sql):
+        assert "user_id" in join_sql
+        assert "enrollment_challenge_id" in join_sql
+        assert "auth_challenges.id" in join_sql
+        assert "auth_challenges.user_id" in join_sql
+        assert "auth_totp_credentials.user_id" in join_sql
+
+    # Only enrollment_challenge_id is synchronized by either side of the enrollment link.
+    expected_enrollment_sync = [
+        ("auth_challenges.id", "auth_totp_credentials.enrollment_challenge_id")
+    ]
+    assert [
+        (str(left), str(right)) for left, right in totp_rel.synchronize_pairs
+    ] == expected_enrollment_sync
+    assert [
+        (str(left), str(right)) for left, right in challenge_rel.synchronize_pairs
+    ] == expected_enrollment_sync
+
+    # User relationship remains the authoritative writer of auth_totp_credentials.user_id.
+    expected_user_sync = [("users.id", "auth_totp_credentials.user_id")]
+    assert [
+        (str(left), str(right)) for left, right in totp_user_rel.synchronize_pairs
+    ] == expected_user_sync
+    assert [
+        (str(left), str(right)) for left, right in user_totp_rel.synchronize_pairs
+    ] == expected_user_sync
+
+
+def test_totp_pending_to_active_flush_clears_challenge_and_preserves_user_id() -> None:
+    """Clearing enrollment_challenge on pending->active transition preserves user_id on flush."""
+    engine = _create_isolated_totp_sqlite_engine()
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            user = User(
+                id=uuid.uuid4(),
+                email="admin@example.invalid",
+                password_hash="FAKE_ARGON2_HASH",
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            )
+            challenge = AuthChallenge(
+                id=uuid.uuid4(),
+                user=user,
+                token_digest="FAKE_CHALLENGE_DIGEST_ACTIVE",
+                purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                attempt_count=0,
+                max_attempts=5,
+                device_label="Chrome on Windows",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            )
+            credential = AuthTotpCredential(
+                id=uuid.uuid4(),
+                user=user,
+                enrollment_challenge=challenge,
+                secret_ciphertext="FAKE_CIPHERTEXT_ACTIVE",
+                key_version="v1",
+                algorithm=TotpAlgorithm.SHA1.value,
+                digits=6,
+                period_seconds=30,
+                status=TotpCredentialStatus.PENDING.value,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add_all([user, challenge, credential])
+            session.flush()
+
+            assert credential.user_id == user.id
+            assert credential.enrollment_challenge_id == challenge.id
+
+            # Transition pending -> active by clearing the enrollment challenge relationship.
+            credential.status = TotpCredentialStatus.ACTIVE.value
+            credential.confirmed_at = now
+            credential.last_used_step = 59000000
+            credential.enrollment_challenge = None
+            session.flush()
+
+            assert credential.user_id == user.id
+            assert credential.user is user
+            assert credential.enrollment_challenge_id is None
+            assert credential.enrollment_challenge is None
+            assert challenge.pending_totp_credential is None
+
+            # Verify reloaded persisted state via ORM query.
+            cred_id = credential.id
+            user_id = user.id
+            session.expire_all()
+            reloaded = session.get(AuthTotpCredential, cred_id)
+            assert reloaded is not None
+            assert reloaded.user_id == user_id
+            assert reloaded.status == TotpCredentialStatus.ACTIVE.value
+            assert reloaded.enrollment_challenge_id is None
+            assert reloaded.enrollment_challenge is None
+            assert reloaded.user is not None and reloaded.user.id == user_id
+    finally:
+        engine.dispose()
+
+
+def test_totp_pending_to_disabled_flush_via_inverse_side_preserves_user_id() -> None:
+    """Clearing pending_totp_credential from AuthChallenge preserves user_id on flush."""
+    engine = _create_isolated_totp_sqlite_engine()
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            user = User(
+                id=uuid.uuid4(),
+                email="admin-disable@example.invalid",
+                password_hash="FAKE_ARGON2_HASH",
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            )
+            challenge = AuthChallenge(
+                id=uuid.uuid4(),
+                user=user,
+                token_digest="FAKE_CHALLENGE_DIGEST_DISABLE",
+                purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                attempt_count=0,
+                max_attempts=5,
+                device_label="Safari on iOS",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            )
+            credential = AuthTotpCredential(
+                id=uuid.uuid4(),
+                user=user,
+                enrollment_challenge=challenge,
+                secret_ciphertext="FAKE_CIPHERTEXT_DISABLE",
+                key_version="v1",
+                algorithm=TotpAlgorithm.SHA1.value,
+                digits=6,
+                period_seconds=30,
+                status=TotpCredentialStatus.PENDING.value,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add_all([user, challenge, credential])
+            session.flush()
+
+            # Clear via inverse relationship during pending -> disabled transition.
+            credential.status = TotpCredentialStatus.DISABLED.value
+            credential.disabled_at = now
+            challenge.pending_totp_credential = None
+            session.flush()
+
+            assert credential.user_id == user.id
+            assert credential.user is user
+            assert credential.enrollment_challenge_id is None
+            assert credential.enrollment_challenge is None
+
+            cred_id = credential.id
+            user_id = user.id
+            session.expire_all()
+            reloaded = session.get(AuthTotpCredential, cred_id)
+            assert reloaded is not None
+            assert reloaded.user_id == user_id
+            assert reloaded.status == TotpCredentialStatus.DISABLED.value
+            assert reloaded.enrollment_challenge_id is None
+    finally:
+        engine.dispose()
+
+
+def test_assigning_unrelated_user_challenge_never_overwrites_credential_user_id() -> None:
+    """Assigning another user's challenge preserves credential.user_id and fails composite FK."""
+    engine = _create_isolated_totp_sqlite_engine()
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            user_a = User(
+                id=uuid.uuid4(),
+                email="user-a@example.invalid",
+                password_hash="FAKE_HASH_A",
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            )
+            user_b = User(
+                id=uuid.uuid4(),
+                email="user-b@example.invalid",
+                password_hash="FAKE_HASH_B",
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            )
+            challenge_a = AuthChallenge(
+                id=uuid.uuid4(),
+                user=user_a,
+                token_digest="FAKE_DIGEST_A",
+                purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                attempt_count=0,
+                max_attempts=5,
+                device_label="Desktop A",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            )
+            challenge_b = AuthChallenge(
+                id=uuid.uuid4(),
+                user=user_b,
+                token_digest="FAKE_DIGEST_B",
+                purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                attempt_count=0,
+                max_attempts=5,
+                device_label="Desktop B",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            )
+            credential = AuthTotpCredential(
+                id=uuid.uuid4(),
+                user=user_a,
+                enrollment_challenge=challenge_a,
+                secret_ciphertext="FAKE_CIPHER_A",
+                key_version="v1",
+                algorithm=TotpAlgorithm.SHA1.value,
+                digits=6,
+                period_seconds=30,
+                status=TotpCredentialStatus.PENDING.value,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add_all([user_a, user_b, challenge_a, challenge_b, credential])
+            session.flush()
+
+            # Attempt cross-user assignment from AuthTotpCredential side: ORM must NOT
+            # overwrite credential.user_id to user_b.id, and DB composite FK must reject it.
+            with pytest.raises(IntegrityError):
+                with session.begin_nested():
+                    credential.enrollment_challenge = challenge_b
+                    session.flush()
+
+            assert credential.user_id == user_a.id
+            assert credential.user is user_a
+
+            # Attempt cross-user assignment from inverse AuthChallenge side.
+            with pytest.raises(IntegrityError):
+                with session.begin_nested():
+                    challenge_b.pending_totp_credential = credential
+                    session.flush()
+
+            assert credential.user_id == user_a.id
+            assert credential.user is user_a
+
+            # Valid reassignment to another challenge owned by the SAME user succeeds
+            # and preserves user_a ownership.
+            challenge_a2 = AuthChallenge(
+                id=uuid.uuid4(),
+                user=user_a,
+                token_digest="FAKE_DIGEST_A2",
+                purpose=AuthChallengePurpose.MFA_ENROLL.value,
+                attempt_count=0,
+                max_attempts=5,
+                device_label="Mobile A",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            )
+            session.add(challenge_a2)
+            session.flush()
+
+            credential.enrollment_challenge = challenge_a2
+            session.flush()
+            assert credential.user_id == user_a.id
+            assert credential.user is user_a
+            assert credential.enrollment_challenge_id == challenge_a2.id
+            assert challenge_a2.pending_totp_credential is credential
+    finally:
+        engine.dispose()

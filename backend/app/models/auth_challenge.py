@@ -101,10 +101,14 @@ class AuthChallenge(Base):
     pending_totp_credential: Mapped[AuthTotpCredential | None] = relationship(
         "AuthTotpCredential",
         back_populates="enrollment_challenge",
-        foreign_keys="[AuthTotpCredential.user_id, AuthTotpCredential.enrollment_challenge_id]",
+        primaryjoin=(
+            "and_("
+            "AuthChallenge.user_id == AuthTotpCredential.user_id, "
+            "AuthChallenge.id == foreign(AuthTotpCredential.enrollment_challenge_id)"
+            ")"
+        ),
         uselist=False,
         passive_deletes="all",
-        overlaps="auth_totp_credentials,user",
     )
 
     __table_args__ = (
