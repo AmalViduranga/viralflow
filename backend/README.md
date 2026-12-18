@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, four core ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) registered on `Base.metadata`, Alembic migration framework (`alembic==1.20.1`, no permanent schema revisions yet), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. Physical PostgreSQL tables (initial Alembic migration in VF-008.1), live database constraint integration testing, the remaining 13 domain models, authentication, AI job coordination, containerization, and social publishing are planned for upcoming tasks and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, four core ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) registered on `Base.metadata`, Alembic migration framework (`alembic==1.20.1`) with the initial schema revision (`c6706b1eb6ae`, verified offline), standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. Isolated live PostgreSQL 17 migration verification, physical table deployment, the remaining 13 domain models, authentication, AI job coordination, containerization, and social publishing are planned and are **not yet executed/implemented**.
 
 ## Purpose
 
@@ -14,8 +14,8 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Single-source application metadata and version (`0.1.0`) in `app/__init__.py`
 - Centralized, validated environment configuration (`app/core/config.py`) using Pydantic v2 and `pydantic-settings` with `lru_cache`-backed `get_settings()`
 - PostgreSQL database foundation (`app/db/`): shared SQLAlchemy 2.x `DeclarativeBase` (`base.py`), central model import hub (`models.py`), lazy thread-safe `DatabaseManager`, conservative connection pooling, request-scoped `get_db()` dependency (`session.py`), Alembic `NullPool` migration engine helper (`migrations.py`), and an explicitly invoked `SELECT 1` CLI check (`check.py`)
-- Core SQLAlchemy 2.x ORM models (`app/models/`): `User` (`users`), `Channel` (`channels`), `ChannelSettings` (`channel_settings`), and `SocialAccount` (`social_accounts`) with PostgreSQL UUIDs (`gen_random_uuid()`), UTC `timestamptz` timestamps, `ON DELETE RESTRICT` foreign keys, named `CHECK` constraints, expression/partial unique indexes, and safe `__repr__` redaction (metadata registered for Alembic; physical tables pending VF-008.1 migration)
-- Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata` (no permanent schema revisions yet)
+- Core SQLAlchemy 2.x ORM models (`app/models/`): `User` (`users`), `Channel` (`channels`), `ChannelSettings` (`channel_settings`), and `SocialAccount` (`social_accounts`) with PostgreSQL UUIDs (`gen_random_uuid()`), UTC `timestamptz` timestamps, `ON DELETE RESTRICT` foreign keys, named `CHECK` constraints, expression/partial unique indexes, and safe `__repr__` redaction
+- Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including the initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) verified offline (isolated live PostgreSQL execution and physical schema application pending)
 - Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
@@ -25,7 +25,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ## Planned Functionality (Not Yet Implemented)
 
-- Initial Alembic schema migration creating the four core tables and live PostgreSQL integration verification (VF-008.1)
+- Isolated live PostgreSQL 17 verification (upgrade, constraint enforcement, downgrade, re-upgrade, and drift check) and controlled live deployment of initial revision `c6706b1eb6ae` (VF-008.1 remaining live check)
 - Remaining 13 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`, `audit_logs`) and their dependency-ordered migrations
 - User authentication, authorization, and administrative sessions
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
@@ -42,7 +42,8 @@ backend/
 │   ├── env.py                # Online/offline migration runner reusing Settings & Base.metadata
 │   ├── script.py.mako        # Revision template
 │   └── versions/
-│       └── .gitkeep          # Placeholder until first approved schema revision
+│       ├── .gitkeep          # Keeps versions directory tracked
+│       └── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (users, channels, channel_settings, social_accounts)
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -107,7 +108,7 @@ ViralFlow uses **synchronous SQLAlchemy 2.x** paired with **Psycopg 3 (`psycopg[
   - **Statement timeout (`DB_STATEMENT_TIMEOUT`, default `5s`):** Applied only inside readiness (`GET /ready`) and CLI (`app.db.check`) probes via transaction-local `SELECT set_config('statement_timeout', :timeout_ms, true)` so slow queries fail fast without imposing short timeouts on pooled connections, future Alembic migrations, or unrelated business transactions.
   No background keep-alive queries are run so Neon Free development compute can suspend automatically when idle.
 - **Session Lifecycle & Transaction Ownership:** `get_db()` yields a fresh request-scoped `Session` via `DatabaseManager.session_scope()`, rolls back on unhandled exceptions, and always closes the session in `finally`. Requests are **not** auto-committed; future service-layer code owns explicit commits and rollbacks.
-- **Alembic Migration Framework & Core ORM Models:** `app/db/base.py` defines `Base(DeclarativeBase)` with deterministic constraint naming conventions; `app/models/` implements the initial four ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) with explicit names for composite constraints and indexes; `app/db/models.py` registers them on `Base.metadata` for `alembic/env.py`. Physical database tables do **not** exist yet—the initial Alembic schema migration and live PostgreSQL constraint verification belong to VF-008.1 (`#8`).
+- **Alembic Migration Framework & Core ORM Models:** `app/db/base.py` defines `Base(DeclarativeBase)` with deterministic constraint naming conventions; `app/models/` implements the initial four ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) with explicit names for composite constraints and indexes; `app/db/models.py` registers them on `Base.metadata` for `alembic/env.py`; and `alembic/versions/c6706b1eb6ae_create_initial_core_tables.py` defines the initial self-contained schema revision (verified offline). Physical database tables have **not** been applied to a live database yet—isolated live PostgreSQL 17 verification remains pending before controlled rollout.
 - **ORM Timestamp, Atomicity & Mutable Field Conventions:**
   - `updated_at` uses `server_default=func.now()` for insert-time initialization and SQLAlchemy `onupdate=func.now()` for ORM-tracked updates; future bulk SQL updates and direct SQL writers must explicitly set `updated_at = now()` (no database triggers are used).
   - Future service-layer code must create each `Channel` and its 1:1 `ChannelSettings` row atomically within the same transaction.
@@ -143,7 +144,7 @@ ViralFlow uses **Alembic** (`alembic==1.20.1`) for version-controlled, repeatabl
 - **Centralized Settings & TLS Reuse:** Online migrations resolve `DATABASE_URL` through `app.core.config.get_settings()` and `app.db.migrations.create_migration_engine()`, preserving PostgreSQL + Psycopg 3 normalization, remote TLS enforcement, `%`-encoded passwords (passed directly as a SQLAlchemy `URL` object without `ConfigParser` interpolation), and `hide_parameters=True`.
 - **Dedicated `NullPool` Engine:** Online migrations use a short-lived `NullPool` engine with `DB_CONNECT_TIMEOUT`, always disposed in `finally`. The readiness probe's short `DB_STATEMENT_TIMEOUT` is intentionally **not** applied to migrations so long-running DDL is not prematurely canceled.
 - **No App Side Effects:** Running Alembic does not import `app.main`, does not initialize FastAPI, and preserves the `viralflow` logger (`disable_existing_loggers=False`). FastAPI never runs migrations automatically during startup or shutdown.
-- **Model Metadata Discovery:** The initial four ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) are imported in `backend/app/db/models.py` so `Base.metadata` discovers `users`, `channels`, `channel_settings`, and `social_accounts` in FK dependency order. Currently `backend/alembic/versions/` contains only `.gitkeep` (no permanent schema revisions or physical tables exist yet; the initial migration is planned for VF-008.1).
+- **Model Metadata Discovery & Initial Revision:** The initial four ORM models (`User`, `Channel`, `ChannelSettings`, `SocialAccount`) are imported in `backend/app/db/models.py` so `Base.metadata` discovers `users`, `channels`, `channel_settings`, and `social_accounts` in FK dependency order. `backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py` (`down_revision = None`) implements the self-contained initial schema migration with explicit `op.f()` constraint/index naming and reverse-dependency downgrade. Offline SQL generation and metadata-consistency tests pass; isolated live PostgreSQL 17 verification and live database application are pending.
 
 ### Safe Offline & Inspection Commands (No Database Changes)
 
@@ -156,9 +157,22 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m alembic history
 .\.venv\Scripts\python.exe -m alembic branches
 .\.venv\Scripts\python.exe -m alembic upgrade head --sql
+.\.venv\Scripts\python.exe -m alembic downgrade head:base --sql
 ```
 
 Offline SQL generation (`--sql`) uses the PostgreSQL + Psycopg 3 dialect directly and requires no `DATABASE_URL` or live database connection.
+
+### Isolated PostgreSQL 17 Migration Verification Procedure
+
+Before applying any revision to a shared development or production database, verify it against a fresh, disposable local PostgreSQL 17 instance using an explicit test `DATABASE_URL` (never inherit `backend/.env` and never target Neon or production):
+
+1. Start a fresh disposable PostgreSQL 17 instance (for example, a temporary local container or cluster with no existing data) and set `DATABASE_URL` explicitly in the test shell to that disposable loopback target.
+2. Run `.\.venv\Scripts\python.exe -m alembic upgrade head` and confirm all four tables (`users`, `channels`, `channel_settings`, `social_accounts`), 34 columns, 16 constraints, 4 indexes, and server defaults exist via PostgreSQL introspection.
+3. Verify runtime enforcement of `ux_users_email_lower` (case-insensitive email uniqueness), `ux_social_accounts_channel_id_platform_active` (partial unique active destination), `CHECK` constraints (invalid statuses, `daily_target <= 0`, `retention_hours < 0`, empty `categories`), and `ON DELETE RESTRICT`.
+4. Run `.\.venv\Scripts\python.exe -m alembic downgrade base`, confirm all four tables and indexes are removed cleanly, then run `.\.venv\Scripts\python.exe -m alembic upgrade head` again.
+5. Check schema drift against `Base.metadata` (for example, via `alembic check` or `compare_metadata`) and remove the disposable test instance afterward.
+
+*Current limitation:* On environments without a local PostgreSQL 17 installation or a running Docker daemon, only offline SQL compilation and metadata-consistency checks run; isolated live PostgreSQL verification remains pending until a disposable local PostgreSQL 17 instance is available.
 
 ### Creating, Reviewing & Applying Future Migrations
 

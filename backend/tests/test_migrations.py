@@ -1,9 +1,12 @@
 """Offline behavioral tests for the ViralFlow Alembic migration framework."""
 
+import ast
+import importlib.util
 import io
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,11 +18,14 @@ from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from app.core.config import BACKEND_DIR, LogLevel, Settings
 from app.core.logging import APP_LOGGER_NAME, CONSOLE_HANDLER_NAME, configure_logging
+from app.db import models as db_models
 from app.db.base import Base
 from app.db.migrations import (
     OFFLINE_POSTGRESQL_URL,
@@ -633,3 +639,278 @@ def test_alembic_logging_preserves_application_logger_and_app_startup(
         safe_stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
         configure_logging(LogLevel.INFO, stream=safe_stream)
         assert logging.getLogger(APP_LOGGER_NAME).disabled is False
+
+
+INITIAL_REVISION_ID = "c6706b1eb6ae"
+EXPECTED_INITIAL_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
+
+
+def _load_initial_revision_module() -> tuple[Path, object]:
+    """Load the initial permanent revision module directly from alembic/versions/."""
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
+    rev = script.get_revision(INITIAL_REVISION_ID)
+    assert rev is not None
+    rev_path = Path(rev.path)
+    spec = importlib.util.spec_from_file_location("vf_initial_migration", rev_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return rev_path, module
+
+
+def test_initial_permanent_revision_structure_and_self_containment() -> None:
+    """Initial revision is the single root/head and imports no application models."""
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
+    _assert_linear_or_empty_revision_graph(script)
+
+    revisions = list(script.walk_revisions())
+    assert len(revisions) == 1
+    assert script.get_bases() == [INITIAL_REVISION_ID]
+    assert script.get_heads() == [INITIAL_REVISION_ID]
+    assert revisions[0].revision == INITIAL_REVISION_ID
+    assert revisions[0].down_revision is None
+
+    rev_path = Path(revisions[0].path)
+    source = rev_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("app"), (
+                    f"Migration must be self-contained, found import {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            assert not node.module.startswith("app"), (
+                f"Migration must be self-contained, found from-import {node.module}"
+            )
+    assert "create_all" not in source
+    assert "drop_all" not in source
+
+
+def test_initial_permanent_upgrade_sql_matches_core_schema_and_order(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline upgrade --sql produces exact PostgreSQL DDL in FK order without DB access."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.upgrade(cfg, "head", sql=True)
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    sql = capsys.readouterr().out
+
+    assert "BEGIN;" in sql
+    assert "COMMIT;" in sql
+    assert f"INSERT INTO alembic_version (version_num) VALUES ('{INITIAL_REVISION_ID}')" in sql
+
+    positions = [sql.index(f"CREATE TABLE {table} (") for table in EXPECTED_INITIAL_TABLES]
+    assert positions == sorted(positions)
+
+    expected_fragments = [
+        "id UUID DEFAULT gen_random_uuid() NOT NULL",
+        "is_active BOOLEAN DEFAULT true NOT NULL",
+        "TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL",
+        "CONSTRAINT pk_users PRIMARY KEY (id)",
+        "CREATE UNIQUE INDEX ux_users_email_lower ON users (lower(email));",
+        "status TEXT DEFAULT 'draft' NOT NULL",
+        "CONSTRAINT pk_channels PRIMARY KEY (id)",
+        "CONSTRAINT ck_channels_status CHECK (status IN ('draft', 'active', 'paused', 'archived'))",
+        "CONSTRAINT fk_channels_owner_id_users FOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE RESTRICT",
+        "CONSTRAINT uq_channels_slug UNIQUE (slug)",
+        "CREATE INDEX ix_channels_owner_id_status ON channels (owner_id, status);",
+        "language TEXT DEFAULT 'en' NOT NULL",
+        "timezone TEXT DEFAULT 'Asia/Colombo' NOT NULL",
+        "categories TEXT[] NOT NULL",
+        "daily_target INTEGER DEFAULT 2 NOT NULL",
+        "time_windows JSONB NOT NULL",
+        "retention_hours INTEGER DEFAULT 24 NOT NULL",
+        "auto_publish BOOLEAN DEFAULT true NOT NULL",
+        "CONSTRAINT pk_channel_settings PRIMARY KEY (channel_id)",
+        "CONSTRAINT ck_channel_settings_daily_target_positive CHECK (daily_target > 0)",
+        "CONSTRAINT ck_channel_settings_retention_hours_non_negative CHECK (retention_hours >= 0)",
+        "CONSTRAINT ck_channel_settings_categories_non_empty CHECK (cardinality(categories) > 0)",
+        "CONSTRAINT fk_channel_settings_channel_id_channels FOREIGN KEY(channel_id) REFERENCES channels (id) ON DELETE RESTRICT",
+        "status TEXT DEFAULT 'active' NOT NULL",
+        "CONSTRAINT pk_social_accounts PRIMARY KEY (id)",
+        "CONSTRAINT ck_social_accounts_platform CHECK (platform IN ('youtube', 'facebook'))",
+        "CONSTRAINT ck_social_accounts_status CHECK (status IN ('active', 'disconnected', 'revoked', 'disabled'))",
+        "CONSTRAINT fk_social_accounts_channel_id_channels FOREIGN KEY(channel_id) REFERENCES channels (id) ON DELETE RESTRICT",
+        "CONSTRAINT uq_social_accounts_platform_external_account_id UNIQUE (platform, external_account_id)",
+        "CONSTRAINT uq_social_accounts_channel_id_id UNIQUE (channel_id, id)",
+        "CREATE INDEX ix_social_accounts_channel_id_status ON social_accounts (channel_id, status);",
+        "CREATE UNIQUE INDEX ux_social_accounts_channel_id_platform_active ON social_accounts (channel_id, platform) WHERE status = 'active';",
+    ]
+    for fragment in expected_fragments:
+        assert fragment in sql, f"Missing expected SQL fragment: {fragment}"
+
+    # Verify zero duplicated naming convention prefixes anywhere in generated SQL.
+    for prefix in ("pk", "fk", "uq", "ck", "ix", "ux"):
+        assert re.search(rf"\b{prefix}_[a-z_]+_{prefix}_", sql) is None
+
+
+def test_initial_permanent_downgrade_sql_drops_in_reverse_dependency_order(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline downgrade head:base --sql drops indexes and tables in reverse FK order."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.downgrade(cfg, "head:base", sql=True)
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+    sql = capsys.readouterr().out
+
+    assert "BEGIN;" in sql
+    assert "COMMIT;" in sql
+    assert f"DELETE FROM alembic_version WHERE alembic_version.version_num = '{INITIAL_REVISION_ID}'" in sql
+
+    ordered_drops = [
+        "DROP INDEX ux_social_accounts_channel_id_platform_active;",
+        "DROP INDEX ix_social_accounts_channel_id_status;",
+        "DROP TABLE social_accounts;",
+        "DROP TABLE channel_settings;",
+        "DROP INDEX ix_channels_owner_id_status;",
+        "DROP TABLE channels;",
+        "DROP INDEX ux_users_email_lower;",
+        "DROP TABLE users;",
+    ]
+    drop_positions = [sql.index(stmt) for stmt in ordered_drops]
+    assert drop_positions == sorted(drop_positions)
+
+
+def test_initial_migration_schema_matches_orm_metadata_counts_and_definitions() -> None:
+    """Replaying upgrade() onto an empty MetaData matches Base.metadata across all 4 tables."""
+    assert db_models.Base is Base
+    _, module = _load_initial_revision_module()
+
+    migrated_meta = sa.MetaData()
+    created_tables: list[str] = []
+    recorded_indexes: dict[str, dict[str, tuple[bool, str | None]]] = {
+        name: {} for name in EXPECTED_INITIAL_TABLES
+    }
+
+    class _RecorderOp:
+        @staticmethod
+        def f(name: str) -> str:
+            return name
+
+        @staticmethod
+        def create_table(table_name: str, *items: object) -> sa.Table:
+            created_tables.append(table_name)
+            return sa.Table(table_name, migrated_meta, *items)
+
+        @staticmethod
+        def create_index(
+            index_name: str,
+            table_name: str,
+            columns: list[object],
+            *,
+            unique: bool = False,
+            **kw: object,
+        ) -> sa.Index:
+            table = migrated_meta.tables[table_name]
+            resolved = [
+                table.c[col] if isinstance(col, str) else col for col in columns
+            ]
+            where_clause = kw.get("postgresql_where")
+            recorded_indexes[table_name][index_name] = (
+                unique,
+                str(where_clause) if where_clause is not None else None,
+            )
+            return sa.Index(index_name, *resolved, unique=unique, **kw)
+
+    with patch.object(module, "op", _RecorderOp):
+        module.upgrade()  # type: ignore[attr-defined]
+
+    assert created_tables == EXPECTED_INITIAL_TABLES
+    assert [t.name for t in migrated_meta.sorted_tables] == EXPECTED_INITIAL_TABLES
+    assert [t.name for t in Base.metadata.sorted_tables] == EXPECTED_INITIAL_TABLES
+
+    dialect = postgresql.dialect()
+    total_columns = 0
+    total_constraints = 0
+    total_indexes = 0
+
+    for table_name in EXPECTED_INITIAL_TABLES:
+        mig_table = migrated_meta.tables[table_name]
+        orm_table = Base.metadata.tables[table_name]
+
+        assert list(mig_table.columns.keys()) == list(orm_table.columns.keys())
+        total_columns += len(mig_table.columns)
+
+        for col_name in orm_table.columns.keys():
+            mig_col = mig_table.c[col_name]
+            orm_col = orm_table.c[col_name]
+            assert mig_col.nullable == orm_col.nullable
+            assert mig_col.type.compile(dialect=dialect) == orm_col.type.compile(
+                dialect=dialect
+            )
+            mig_default = (
+                str(mig_col.server_default.arg) if mig_col.server_default is not None else None
+            )
+            orm_default = (
+                str(orm_col.server_default.arg) if orm_col.server_default is not None else None
+            )
+            assert mig_default == orm_default
+
+        mig_constraints = {
+            c.name: type(c).__name__
+            for c in mig_table.constraints
+            if isinstance(
+                c,
+                (
+                    sa.PrimaryKeyConstraint,
+                    sa.ForeignKeyConstraint,
+                    sa.UniqueConstraint,
+                    sa.CheckConstraint,
+                ),
+            )
+        }
+        orm_constraints = {
+            c.name: type(c).__name__
+            for c in orm_table.constraints
+            if isinstance(
+                c,
+                (
+                    sa.PrimaryKeyConstraint,
+                    sa.ForeignKeyConstraint,
+                    sa.UniqueConstraint,
+                    sa.CheckConstraint,
+                ),
+            )
+        }
+        assert mig_constraints == orm_constraints
+        total_constraints += len(mig_constraints)
+
+        mig_fks = {
+            (fk.column.table.name, fk.column.name, fk.ondelete)
+            for fk in mig_table.foreign_keys
+        }
+        orm_fks = {
+            (fk.column.table.name, fk.column.name, fk.ondelete)
+            for fk in orm_table.foreign_keys
+        }
+        assert mig_fks == orm_fks
+
+        mig_indexes = recorded_indexes[table_name]
+        orm_indexes = {
+            idx.name: (
+                idx.unique,
+                str(idx.dialect_options["postgresql"]["where"])
+                if idx.dialect_options["postgresql"].get("where") is not None
+                else None,
+            )
+            for idx in orm_table.indexes
+        }
+        assert mig_indexes == orm_indexes
+        total_indexes += len(mig_indexes)
+
+    assert total_columns == 34
+    assert total_constraints == 16
+    assert total_indexes == 4
