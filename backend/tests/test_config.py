@@ -74,7 +74,7 @@ def test_environment_variable_overrides(monkeypatch: pytest.MonkeyPatch) -> None
     assert settings.database_url is not None
     assert (
         settings.database_url.get_secret_value()
-        == "postgresql://user:pass@localhost:5432/testdb"
+        == "postgresql+psycopg://user:pass@localhost:5432/testdb"
     )
     assert settings.gemini_api_key is not None
     assert settings.gemini_api_key.get_secret_value() == "fake-gemini-key-for-test"
@@ -310,6 +310,11 @@ def test_invalid_production_startup_stderr_hides_secrets() -> None:
             "DEBUG": "true",
             "LOG_LEVEL": "INFO",
             "API_DOCS_ENABLED": "false",
+            "DB_POOL_SIZE": "2",
+            "DB_MAX_OVERFLOW": "1",
+            "DB_POOL_TIMEOUT": "10",
+            "DB_CONNECT_TIMEOUT": "10",
+            "DB_ECHO": "false",
             "GEMINI_API_KEY": fake_api_key,
             "DATABASE_URL": fake_db_url,
         }

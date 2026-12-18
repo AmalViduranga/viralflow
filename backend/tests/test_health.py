@@ -73,6 +73,11 @@ def test_asgi_entrypoint_exposes_expected_metadata_and_health() -> None:
             "LOG_LEVEL": "INFO",
             "API_DOCS_ENABLED": "true",
             "DATABASE_URL": "",
+            "DB_POOL_SIZE": "2",
+            "DB_MAX_OVERFLOW": "1",
+            "DB_POOL_TIMEOUT": "10",
+            "DB_CONNECT_TIMEOUT": "10",
+            "DB_ECHO": "false",
             "GEMINI_API_KEY": "",
         }
     )

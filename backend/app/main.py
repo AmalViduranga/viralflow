@@ -1,11 +1,23 @@
 """FastAPI application factory and ASGI entry point for ViralFlow."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app import APP_DESCRIPTION, APP_TITLE, APP_VERSION
 from app.api.routes.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.db.session import DatabaseManager
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Manage application lifecycle resources without eager DB connections."""
+    yield
+    db_manager: DatabaseManager = application.state.db_manager
+    db_manager.dispose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -25,7 +37,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url=docs_url,
         redoc_url=redoc_url,
         openapi_url=openapi_url,
+        lifespan=_lifespan,
     )
+    application.state.settings = resolved_settings
+    application.state.db_manager = DatabaseManager(resolved_settings)
     application.include_router(health_router)
 
     logger.info(
