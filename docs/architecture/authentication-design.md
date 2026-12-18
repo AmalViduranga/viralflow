@@ -50,9 +50,9 @@ ViralFlow is a private, single-administrator, AI-assisted short-form video creat
 | **Administrator Cardinality** | Single private administrator enforced at the PostgreSQL layer via an additive constant-expression unique index (`ux_users_single_admin`) without modifying applied migration `c6706b1eb6ae`. |
 | **Password Hashing** | Argon2id with EC2-safe baseline (`19 MiB` memory, `t=2`, `p=1`, configurable) and bounded in-process concurrency semaphore (`max_concurrent_hashes = 2`). |
 | **Session Mechanism** | PostgreSQL-backed opaque 256-bit tokens stored strictly as SHA-256 digests (`auth_sessions.token_digest`), delivered via `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax` cookies (`__Host-vf_session`). Never stored in `localStorage` or `sessionStorage`. |
-| **Session Lifetimes** | Server-enforced **30-minute idle timeout** and **24-hour absolute lifetime** (both configurable). Throttled `last_activity_at` writes (at most once per 60s). Background dashboard polling does **not** extend idle timeout. |
-| **MFA Enforcement** | Mandatory RFC 6238 TOTP (6 digits, 30s period, ±1 step skew window) with atomic replay protection (`last_used_step`), AEAD encryption at rest (`key_version` + external key), and 10 single-use hashed recovery codes. Password-only login creates only a 5-minute restricted `auth_challenges` record—never an `auth_sessions` record. |
-| **CSRF & Origin Defense** | Explicit synchronizer/signed CSRF token (`X-CSRF-Token` header) + strict `Origin`/`Referer` validation against configured `TRUSTED_ORIGINS` on all state-changing requests (including login and MFA). |
+| **Session Lifetimes & Capacity** | Server-enforced **30-minute idle timeout** and **24-hour absolute lifetime** (both configurable; `idle_expires_at <= absolute_expires_at` enforced in SQL and DB `CHECK`). Throttled `last_activity_at` writes (at most once per 60s). **Maximum 10 concurrent active sessions** across desktop and mobile devices (oldest active session evicted atomically at cap). Server-classified non-extending polling routes never extend idle timeout. |
+| **MFA Enforcement** | Mandatory RFC 6238 TOTP (6 digits, 30s period, ±1 step skew window) with atomic replay protection (`last_used_step`), AEAD encryption at rest (`key_version` + external `TOTP_ENCRYPTION_KEYS`), pending enrollment bound to its exact `mfa_enroll` challenge (`enrollment_challenge_id`), and 10 single-use hashed recovery codes. Password-only login creates only a 5-minute restricted `auth_challenges` record (`__Host-vf_challenge`, `Path=/`, `SameSite=Strict`, accepted exclusively by MFA challenge handlers)—never an `auth_sessions` record. |
+| **CSRF & Origin Defense** | Strict `Origin`/`Referer` + `Sec-Fetch-Site` validation against configured `TRUSTED_ORIGINS` paired with explicit CSRF tokens: **pre-authentication** HMAC-signed double-submit cookie (`__Host-vf_csrf`) strictly for the 5 pre-auth endpoints (`/login`, `/mfa/enroll`, `/mfa/enroll/confirm`, `/mfa/verify`, `/mfa/recovery`), and **authenticated** server-side session-bound synchronizer token (`auth_sessions.csrf_token`) for all authenticated state-changing endpoints (including `/logout`, `/logout-all`, `DELETE /sessions/{session_id}`, `/password/change`, and `/mfa/recovery-codes/regenerate`). |
 | **Rate Limiting** | PostgreSQL-backed progressive throttling (`auth_rate_limits`) keyed by HMAC-hashed account identifier and trusted-proxy client IP; automatic window expiry prevents permanent administrator lockout. |
 | **Audit Trail** | Reuses the planned `audit_logs` table (pulled forward into `VF-010`) with sanitized structured `details` JSONB and zero secrets in database rows or console logs. |
 
@@ -61,7 +61,7 @@ ViralFlow is a private, single-administrator, AI-assisted short-form video creat
 2. **Trusted Reverse Proxy (Caddy on EC2):** Terminates public TLS, sets forwarding headers, and forwards over private loopback/Docker network to FastAPI. FastAPI accepts `X-Forwarded-For` / `X-Forwarded-Proto` **only** when the peer IP belongs to explicitly configured `TRUSTED_PROXIES`.
 3. **FastAPI Control Plane (`backend/`):** Owns password verification, TOTP decryption/verification, session issuance/rotation/revocation, CSRF verification, rate limiting, channel-ownership authorization, and audit writing.
 4. **PostgreSQL 17 Datastore:** Authoritative store for `users`, `auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`, and `audit_logs`. Holds only hashes, digests, and AEAD ciphertexts—never raw session tokens, plaintext passwords, or plaintext TOTP secrets.
-5. **External Secret Environment (Host / Container Runtime Env):** Supplies `TOTP_ENCRYPTION_KEYS` (versioned AEAD keys), `AUTH_HASH_PEPPER` (optional keyed HMAC secret for rate-limit buckets/recovery codes), `DATABASE_URL`, and platform OAuth secrets—never stored in PostgreSQL or Git.
+5. **External Secret Environment (Host / Container Runtime Env):** Supplies `TOTP_ENCRYPTION_KEYS` + `TOTP_ACTIVE_KEY_VERSION` (versioned AEAD keys), `AUTH_CSRF_SECRET` (HMAC signing key for pre-authentication CSRF tokens), `AUTH_HASH_PEPPER` (keyed HMAC secret for rate-limit buckets and recovery code digests), `DATABASE_URL`, and platform OAuth secrets—never stored in PostgreSQL or Git.
 6. **Autonomous Background Worker (`ai-worker/`):** Authenticates directly to PostgreSQL via its own database credentials and resolves per-channel `social_accounts.credential_ref` server-side; never uses administrator browser cookies or `auth_sessions`.
 
 ---
@@ -129,18 +129,24 @@ sequenceDiagram
 
 No full authenticated session (`auth_sessions`) is ever issued after password verification alone:
 
-1. **CSRF Acquisition:** Browser loads login page and obtains a CSRF token (`GET /api/v1/auth/csrf`, setting a pre-login CSRF cookie + returning the token for `X-CSRF-Token`).
+1. **Pre-Authentication CSRF Acquisition:** Browser loads login page and obtains a pre-authentication CSRF token (`GET /api/v1/auth/csrf`, setting the HMAC-signed `__Host-vf_csrf` / `vf_csrf` cookie with `Path=/` and returning the token for `X-CSRF-Token`).
 2. **Primary Credential Check (`POST /api/v1/auth/login`):**
-   - Validates trusted `Origin` and CSRF token.
+   - Validates trusted `Origin`/`Referer`, `Sec-Fetch-Site`, and pre-authentication CSRF token.
    - Checks account-scoped and IP-scoped progressive rate limits (`auth_rate_limits`).
    - Looks up `users` by `lower(email)` (trimmed) and verifies Argon2id hash (or dummy hash if missing/inactive).
-   - On failure: increments `auth_rate_limits`, writes sanitized `auth.login_failed` to `audit_logs`, returns generic `401 Invalid credentials`.
-   - On success: invalidates any stale unconsumed challenge cookie, creates a **5-minute** `auth_challenges` row storing only `SHA-256(challenge_token)` with `purpose = 'mfa_verify'` (if active TOTP exists) or `purpose = 'mfa_enroll'` (first-time setup), sets the `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth` challenge cookie, and returns `{ "status": "mfa_required" | "mfa_enrollment_required", "expires_at": "..." }`.
-3. **Second Factor (`POST /api/v1/auth/mfa/verify` or `/api/v1/auth/mfa/recovery` or `/api/v1/auth/mfa/enroll/confirm`):**
-   - Validates trusted `Origin`, CSRF token, rate limits, and `auth_challenges` cookie digest (`consumed_at IS NULL`, `expires_at > now()`, `attempt_count < max_attempts`).
-   - For TOTP: locks `auth_totp_credentials` (`SELECT ... FOR UPDATE`), decrypts ciphertext using the key matching `key_version`, verifies RFC 6238 6-digit code within ±1 30-second step (`current_step - 1 .. current_step + 1`), rejects if matched step `<= last_used_step` (replay protection!), and updates `last_used_step = matched_step`.
-   - Marks `auth_challenges.consumed_at = now()` atomically (`WHERE consumed_at IS NULL RETURNING id`) so the challenge cannot be replayed.
-   - Generates a brand-new 256-bit opaque session token (**session ID rotation**), stores `SHA-256(token)` in `auth_sessions` with `idle_expires_at = now() + 30m` and `absolute_expires_at = now() + 24h`, clears the challenge cookie, sets the `__Host-vf_session` cookie, updates `users.last_login_at = now()`, and logs `auth.login_succeeded` to `audit_logs`.
+   - On failure: increments `auth_rate_limits`, writes sanitized `auth.login_failed` to `audit_logs`, returns generic `401 invalid_credentials`.
+   - On success: revokes any stale unconsumed challenge referenced by an incoming challenge cookie (`revoked_at = now()`), creates a **5-minute** `auth_challenges` row storing only `SHA-256(challenge_token)` with `purpose = 'mfa_verify'` (if an active TOTP credential exists) or `purpose = 'mfa_enroll'` (first-time setup or after CLI MFA reset), sets the production `__Host-vf_challenge` cookie (`HttpOnly=true`, `Secure=true`, `SameSite=Strict`, `Path=/`, `Max-Age=300`, `Domain` omitted; unprefixed `vf_challenge` with `Secure=false` strictly in local HTTP dev), and returns `{ "status": "mfa_required" | "mfa_enrollment_required", "challenge_expires_at": "..." }`.
+   - **Strict Challenge Handler Scoping:** Because `__Host-vf_challenge` must use `Path=/` to satisfy RFC 6265bis `__Host-` prefix rules, FastAPI accepts the challenge cookie **exclusively** inside the four explicitly authorized MFA challenge handlers (`POST /api/v1/auth/mfa/enroll`, `POST /api/v1/auth/mfa/enroll/confirm`, `POST /api/v1/auth/mfa/verify`, `POST /api/v1/auth/mfa/recovery`). Protected API routes ignore/reject challenge cookies and require a valid `auth_sessions` cookie.
+3. **Second Factor & Atomic Session Promotion (`POST /api/v1/auth/mfa/verify`, `/api/v1/auth/mfa/recovery`, or `/api/v1/auth/mfa/enroll/confirm`):**
+   - Validates trusted `Origin`/`Referer`, `Sec-Fetch-Site`, pre-authentication CSRF token, rate limits, and the `__Host-vf_challenge` cookie digest.
+   - **Single Atomic Promotion Transaction:** All state mutations for MFA completion run inside one PostgreSQL transaction; any validation failure, replay conflict, or database error rolls back the entire transaction so no partial session, TOTP state, or consumed challenge is committed:
+     1. Lock the `auth_challenges` row (`SELECT ... FOR UPDATE`) and verify `purpose` matches the handler, `consumed_at IS NULL`, `revoked_at IS NULL`, `expires_at > now()`, and `attempt_count < max_attempts`.
+     2. For `mfa/enroll`: bind the newly inserted `pending` `auth_totp_credentials` row to the exact challenge via `enrollment_challenge_id = challenge.id` (disabling any prior unconfirmed `pending` row first). For `mfa/enroll/confirm`: lock the `pending` row (`FOR UPDATE`), verify `pending.enrollment_challenge_id == challenge.id` so an unrelated or expired challenge can **never** confirm a pending enrollment, verify the submitted TOTP code, transition `status = 'active'`, set `confirmed_at = now()`, `last_used_step = matched_step`, clear `enrollment_challenge_id = NULL`, and insert 10 recovery code digests.
+     3. For `mfa/verify`: lock the `active` `auth_totp_credentials` row (`FOR UPDATE`), decrypt `secret_ciphertext` using the key matching `key_version`, verify RFC 6238 6-digit code within ±1 30-second step (`current_step - 1 .. current_step + 1`), reject if `matched_step <= COALESCE(last_used_step, -1)`, and update `last_used_step = matched_step`.
+     4. For `mfa/recovery`: atomically redeem one unused recovery code (`UPDATE auth_recovery_codes SET used_at = now() WHERE user_id = :u AND code_digest = :d AND used_at IS NULL AND revoked_at IS NULL RETURNING id`).
+     5. **Atomic Challenge Consumption:** Execute `UPDATE auth_challenges SET consumed_at = now() WHERE id = :cid AND purpose = :expected AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now() AND attempt_count < max_attempts RETURNING id`. If zero rows are updated (for example, a concurrent request already consumed or revoked the challenge), roll back the entire transaction and return `401 invalid_challenge`. Two concurrent requests sharing the same challenge cookie can never promote it into two sessions.
+     6. **Atomic Concurrent Session Cap (`max 10`) & Session Rotation:** Lock the `users` row (`SELECT id FROM users WHERE id = :u FOR UPDATE`), count currently active sessions (`revoked_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now()`), and if count `>= 10`, atomically revoke the oldest active session(s) ordered by `(last_activity_at ASC, created_at ASC, id ASC)` with `revoke_reason = 'session_limit_exceeded'` (writing `auth.session_revoked`). Generate a brand-new 256-bit opaque session token (**session ID rotation**) and a fresh 256-bit CSPRNG `csrf_token`, insert `auth_sessions` with `idle_expires_at = now() + interval '30 minutes'` and `absolute_expires_at = now() + interval '24 hours'`, update `users.last_login_at = now()`, and insert `auth.login_succeeded` into `audit_logs`.
+     7. Commit, clear `__Host-vf_challenge` using exact matching attributes (`Name`, `Path=/`, `Domain` omitted, `HttpOnly`, `Secure`, `SameSite=Strict`, `Max-Age=0`), and set `__Host-vf_session`.
 
 ### Diagram 2 — Password & TOTP Authentication Flow
 ```mermaid
@@ -150,28 +156,29 @@ sequenceDiagram
     participant Rate as PostgreSQL (auth_rate_limits)
     participant DB as PostgreSQL (users, auth_challenges, auth_totp_credentials, auth_sessions)
 
-    Admin->>API: POST /api/v1/auth/login (email, password, X-CSRF-Token)
-    API->>API: Validate Origin & CSRF token
+    Admin->>API: POST /api/v1/auth/login (email, password, pre-auth X-CSRF-Token)
+    API->>API: Validate Origin & pre-auth CSRF token
     API->>Rate: Check account & IP rate limits
     API->>DB: Lookup users by lower(email)
     API->>API: Verify Argon2id hash (or dummy hash)
     alt Invalid credentials or inactive admin
         API->>Rate: Record failure & compute progressive backoff
-        API-->>Admin: 401 Generic invalid credentials
+        API-->>Admin: 401 Generic invalid_credentials
     else Password verified
         API->>DB: INSERT auth_challenges (digest, purpose=mfa_verify|mfa_enroll, TTL=5m)
-        API-->>Admin: 200 mfa_required + Set-Cookie(__Host-vf_challenge, HttpOnly, SameSite=Strict)
-        Admin->>API: POST /api/v1/auth/mfa/verify (totp_code, challenge cookie, X-CSRF-Token)
-        API->>DB: Lock auth_challenges & auth_totp_credentials (FOR UPDATE)
-        API->>API: Decrypt TOTP secret (AEAD) & verify step > last_used_step
-        alt Invalid or replayed TOTP
-            API->>DB: Increment challenge attempt_count & rate limit
-            API-->>Admin: 401 Invalid verification code
+        API-->>Admin: 200 mfa_required + Set-Cookie(__Host-vf_challenge, Path=/, HttpOnly, Secure, SameSite=Strict, Max-Age=300)
+        Admin->>API: POST /api/v1/auth/mfa/verify (totp_code, challenge cookie, pre-auth X-CSRF-Token)
+        API->>DB: BEGIN: Lock auth_challenges & auth_totp_credentials (FOR UPDATE)
+        API->>API: Decrypt secret_ciphertext (AEAD) & verify step > last_used_step
+        alt Invalid, replayed, or expired challenge/TOTP
+            API->>DB: ROLLBACK promotion; increment attempt_count & rate limit
+            API-->>Admin: 401 invalid_mfa_code / invalid_challenge
         else TOTP verified
-            API->>DB: Update last_used_step, mark challenge consumed
-            API->>DB: INSERT new auth_sessions (rotated 256-bit token digest, idle 30m, abs 24h)
-            API->>DB: UPDATE users.last_login_at & INSERT audit_logs
-            API-->>Admin: 200 Authenticated + Clear challenge cookie + Set-Cookie(__Host-vf_session)
+            API->>DB: Atomic UPDATE auth_challenges SET consumed_at=now() WHERE unconsumed & unexpired
+            API->>DB: Update last_used_step; enforce max 10 active sessions (evict oldest if needed)
+            API->>DB: INSERT auth_sessions (rotated 256-bit token_digest + csrf_token, idle 30m, abs 24h)
+            API->>DB: UPDATE users.last_login_at & INSERT audit_logs; COMMIT
+            API-->>Admin: 200 Authenticated + Clear __Host-vf_challenge (Path=/) + Set-Cookie(__Host-vf_session, Path=/)
         end
     end
 ```
@@ -181,35 +188,49 @@ sequenceDiagram
 ## 7. Session Validation, Activity Throttling & Non-Extending Polling
 
 Every protected endpoint executes a shared FastAPI dependency (`require_authenticated_admin`):
-1. Extract `__Host-vf_session` cookie (if missing → `401`).
-2. Compute `SHA-256(raw_token)` and query `auth_sessions JOIN users` where `token_digest = :digest`. If PostgreSQL is unreachable → **fail closed** (`503 Service Unavailable`, never bypass auth).
-3. Verify:
-   - Row exists, `revoked_at IS NULL`
-   - `now() < idle_expires_at` and `now() < absolute_expires_at`
+1. Extract `__Host-vf_session` (or `vf_session` in local HTTP dev) cookie (if missing → `401 unauthenticated`). Challenge cookies (`__Host-vf_challenge`) are never accepted here.
+2. Compute `SHA-256(raw_token)` and query `auth_sessions JOIN users` where `token_digest = :digest`. If PostgreSQL is unreachable → **fail closed** (`503 auth_unavailable`, never bypass auth).
+3. Verify atomically against PostgreSQL `now()`:
+   - Row exists and `revoked_at IS NULL`
+   - `now() < idle_expires_at` and `now() < absolute_expires_at` (if expired → `401 session_expired`)
    - `users.is_active IS TRUE`
    - Active TOTP credential exists (`auth_totp_credentials.status = 'active'`)
-4. For state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`): validate trusted `Origin` and constant-time match of `X-CSRF-Token` against the session's bound CSRF token.
-5. **Idle Extension & Write Throttling:**
-   - If the request is a **background polling request** (e.g., `GET /api/v1/auth/session` or any read-only status poll carrying `X-ViralFlow-Background-Poll: 1`), **do NOT update `last_activity_at` or `idle_expires_at`**. This ensures an open unattended dashboard tab expires naturally after 30 minutes of human inactivity.
-   - Otherwise, update `last_activity_at = now()` and `idle_expires_at = LEAST(now() + interval '30 minutes', absolute_expires_at)` **only when** `now() - last_activity_at >= interval '60 seconds'`, keeping PostgreSQL write amplification minimal on the 2 vCPU EC2 host.
+4. For state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`): validate trusted `Origin`/`Referer`, `Sec-Fetch-Site`, and constant-time match of `X-CSRF-Token` strictly against the authenticated session's `auth_sessions.csrf_token` (pre-login CSRF cookies are never accepted on authenticated routes).
+5. **Server-Classified Non-Extending Polling & Atomic Idle Extension:**
+   - **Authoritative Server-Side Route Policy (`allow_idle_extension = False`):** Non-interactive polling routes are explicitly classified in backend route definitions so idle-timeout safety **never relies solely on a client-supplied header**. The following routes never extend `last_activity_at` or `idle_expires_at`, even if a client omits any polling header:
+     - `GET /api/v1/auth/session` (session status and remaining lifetime checks)
+     - Future designated read-only dashboard telemetry/status polling endpoints added in later milestones (e.g., `GET /api/v1/dashboard/status`, `GET /api/v1/jobs/status`, `GET /api/v1/publications/status`)
+   - **Optional Client Opt-Out Header:** For other read-only `GET` routes, a client may also send `X-ViralFlow-Background-Poll: 1` to suppress idle extension during automatic background refreshes. The header can only *suppress* extension; it can never force a server-classified non-extending route to extend idle expiry.
+   - **Atomic Throttled Activity Extension:** On interactive routes, execute a single guarded update when `now() - last_activity_at >= interval '60 seconds'`:
+     ```sql
+     UPDATE auth_sessions
+        SET last_activity_at = now(),
+            idle_expires_at  = LEAST(now() + interval '30 minutes', absolute_expires_at)
+      WHERE id = :session_id
+        AND revoked_at IS NULL
+        AND idle_expires_at > now()
+        AND absolute_expires_at > now()
+        AND last_activity_at <= now() - interval '60 seconds';
+     ```
+     This guarantees `idle_expires_at` can never exceed `absolute_expires_at` (also enforced by PostgreSQL `CHECK (idle_expires_at <= absolute_expires_at)`), prevents a racing request from resurrecting a revoked/expired session, and keeps PostgreSQL write amplification minimal on the 2 vCPU EC2 host.
 
 ### Diagram 3 — Authenticated Request Validation
 ```mermaid
 flowchart TD
-    Req["Incoming HTTP Request"] --> HasCookie{"Session cookie present?"}
+    Req["Incoming HTTP Request"] --> HasCookie{"Session cookie present?<br/>(Challenge cookie ignored)"}
     HasCookie -->|No| R401["401 Unauthorized"]
     HasCookie -->|Yes| Hash["Compute SHA-256(token)"]
     Hash --> Lookup["Query auth_sessions JOIN users"]
     Lookup -->|DB unavailable| R503["503 Service Unavailable (Fail Closed)"]
     Lookup -->|Not found / revoked / expired / inactive| R401
     Lookup -->|Active session & MFA verified| IsMut{"State-changing HTTP method?"}
-    IsMut -->|Yes| CsrfCheck{"Trusted Origin + Valid X-CSRF-Token?"}
+    IsMut -->|Yes| CsrfCheck{"Trusted Origin + Valid session auth_sessions.csrf_token?"}
     CsrfCheck -->|No| R403["403 Forbidden (CSRF/Origin rejected)"]
     CsrfCheck -->|Yes| Extend["Interactive request: check 60s throttle"]
-    IsMut -->|No| IsPoll{"Background poll route or header?"}
-    IsPoll -->|Yes| Allow["Authorize & enforce channel ownership"]
-    IsPoll -->|No| Extend
-    Extend -->|">= 60s since last_activity_at"| Touch["UPDATE last_activity_at & idle_expires_at (capped at absolute)"]
+    IsMut -->|No| RoutePolicy{"Server non-extending poll route<br/>OR X-ViralFlow-Background-Poll: 1?"}
+    RoutePolicy -->|Yes| Allow["Authorize & enforce channel ownership"]
+    RoutePolicy -->|No| Extend
+    Extend -->|">= 60s since last_activity_at"| Touch["Atomic UPDATE last_activity_at & idle_expires_at<br/>(guarded unexpired/unrevoked, capped at absolute)"]
     Extend -->|"< 60s"| Allow
     Touch --> Allow
 ```
@@ -218,7 +239,7 @@ flowchart TD
 
 ## 8. Multi-Device & Mobile Dashboard Design
 
-- **Independent Device Sessions:** Each login from desktop Chrome, iOS Safari, or Android Chrome creates its own `auth_sessions` row with an independent token digest, CSRF secret, `device_label`, and expiry timestamps.
+- **Independent Device Sessions & Concurrency Cap (`max 10`):** Each login from desktop Chrome, iOS Safari, or Android Chrome creates its own `auth_sessions` row with an independent `token_digest`, `csrf_token`, `device_label`, and expiry timestamps (`30m` idle / `24h` absolute). Up to **10 concurrent active sessions** are permitted per administrator; when a new login occurs at the cap, the promotion transaction locks the `users` row (`FOR UPDATE`) and atomically revokes the oldest active session(s) by `(last_activity_at ASC, created_at ASC, id ASC)` with `revoke_reason = 'session_limit_exceeded'` before inserting the new session.
 - **No Strict IP Binding:** Mobile networks frequently roam across Wi-Fi and cellular CGNAT IPs. Binding sessions to IP addresses would break mobile monitoring. Instead, security relies on 256-bit `HttpOnly` `Secure` cookies, mandatory TOTP MFA, CSRF protection, and remote session revocation.
 - **Device Metadata Minimization:** Store only a sanitized short `device_label` (e.g., `"Chrome on Windows"`, `"Safari on iOS"` parsed with bounded length, never raw verbose user-agent strings) and an optional privacy-minimized IP prefix hint (e.g., `/24` IPv4 or `/48` IPv6) solely to help the administrator recognize sessions in the session list.
 - **Mobile & Future PWA Compatibility:**
@@ -257,10 +278,10 @@ sequenceDiagram
         API->>DB: INSERT audit_logs (action='auth.session_revoked')
         API-->>Admin: 204 No Content (Device B rejected on next request)
     else Logout All Devices (POST /api/v1/auth/logout-all)
-        Admin->>API: POST /logout-all (Cookie A + X-CSRF-Token)
-        API->>DB: UPDATE auth_sessions SET revoked_at=now(), revoke_reason='logout_all' WHERE user_id=admin AND revoked_at IS NULL
-        API->>DB: INSERT audit_logs (action='auth.logout_all')
-        API-->>Admin: 204 No Content + Expire Cookie A (All devices revoked)
+        Admin->>API: POST /logout-all (Cookie A + session X-CSRF-Token)
+        API->>DB: BEGIN: Revoke all active auth_sessions (logout_all) & invalidate open auth_challenges
+        API->>DB: INSERT audit_logs (action='auth.logout_all'); COMMIT
+        API-->>Admin: 204 No Content + Expire Cookie A (Path=/, no Domain; all devices & challenges revoked)
     end
 ```
 
@@ -273,34 +294,73 @@ sequenceDiagram
 - Encryption keys live strictly outside PostgreSQL in runtime environment configuration (`TOTP_ENCRYPTION_KEYS`, a versioned keyring mapping `key_version -> 32-byte key`, e.g., `v1`, `v2`, plus `TOTP_ACTIVE_KEY_VERSION`).
 - **Key Rotation:** Add `v2` alongside `v1`, set `TOTP_ACTIVE_KEY_VERSION=v2`, run the CLI re-encryption command (`python -m app.cli.auth rotate-totp-key`), verify all active rows use `key_version='v2'`, then remove `v1` from runtime secrets.
 
-### Recovery Procedures
-1. **Single-Use Recovery Codes:** 10 high-entropy codes (e.g., `XXXX-XXXX-XXXX` from 64+ bits of CSPRNG entropy) are shown **once** after TOTP enrollment confirmation or explicit regeneration (which requires current password + fresh TOTP code and revokes all unused codes from previous batches). Only keyed digests are persisted in `auth_recovery_codes`.
-2. **CLI Password Reset (`python -m app.cli.auth reset-password`):** Interactive hidden prompt updates `users.password_hash`, atomically revokes **all** active `auth_sessions` (`revoke_reason = 'password_reset'`), **preserves active TOTP MFA** (never silently disables MFA), and writes `auth.password_reset_cli` to `audit_logs`.
-3. **CLI Emergency MFA Recovery (`python -m app.cli.auth reset-mfa`):** Used only if the administrator loses both their authenticator device and all recovery codes. Requires host/SSH access, marks existing `auth_totp_credentials` as `disabled`, revokes all unused `auth_recovery_codes` and all active `auth_sessions` (`revoke_reason = 'mfa_recovery'`), logs `auth.mfa_reset_cli` to `audit_logs`, and forces fresh TOTP enrollment on the next login.
+### Recovery & Credential-Lifecycle Procedures (Atomic Transaction Guarantees)
+
+All credential and recovery mutations execute inside a single PostgreSQL transaction (locking the single `users` row via `SELECT ... FOR UPDATE` where needed to serialize concurrent logins/challenges). Any failure rolls back the entire transaction cleanly with zero partial state committed:
+
+1. **Single-Use Recovery Codes (`POST /api/v1/auth/mfa/recovery`):** 10 high-entropy codes (e.g., `XXXX-XXXX-XXXX` from 64+ bits of CSPRNG entropy) are shown **once** after TOTP enrollment confirmation or explicit regeneration (which requires current password + fresh TOTP code + session CSRF and atomically revokes all unused codes from prior batches). Only keyed HMAC-SHA256 digests (`AUTH_HASH_PEPPER`) are persisted in `auth_recovery_codes`. Redemption atomically consumes both the recovery code (`used_at = now() WHERE used_at IS NULL AND revoked_at IS NULL`) and the `auth_challenges` row (`consumed_at = now() WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now()`) in one transaction; concurrent submissions of the same recovery code or challenge roll back cleanly with `401`.
+2. **CLI Password Reset (`python -m app.cli.auth reset-password`):** In a single atomic transaction:
+   - Updates `users.password_hash` and `users.updated_at = now()`.
+   - Revokes all active `auth_sessions` (`revoked_at = now()`, `revoke_reason = 'password_reset'`).
+   - Invalidates all outstanding unconsumed `auth_challenges` (`revoked_at = now() WHERE consumed_at IS NULL AND revoked_at IS NULL`) and disables any abandoned `pending` `auth_totp_credentials` bound to those invalidated challenges (`status = 'disabled'`, `disabled_at = now()`, `enrollment_challenge_id = NULL`).
+   - **Preserves active `auth_totp_credentials`** (never silently disables MFA).
+   - Writes sanitized `auth.password_reset_cli` to `audit_logs`.
+3. **Web Password Change (`POST /api/v1/auth/password/change`):** After verifying current password + fresh TOTP (advancing `last_used_step` under row lock) + session-bound CSRF, executes in a single atomic transaction:
+   - Updates `users.password_hash` and `users.updated_at = now()`.
+   - Revokes all other active `auth_sessions` (`revoke_reason = 'password_change'`).
+   - Invalidates all outstanding unconsumed `auth_challenges` (`revoked_at = now()`) so any in-flight challenge created using the old password cannot subsequently complete MFA.
+   - Rotates the current device's session ID (`revoke_reason = 'session_rotated'` on old row + fresh `auth_sessions` row and cookie).
+   - Preserves active `auth_totp_credentials` and writes `auth.password_changed` to `audit_logs`.
+4. **CLI Emergency MFA Recovery (`python -m app.cli.auth reset-mfa`):** Used only if the administrator loses both their authenticator device and all recovery codes. Requires authenticated host/SSH access and executes atomically in a single PostgreSQL transaction:
+   1. Disables all existing `active` and `pending` `auth_totp_credentials` rows (`status = 'disabled'`, `disabled_at = now()`, `enrollment_challenge_id = NULL`, `updated_at = now()`).
+   2. Revokes all unused `auth_recovery_codes` (`revoked_at = now() WHERE used_at IS NULL AND revoked_at IS NULL`).
+   3. Revokes all active `auth_sessions` (`revoked_at = now()`, `revoke_reason = 'mfa_recovery' WHERE revoked_at IS NULL`).
+   4. Invalidates all outstanding unconsumed `auth_challenges` (`revoked_at = now() WHERE consumed_at IS NULL AND revoked_at IS NULL`).
+   5. Forces fresh mandatory TOTP enrollment (`purpose = 'mfa_enroll'`) on the next login before any full session can be issued.
+   6. Records a sanitized `auth.mfa_reset_cli` event in `audit_logs`.
+5. **CLI Emergency Global Session Revocation (`python -m app.cli.auth revoke-all-sessions`):** In a single atomic transaction, revokes all active `auth_sessions` (`revoke_reason = 'admin_revoke_all'`), invalidates all outstanding `auth_challenges` (`revoked_at = now()`), and records `auth.sessions_revoked_cli` in `audit_logs`. Background `ai-worker` operations remain unaffected.
 
 ### Diagram 6 — Administrator Recovery Flows
 ```mermaid
 flowchart TD
     Loss{"What was lost?"}
     Loss -->|"Authenticator device<br/>(has recovery code)"| WebRec["Web Login: Password -> POST /mfa/recovery"]
-    WebRec --> Consume["Atomic UPDATE auth_recovery_codes SET used_at=now() WHERE used_at IS NULL"]
+    WebRec --> Consume["Atomic TX: consume recovery code & auth_challenges"]
     Consume --> FullSess["Rotate & issue auth_sessions + warn remaining count"]
     Loss -->|"Password forgotten<br/>(has server SSH access)"| CliPw["CLI: reset-password"]
-    CliPw --> UpdateHash["Update Argon2id hash + revoke all auth_sessions<br/>(keep TOTP MFA active)"]
+    CliPw --> UpdateHash["Atomic TX: update Argon2id hash + revoke all sessions<br/>+ invalidate open challenges (keep active TOTP)"]
     Loss -->|"Both authenticator &<br/>recovery codes lost"| CliMfa["CLI: reset-mfa"]
-    CliMfa --> DisableMfa["Disable TOTP + revoke recovery codes + revoke all auth_sessions"]
-    DisableMfa --> ForceEnroll["Next login forces mfa_enroll before full session"]
+    CliMfa --> DisableMfa["Atomic TX: disable active/pending TOTP + revoke recovery codes<br/>+ revoke all sessions + invalidate open challenges + audit log"]
+    DisableMfa --> ForceEnroll["Next login forces fresh mfa_enroll before full session"]
 ```
 
 ---
 
 ## 10. CSRF, CORS, Rate Limiting, Proxy Headers & Audit Events
 
-- **Cookie Attributes:**
-  - Production HTTPS: `__Host-vf_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain` attribute so cookies never leak to sibling subdomains).
-  - Local HTTP development (`APP_ENV=development` on `127.0.0.1`/`localhost`): `vf_session` with `Secure=False` explicitly allowed only in non-production HTTP dev.
-- **CSRF Defense:**
-  - Every `POST`, `PUT`, `PATCH`, `DELETE` request requires both: (a) matching `Origin` (or `Referer` fallback) in `TRUSTED_ORIGINS`, and (b) constant-time equality between `X-CSRF-Token` header and the server-validated CSRF token (session-bound synchronizer token once authenticated; signed/double-submit pre-login token for `/login` and `/mfa/*`).
+- **Cookie Configuration (Strict RFC 6265bis `__Host-` Prefix Compliance):**
+  - All production HTTPS cookies use the `__Host-` prefix and **must** set `Secure=true`, `Path=/`, and **omit** `Domain` (browser cookie-prefix rules reject `__Host-` cookies with any other `Path` or with a `Domain` attribute):
+    - **Session:** `__Host-vf_session` — `HttpOnly=true`, `Secure=true`, `SameSite=Lax`, `Path=/`, `Domain` omitted.
+    - **MFA Challenge:** `__Host-vf_challenge` — `HttpOnly=true`, `Secure=true`, `SameSite=Strict`, `Path=/`, `Max-Age=300`, `Domain` omitted. Accepted **exclusively** by `POST /api/v1/auth/mfa/enroll`, `POST /api/v1/auth/mfa/enroll/confirm`, `POST /api/v1/auth/mfa/verify`, and `POST /api/v1/auth/mfa/recovery`; never authorizes protected routes.
+    - **Pre-Auth CSRF:** `__Host-vf_csrf` — `HttpOnly=false` (paired with `GET /api/v1/auth/csrf`), `Secure=true`, `SameSite=Lax`, `Path=/`, `Domain` omitted.
+  - **Local HTTP Development (`APP_ENV=development` on `127.0.0.1`/`localhost` only):** Unprefixed `vf_session`, `vf_challenge`, and `vf_csrf` with `Secure=false`, `Path=/`, and `Domain` omitted (`Secure=false` is strictly rejected by startup validation when `APP_ENV=production`).
+  - **Cookie Deletion:** Clearing any cookie always emits matching `Name`, `Path=/`, `Domain` (omitted), `Secure`, `HttpOnly`, and `SameSite` attributes with `Max-Age=0`.
+- **CSRF Defense Boundaries (Pre-Authentication vs. Authenticated):**
+  - Every state-changing request (`POST`, `PUT`, `PATCH`, `DELETE`) requires matching `Origin` (or `Referer` fallback) in `TRUSTED_ORIGINS` plus `Sec-Fetch-Site` validation, combined with the appropriate CSRF token mechanism:
+    - **Pre-Authentication CSRF (`__Host-vf_csrf` HMAC-signed double-submit cookie signed with `AUTH_CSRF_SECRET` matched in constant time against `X-CSRF-Token`):** Applies **exclusively** to:
+      1. `POST /api/v1/auth/login`
+      2. `POST /api/v1/auth/mfa/enroll`
+      3. `POST /api/v1/auth/mfa/enroll/confirm`
+      4. `POST /api/v1/auth/mfa/verify`
+      5. `POST /api/v1/auth/mfa/recovery`
+    - **Authenticated CSRF (Server-side session-bound 256-bit CSPRNG synchronizer token stored in `auth_sessions.csrf_token` matched in constant time against `X-CSRF-Token`):** Applies to **all** authenticated state-changing endpoints, explicitly including:
+      1. `POST /api/v1/auth/logout`
+      2. `POST /api/v1/auth/logout-all`
+      3. `DELETE /api/v1/auth/sessions/{session_id}`
+      4. `POST /api/v1/auth/password/change`
+      5. `POST /api/v1/auth/mfa/recovery-codes/regenerate`
+      6. All future authenticated domain/control-plane mutations (channels, settings, schedules, videos, publications).
+    - Pre-authentication CSRF cookies are never accepted on authenticated endpoints.
 - **Restrictive CORS:** Allow credentials **only** for exact origins listed in `TRUSTED_ORIGINS` (never `*`), restricted to explicit methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) and explicit headers (`Content-Type`, `X-CSRF-Token`, `X-ViralFlow-Background-Poll`).
 - **PostgreSQL Progressive Rate Limiting (`auth_rate_limits`):**
   - Dual buckets on login: `login_account` (keyed HMAC of normalized email) and `login_ip` (keyed HMAC of trusted client IP).
@@ -309,7 +369,7 @@ flowchart TD
   - **Anti-Lockout Guarantee:** Cooldowns always expire automatically (never permanent account lock), and CLI recovery remains unaffected by HTTP rate limits.
 - **Trusted Reverse Proxy Headers:** Parse `X-Forwarded-For` / `X-Forwarded-Proto` strictly when `request.client.host` is inside configured `TRUSTED_PROXIES` (e.g., Caddy loopback/private container IP). Untrusted direct clients cannot spoof their source IP.
 - **Security Audit Events (Written to `audit_logs` with `channel_id = NULL`):**
-  `admin.bootstrapped`, `auth.login_failed`, `auth.login_challenge_created`, `auth.mfa_enrolled`, `auth.mfa_failed`, `auth.recovery_code_used`, `auth.recovery_codes_regenerated`, `auth.login_succeeded`, `auth.logout`, `auth.logout_all`, `auth.session_revoked`, `auth.password_changed`, `auth.password_reset_cli`, `auth.mfa_reset_cli`, `auth.rate_limited`, `auth.csrf_rejected`.
+  `admin.bootstrapped`, `auth.login_failed`, `auth.login_challenge_created`, `auth.mfa_enrolled`, `auth.mfa_failed`, `auth.recovery_code_used`, `auth.recovery_codes_regenerated`, `auth.login_succeeded`, `auth.logout`, `auth.logout_all`, `auth.session_revoked`, `auth.sessions_revoked_cli`, `auth.password_changed`, `auth.password_reset_cli`, `auth.mfa_reset_cli`, `auth.rate_limited`, `auth.csrf_rejected`.
 
 ---
 
@@ -344,7 +404,7 @@ flowchart TB
 
 - **Retention & Cleanup:**
   - `auth_sessions`: Periodic lightweight SQL delete (`DELETE FROM auth_sessions WHERE absolute_expires_at < now() - interval '7 days' OR (revoked_at IS NOT NULL AND revoked_at < now() - interval '7 days')`) keeps recent revocation metadata auditable while preventing unbounded growth.
-  - `auth_challenges`: Delete expired/consumed rows older than 24 hours.
+  - `auth_challenges`: First disable any abandoned `pending` `auth_totp_credentials` whose `enrollment_challenge_id` points to an expired/revoked challenge (`status = 'disabled'`, `disabled_at = now()`, `enrollment_challenge_id = NULL`), then delete expired/consumed/revoked `auth_challenges` rows older than 24 hours.
   - `auth_rate_limits`: Delete inactive buckets older than 24 hours.
   - `audit_logs`: Append-only; never auto-deleted.
 - **Failure Handling:**

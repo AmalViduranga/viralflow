@@ -311,6 +311,7 @@ erDiagram
     users ||--o{ auth_sessions : "authenticates"
     users ||--o{ auth_challenges : "verifies"
     users ||--o{ auth_totp_credentials : "enrolls"
+    auth_challenges |o--o| auth_totp_credentials : "binds_enrollment"
     users ||--o{ auth_recovery_codes : "backs_up"
     users |o--o{ audit_logs : "records"
 
@@ -337,24 +338,27 @@ erDiagram
     }
 
     auth_challenges {
-        uuid id PK
-        uuid user_id FK
+        uuid id PK,UK "parent UK(user_id, id)"
+        uuid user_id FK,UK
         text token_digest UK "SHA-256 digest only"
         text purpose
         integer attempt_count
         integer max_attempts
         timestamptz expires_at
         timestamptz consumed_at
+        timestamptz revoked_at
     }
 
     auth_totp_credentials {
         uuid id PK
         uuid user_id FK "partial UK active/pending"
+        uuid enrollment_challenge_id FK,UK "nullable composite FK for pending"
         text secret_ciphertext "AEAD encrypted"
         text key_version
         text status
         bigint last_used_step
         timestamptz confirmed_at
+        timestamptz disabled_at
     }
 
     auth_recovery_codes {
@@ -391,7 +395,7 @@ erDiagram
 
 ## Foreign-Key Traceability Summary
 
-The four diagrams show 31 distinct parent-child pairs (with `users → audit_logs` depicted in both Diagram 3 and Diagram 4). Two pairs each represent two foreign keys, for 33 declared foreign key constraints across all 22 tables. Each pair maps to declared foreign keys in [Database Design](database-design.md):
+The four diagrams show 32 distinct parent-child pairs (with `users → audit_logs` depicted in both Diagram 3 and Diagram 4). Two pairs each represent two foreign keys, for 34 declared foreign key constraints across all 22 tables. Each pair maps to declared foreign keys in [Database Design](database-design.md):
 
 | Diagram | Relationship | Declared Foreign Key |
 | --- | --- | --- |
@@ -425,4 +429,5 @@ The four diagrams show 31 distinct parent-child pairs (with `users → audit_log
 | 4 | `users` → `auth_sessions` | `auth_sessions(user_id) → users(id)` |
 | 4 | `users` → `auth_challenges` | `auth_challenges(user_id) → users(id)` |
 | 4 | `users` → `auth_totp_credentials` | `auth_totp_credentials(user_id) → users(id)` |
+| 4 | `auth_challenges` → `auth_totp_credentials` | `auth_totp_credentials(user_id, enrollment_challenge_id) → auth_challenges(user_id, id)` |
 | 4 | `users` → `auth_recovery_codes` | `auth_recovery_codes(user_id) → users(id)` |
