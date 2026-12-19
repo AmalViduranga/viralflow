@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.exc import OperationalError
@@ -46,7 +46,7 @@ from app.auth.sessions import (
     minimize_ip_prefix,
     sanitize_device_label,
 )
-from app.auth.tokens import generate_challenge_token
+from app.auth.tokens import digest_session_token, generate_challenge_token
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
 from app.models.auth_session import AuthSession, AuthSessionRevokeReason
@@ -340,8 +340,11 @@ def test_create_session_rejects_missing_mfa_proof_and_inactive_admin(
             now=_BASE_NOW,
         )
 
-    with pytest.raises(ValueError, match="challenge_id is required"):
-        MfaVerificationProof(method=MfaCompletionMethod.MFA_TOTP, challenge_id=None)
+    with pytest.raises(ValueError, match="challenge_id must be a valid UUID"):
+        MfaVerificationProof(
+            method=MfaCompletionMethod.MFA_TOTP,
+            challenge_id=None,  # type: ignore[arg-type]
+        )
 
     # Deactivate admin -> creation and validation both rejected.
     created = service.create_session_after_mfa(
@@ -544,43 +547,37 @@ def test_activity_throttling_and_non_extending_background_polling(
 
 
 def test_racing_activity_update_cannot_resurrect_revoked_or_move_backwards() -> None:
-    """Atomic activity UPDATE WHERE predicates guard against revocation and timestamp regression."""
-    admin = User(
-        id=uuid.uuid4(),
-        email="admin@example.invalid",
-        password_hash="$argon2id$v=19$m=19456,t=2,p=1$s$h",
-        is_active=True,
-    )
-    row = AuthSession(
-        id=uuid.uuid4(),
+    """Guarded activity UPDATE predicates block resurrection/regression and trigger revalidation."""
+    initial_row, admin = _make_mock_session_and_admin()
+    revoked_row, _ = _make_mock_session_and_admin(
         user_id=admin.id,
-        token_digest="a" * 64,
-        csrf_token="b" * 43,
-        device_label="Chrome on Windows",
-        ip_prefix="203.0.113.0/24",
-        created_at=_BASE_NOW,
-        last_activity_at=_BASE_NOW,
-        idle_expires_at=_BASE_NOW + timedelta(minutes=30),
-        absolute_expires_at=_BASE_NOW + timedelta(hours=24),
-        revoked_at=None,
-        revoke_reason=None,
+        session_id=initial_row.id,
+        revoked_at=_BASE_NOW + timedelta(minutes=4),
     )
+
     select_result = MagicMock()
-    select_result.one_or_none.return_value = (row, admin)
-    # Simulate a racing revoke/newer-activity causing 0 rows updated.
+    select_result.one_or_none.return_value = (initial_row, admin.email, admin.is_active)
+    # Simulate a racing revoke causing 0 rows updated, followed by authoritative re-read.
     touch_result = MagicMock(rowcount=0)
+    revalidation_result = MagicMock()
+    revalidation_result.one_or_none.return_value = (
+        revoked_row,
+        admin.email,
+        admin.is_active,
+    )
 
     mock_db = MagicMock(spec=Session)
-    mock_db.execute.side_effect = [select_result, touch_result]
+    mock_db.execute.side_effect = [select_result, touch_result, revalidation_result]
 
     service = SessionService()
-    validated = service.validate_session(
-        mock_db,
-        raw_token="A" * 43,
-        now=_BASE_NOW + timedelta(minutes=5),
-    )
+    with pytest.raises(SessionRevokedError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
 
-    assert validated.activity_extended is False
+    assert mock_db.execute.call_count == 3
     update_stmt = mock_db.execute.call_args_list[1].args[0]
     pg_sql = str(update_stmt.compile(dialect=postgresql.dialect()))
     assert "auth_sessions.revoked_at IS NULL" in pg_sql
@@ -1041,15 +1038,10 @@ def test_outer_transaction_rollback_reverts_session_and_audit_atomically(
 
 
 def test_session_creation_uses_postgresql_for_update_locks_and_never_commits() -> None:
-    """Compiled PostgreSQL queries lock users and active auth_sessions FOR UPDATE without committing."""
-    admin = User(
-        id=uuid.uuid4(),
-        email="admin@example.invalid",
-        password_hash="$argon2id$v=19$m=19456,t=2,p=1$s$h",
-        is_active=True,
-    )
+    """Compiled PostgreSQL queries lock users (scalar projection) and auth_sessions FOR UPDATE."""
+    admin_id = uuid.uuid4()
     user_result = MagicMock()
-    user_result.scalar_one_or_none.return_value = admin
+    user_result.one_or_none.return_value = (admin_id, True)
     active_result = MagicMock()
     active_result.scalars.return_value = []
     update_user_result = MagicMock(rowcount=1)
@@ -1060,7 +1052,7 @@ def test_session_creation_uses_postgresql_for_update_locks_and_never_commits() -
     service = SessionService()
     service.create_session_after_mfa(
         mock_db,
-        user_id=admin.id,
+        user_id=admin_id,
         mfa_proof=_mfa_proof(),
         now=_BASE_NOW,
     )
@@ -1074,6 +1066,7 @@ def test_session_creation_uses_postgresql_for_update_locks_and_never_commits() -
     active_lock_sql = str(
         mock_db.execute.call_args_list[1].args[0].compile(dialect=postgresql.dialect())
     )
+    assert "SELECT users.id, users.is_active" in user_lock_sql
     assert "FROM users" in user_lock_sql and "FOR UPDATE" in user_lock_sql
     assert "FROM auth_sessions" in active_lock_sql and "FOR UPDATE" in active_lock_sql
     assert "ORDER BY auth_sessions.last_activity_at ASC" in active_lock_sql
@@ -1192,3 +1185,575 @@ def test_naive_timestamp_is_rejected_by_session_service(sqlite_session: Session)
             user_id=admin.id,
             now=datetime(2026, 12, 18, 12, 0, 0),
         )
+
+
+# ---------------------------------------------------------------------------
+# VF-012A.1 regression tests: revalidation, admin freshness & MFA boundaries
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_session_and_admin(
+    *,
+    admin_active: bool = True,
+    revoked_at: datetime | None = None,
+    last_activity_at: datetime = _BASE_NOW,
+    idle_expires_at: datetime | None = None,
+    absolute_expires_at: datetime | None = None,
+    user_id: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
+) -> tuple[AuthSession, User]:
+    uid = user_id or uuid.uuid4()
+    sid = session_id or uuid.uuid4()
+    admin = User(
+        id=uid,
+        email="admin@example.invalid",
+        password_hash="$argon2id$v=19$m=19456,t=2,p=1$s$h",
+        is_active=admin_active,
+    )
+    row = AuthSession(
+        id=sid,
+        user_id=uid,
+        token_digest=digest_session_token("A" * 43),
+        csrf_token="b" * 43,
+        device_label="Chrome on Windows",
+        ip_prefix="203.0.113.0/24",
+        created_at=_BASE_NOW,
+        last_activity_at=last_activity_at,
+        idle_expires_at=(
+            idle_expires_at
+            if idle_expires_at is not None
+            else _BASE_NOW + timedelta(minutes=30)
+        ),
+        absolute_expires_at=(
+            absolute_expires_at
+            if absolute_expires_at is not None
+            else _BASE_NOW + timedelta(hours=24)
+        ),
+        revoked_at=revoked_at,
+        revoke_reason=(
+            AuthSessionRevokeReason.LOGOUT.value if revoked_at is not None else None
+        ),
+    )
+    return row, admin
+
+
+def test_validate_session_revalidates_and_rejects_concurrent_revocation_on_zero_rowcount() -> None:
+    """When guarded activity UPDATE returns 0 rows due to concurrent revoke, reject."""
+    initial_row, admin = _make_mock_session_and_admin()
+    revoked_row, _ = _make_mock_session_and_admin(
+        user_id=admin.id,
+        session_id=initial_row.id,
+        revoked_at=_BASE_NOW + timedelta(minutes=4),
+    )
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, admin.is_active)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (
+        revoked_row,
+        admin.email,
+        admin.is_active,
+    )
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+
+    service = SessionService()
+    with pytest.raises(SessionRevokedError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_revalidates_and_rejects_concurrent_deletion_on_zero_rowcount() -> None:
+    """When guarded activity UPDATE returns 0 rows due to concurrent deletion, reject."""
+    initial_row, admin = _make_mock_session_and_admin()
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, admin.is_active)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = None
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+
+    service = SessionService()
+    with pytest.raises(InvalidSessionError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_revalidates_and_rejects_concurrent_expiration_on_zero_rowcount() -> None:
+    """When guarded activity UPDATE returns 0 rows and session is expired, reject."""
+    initial_row, admin = _make_mock_session_and_admin()
+    expired_row, _ = _make_mock_session_and_admin(
+        user_id=admin.id,
+        session_id=initial_row.id,
+        idle_expires_at=_BASE_NOW + timedelta(minutes=5),
+    )
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, admin.is_active)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (
+        expired_row,
+        admin.email,
+        admin.is_active,
+    )
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+
+    service = SessionService()
+    with pytest.raises(SessionExpiredError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_revalidates_and_rejects_concurrent_admin_deactivation() -> None:
+    """When guarded activity UPDATE returns 0 rows and admin was deactivated, reject."""
+    initial_row, admin = _make_mock_session_and_admin(admin_active=True)
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (initial_row, admin.email, False)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+
+    service = SessionService()
+    with pytest.raises(InactiveAdministratorError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_returns_refreshed_state_after_concurrent_activity_extension() -> None:
+    """When another request concurrently extended activity, return refreshed state without second UPDATE."""
+    initial_row, admin = _make_mock_session_and_admin(last_activity_at=_BASE_NOW)
+    concurrent_time = _BASE_NOW + timedelta(minutes=4, seconds=30)
+    refreshed_row, _ = _make_mock_session_and_admin(
+        user_id=admin.id,
+        session_id=initial_row.id,
+        last_activity_at=concurrent_time,
+        idle_expires_at=concurrent_time + timedelta(minutes=30),
+    )
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (refreshed_row, admin.email, True)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+
+    service = SessionService()
+    validated = service.validate_session(
+        mock_db,
+        raw_token="A" * 43,
+        now=_BASE_NOW + timedelta(minutes=5),
+    )
+
+    assert mock_db.execute.call_count == 3
+    assert validated.activity_extended is False
+    assert validated.session.last_activity_at == concurrent_time
+    assert validated.session.idle_expires_at == concurrent_time + timedelta(minutes=30)
+
+
+def test_validate_session_fails_closed_on_storage_error_during_revalidation() -> None:
+    """Database outage during revalidation fails closed as AuthStorageUnavailableError."""
+    initial_row, admin = _make_mock_session_and_admin()
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    touch_zero = MagicMock(rowcount=0)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [
+        first_select,
+        touch_zero,
+        OperationalError("SELECT ...", {}, Exception("revalidation DB down SECRET_XYZ")),
+    ]
+
+    service = SessionService()
+    with pytest.raises(AuthStorageUnavailableError) as exc_info:
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert "SECRET_XYZ" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+
+def test_validate_session_successful_update_performs_no_redundant_revalidation() -> None:
+    """When guarded UPDATE affects 1 row, no redundant third SELECT query is executed."""
+    initial_row, admin = _make_mock_session_and_admin(last_activity_at=_BASE_NOW)
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    touch_one = MagicMock(rowcount=1)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_one]
+
+    service = SessionService()
+    t_5m = _BASE_NOW + timedelta(minutes=5)
+    validated = service.validate_session(mock_db, raw_token="A" * 43, now=t_5m)
+
+    assert mock_db.execute.call_count == 2
+    assert validated.activity_extended is True
+    assert validated.session.last_activity_at == t_5m
+
+
+def test_validate_session_non_extending_polling_performs_single_read_without_writes() -> None:
+    """Non-extending polling performs exactly one SELECT and zero UPDATE writes."""
+    initial_row, admin = _make_mock_session_and_admin(last_activity_at=_BASE_NOW)
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select]
+
+    service = SessionService()
+    validated = service.validate_session(
+        mock_db,
+        raw_token="A" * 43,
+        allow_idle_extension=False,
+        now=_BASE_NOW + timedelta(minutes=10),
+    )
+
+    assert mock_db.execute.call_count == 1
+    assert validated.activity_extended is False
+
+
+def test_create_session_rejects_cached_active_admin_after_db_deactivation(
+    sqlite_session: Session,
+) -> None:
+    """Previously cached active User in identity map cannot receive a session after DB deactivation."""
+    admin = _seed_admin(sqlite_session, is_active=True)
+    # Keep active User loaded in SQLAlchemy identity map (expire_on_commit=False).
+    assert sqlite_session.get(User, admin.id) is admin
+    assert admin.is_active is True
+
+    # Simulate external/concurrent deactivation in the database without updating identity map.
+    deactivate_res = sqlite_session.execute(
+        update(User)
+        .where(User.id == admin.id)
+        .values(is_active=False)
+        .execution_options(synchronize_session=False)
+    )
+    assert deactivate_res.rowcount == 1
+    assert admin.is_active is True  # identity map still holds stale True!
+
+    service = SessionService()
+    with pytest.raises(InactiveAdministratorError):
+        service.create_session_after_mfa(
+            sqlite_session,
+            user_id=admin.id,
+            mfa_proof=_mfa_proof(),
+            now=_BASE_NOW,
+        )
+
+
+def test_rotate_session_rejects_cached_active_admin_after_db_deactivation(
+    sqlite_session: Session,
+) -> None:
+    """Previously cached active User cannot rotate an existing session after DB deactivation."""
+    admin = _seed_admin(sqlite_session, is_active=True)
+    service = SessionService()
+    created = service.create_session_after_mfa(
+        sqlite_session,
+        user_id=admin.id,
+        mfa_proof=_mfa_proof(),
+        now=_BASE_NOW,
+    )
+    sqlite_session.commit()
+
+    assert admin.is_active is True
+    deactivate_res = sqlite_session.execute(
+        update(User)
+        .where(User.id == admin.id)
+        .values(is_active=False)
+        .execution_options(synchronize_session=False)
+    )
+    assert deactivate_res.rowcount == 1
+    assert admin.is_active is True  # stale identity map
+
+    with pytest.raises(InactiveAdministratorError):
+        service.rotate_session(
+            sqlite_session,
+            user_id=admin.id,
+            current_session_id=created.session.id,
+            now=_BASE_NOW + timedelta(minutes=2),
+        )
+
+
+def test_lock_active_user_preserves_pending_caller_orm_changes_during_rotation(
+    sqlite_session: Session,
+) -> None:
+    """Authoritative admin refresh must not discard pending caller ORM changes (e.g. password change)."""
+    admin = _seed_admin(sqlite_session, is_active=True)
+    service = SessionService()
+    created = service.create_session_after_mfa(
+        sqlite_session,
+        user_id=admin.id,
+        mfa_proof=_mfa_proof(),
+        now=_BASE_NOW,
+    )
+    sqlite_session.commit()
+
+    # Caller updates password_hash on the ORM instance inside the outer transaction before rotating.
+    updated_hash = "$argon2id$v=19$m=19456,t=2,p=1$rotatedsalt$rotatedhash"
+    admin.password_hash = updated_hash
+
+    rotated = service.rotate_session(
+        sqlite_session,
+        user_id=admin.id,
+        current_session_id=created.session.id,
+        now=_BASE_NOW + timedelta(minutes=2),
+    )
+    sqlite_session.commit()
+
+    sqlite_session.expire_all()
+    reloaded = sqlite_session.get(User, admin.id)
+    assert reloaded is not None
+    assert reloaded.password_hash == updated_hash
+    assert rotated.created.session.id != created.session.id
+
+
+def test_revoke_all_sessions_works_for_disabled_admin_and_preserves_pending_disable(
+    sqlite_session: Session,
+) -> None:
+    """Incident handling can revoke sessions for a disabled admin and preserve pending is_active=False."""
+    admin = _seed_admin(sqlite_session, is_active=True)
+    service = SessionService()
+    service.create_session_after_mfa(
+        sqlite_session,
+        user_id=admin.id,
+        mfa_proof=_mfa_proof(),
+        now=_BASE_NOW,
+    )
+    sqlite_session.commit()
+
+    # Disable admin in caller transaction and revoke all sessions atomically.
+    admin.is_active = False
+    res = service.revoke_all_sessions(
+        sqlite_session,
+        user_id=admin.id,
+        reason=AuthSessionRevokeReason.ADMIN_DISABLED,
+        now=_BASE_NOW + timedelta(minutes=1),
+    )
+    sqlite_session.commit()
+
+    assert res.revoked_sessions_count == 1
+    sqlite_session.expire_all()
+    reloaded = sqlite_session.get(User, admin.id)
+    assert reloaded is not None and reloaded.is_active is False
+
+    # Missing administrator still fails safely.
+    with pytest.raises(InactiveAdministratorError):
+        service.revoke_all_sessions(
+            sqlite_session,
+            user_id=uuid.uuid4(),
+            now=_BASE_NOW + timedelta(minutes=2),
+        )
+
+
+def test_mfa_completion_method_excludes_session_rotation_and_enforces_challenge_id() -> None:
+    """SESSION_ROTATION is not an allowed MFA completion method; challenge_id is mandatory."""
+    assert [m.value for m in MfaCompletionMethod] == [
+        "mfa_totp",
+        "mfa_enrollment",
+        "mfa_recovery",
+    ]
+    assert not hasattr(MfaCompletionMethod, "SESSION_ROTATION")
+
+    with pytest.raises(ValueError):
+        MfaCompletionMethod("session_rotation")
+
+    with pytest.raises(ValueError):
+        MfaVerificationProof(
+            method=MfaCompletionMethod.MFA_TOTP,
+            challenge_id=None,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError):
+        MfaVerificationProof(
+            method=MfaCompletionMethod.MFA_TOTP,
+            challenge_id="not-a-uuid",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError):
+        MfaVerificationProof(
+            method="mfa_totp",  # type: ignore[arg-type]
+            challenge_id=uuid.uuid4(),
+        )
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        MfaCompletionMethod.MFA_TOTP,
+        MfaCompletionMethod.MFA_ENROLLMENT,
+        MfaCompletionMethod.MFA_RECOVERY,
+    ],
+)
+def test_all_approved_mfa_methods_issue_sessions_with_challenge_audit(
+    sqlite_session: Session,
+    method: MfaCompletionMethod,
+) -> None:
+    """All three approved MFA methods issue sessions and record auth.login_succeeded."""
+    admin = _seed_admin(sqlite_session, email=f"{method.value}@example.invalid")
+    service = SessionService()
+    challenge_id = uuid.uuid4()
+
+    created = service.create_session_after_mfa(
+        sqlite_session,
+        user_id=admin.id,
+        mfa_proof=MfaVerificationProof(method=method, challenge_id=challenge_id),
+        now=_BASE_NOW,
+    )
+    sqlite_session.commit()
+
+    audits = list(
+        sqlite_session.execute(
+            select(AuditLog).where(AuditLog.entity_id == created.session.id)
+        ).scalars()
+    )
+    assert len(audits) == 1
+    assert audits[0].action == AUDIT_ACTION_LOGIN_SUCCEEDED
+    assert audits[0].details["auth_method"] == method.value
+    assert audits[0].details["challenge_id"] == str(challenge_id)
+
+
+def test_rotate_session_rejects_missing_or_other_users_session(
+    sqlite_session: Session,
+) -> None:
+    """rotate_session strictly requires an existing active session owned by the same admin."""
+    admin_a = _seed_admin(sqlite_session, email="admin-a@example.invalid")
+    admin_b = _seed_admin(sqlite_session, email="admin-b@example.invalid")
+    service = SessionService()
+
+    session_a = service.create_session_after_mfa(
+        sqlite_session,
+        user_id=admin_a.id,
+        mfa_proof=_mfa_proof(),
+        now=_BASE_NOW,
+    )
+    sqlite_session.commit()
+
+    with pytest.raises(SessionNotFoundError):
+        service.rotate_session(
+            sqlite_session,
+            user_id=admin_a.id,
+            current_session_id=uuid.uuid4(),
+            now=_BASE_NOW + timedelta(minutes=1),
+        )
+
+    with pytest.raises(SessionNotFoundError):
+        service.rotate_session(
+            sqlite_session,
+            user_id=admin_b.id,
+            current_session_id=session_a.session.id,
+            now=_BASE_NOW + timedelta(minutes=1),
+        )
+
+
+def test_rotate_session_evaluates_expiration_after_lock_acquisition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When now=None, wall-clock expiration check runs AFTER acquiring FOR UPDATE locks."""
+    admin_id = uuid.uuid4()
+    session_row, _ = _make_mock_session_and_admin(
+        user_id=admin_id,
+        idle_expires_at=_BASE_NOW + timedelta(seconds=10),
+    )
+    clock_ticks = iter(
+        [
+            _BASE_NOW + timedelta(seconds=15),  # post-lock instant: already expired!
+        ]
+    )
+    locks_acquired = False
+
+    def fake_resolve_now(explicit: datetime | None) -> datetime:
+        if explicit is not None:
+            return explicit
+        assert locks_acquired is True, "Clock must be read AFTER acquiring FOR UPDATE locks"
+        return next(clock_ticks)
+
+    user_result = MagicMock()
+    user_result.one_or_none.return_value = (admin_id, True)
+    session_result = MagicMock()
+    session_result.scalar_one_or_none.return_value = session_row
+
+    call_count = 0
+
+    def execute_side_effect(*_args: object, **_kwargs: object) -> MagicMock:
+        nonlocal call_count, locks_acquired
+        call_count += 1
+        if call_count == 1:
+            return user_result
+        locks_acquired = True
+        return session_result
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = execute_side_effect
+
+    monkeypatch.setattr("app.auth.sessions._resolve_now", fake_resolve_now)
+
+    service = SessionService()
+    with pytest.raises(SessionExpiredError):
+        service.rotate_session(
+            mock_db,
+            user_id=admin_id,
+            current_session_id=session_row.id,
+            now=None,
+        )
+
+
+def test_validate_session_revalidates_when_update_rowcount_is_unreliable() -> None:
+    """An unreliable rowcount (-1 / None) triggers authoritative revalidation rather than assuming success."""
+    initial_row, admin = _make_mock_session_and_admin()
+    revoked_row, _ = _make_mock_session_and_admin(
+        user_id=admin.id,
+        session_id=initial_row.id,
+        revoked_at=_BASE_NOW + timedelta(minutes=4),
+    )
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    unreliable_touch = MagicMock(rowcount=-1)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (revoked_row, admin.email, True)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, unreliable_touch, revalidation_select]
+
+    service = SessionService()
+    with pytest.raises(SessionRevokedError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3

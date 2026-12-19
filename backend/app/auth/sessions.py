@@ -95,13 +95,19 @@ def _require_exact_int(name: str, value: object) -> int:
     return value
 
 
-def _resolve_now(now: datetime | None) -> datetime:
-    """Return a timezone-aware UTC instant, rejecting naive caller timestamps."""
+def _validate_explicit_now(now: datetime | None) -> datetime | None:
+    """Validate an explicit caller timestamp is timezone-aware UTC (or None)."""
     if now is None:
-        return datetime.now(UTC)
+        return None
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("Timestamp must be timezone-aware UTC.")
     return now.astimezone(UTC)
+
+
+def _resolve_now(now: datetime | None) -> datetime:
+    """Return a timezone-aware UTC instant, rejecting naive caller timestamps."""
+    validated = _validate_explicit_now(now)
+    return datetime.now(UTC) if validated is None else validated
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -185,33 +191,58 @@ def minimize_ip_prefix(raw_ip: str | None) -> str | None:
 
 
 class MfaCompletionMethod(StrEnum):
-    """Approved authentication proofs eligible to issue a full ``auth_sessions`` row."""
+    """Approved MFA completion methods eligible to issue a new full session.
+
+    Session rotation is intentionally excluded here and handled exclusively by
+    ``SessionService.rotate_session()``, which requires a valid active session
+    belonging to the administrator.
+    """
 
     MFA_TOTP = "mfa_totp"
     MFA_ENROLLMENT = "mfa_enrollment"
     MFA_RECOVERY = "mfa_recovery"
-    SESSION_ROTATION = "session_rotation"
+
+
+_APPROVED_MFA_COMPLETION_METHODS: frozenset[MfaCompletionMethod] = frozenset(
+    {
+        MfaCompletionMethod.MFA_TOTP,
+        MfaCompletionMethod.MFA_ENROLLMENT,
+        MfaCompletionMethod.MFA_RECOVERY,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
 class MfaVerificationProof:
-    """Explicit internal proof that MFA or active-session reauth succeeded.
+    """Internal trusted-caller boundary marker for completed MFA verification.
 
-    Password-only verification is intentionally excluded so a full session can
-    never be created without completed MFA.
+    Security boundary note:
+    - This dataclass is an internal typing and contract guard—it is **not**
+      cryptographic evidence of MFA verification by itself.
+    - It must **never** be constructed directly from HTTP request payloads or
+      client-controlled method names.
+    - Future ``VF-013`` MFA handlers must validate TOTP or recovery credentials
+      and atomically consume the matching ``auth_challenges`` row (same
+      ``challenge_id`` and ``user_id``) within the same database transaction as
+      ``SessionService.create_session_after_mfa()``.
     """
 
     method: MfaCompletionMethod
-    challenge_id: uuid.UUID | None = None
+    challenge_id: uuid.UUID
 
     def __post_init__(self) -> None:
-        if not isinstance(self.method, MfaCompletionMethod):
-            raise ValueError("method must be a valid MfaCompletionMethod.")
-        if self.method is not MfaCompletionMethod.SESSION_ROTATION:
-            if not isinstance(self.challenge_id, uuid.UUID):
-                raise ValueError(
-                    "challenge_id is required when issuing a session from MFA completion."
-                )
+        if (
+            not isinstance(self.method, MfaCompletionMethod)
+            or self.method not in _APPROVED_MFA_COMPLETION_METHODS
+        ):
+            raise ValueError(
+                "method must be an approved MfaCompletionMethod "
+                "(MFA_TOTP, MFA_ENROLLMENT, or MFA_RECOVERY)."
+            )
+        if not isinstance(self.challenge_id, uuid.UUID):
+            raise ValueError(
+                "challenge_id must be a valid UUID when issuing a session from MFA completion."
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,14 +502,25 @@ class SessionService:
         """Return the immutable validated session policy configuration."""
         return self._config
 
-    def _lock_active_user(self, db: Session, user_id: uuid.UUID) -> User:
-        """Lock the administrator row (FOR UPDATE) and verify active status."""
-        user = db.execute(
-            select(User).where(User.id == user_id).with_for_update()
-        ).scalar_one_or_none()
-        if user is None or not user.is_active:
+    def _lock_active_user(self, db: Session, user_id: uuid.UUID) -> uuid.UUID:
+        """Lock the administrator row (FOR UPDATE) and verify authoritative DB active state.
+
+        Uses a scalar column projection instead of loading an ORM ``User``
+        instance so SQLAlchemy's identity map can neither serve stale cached
+        ``is_active`` values nor overwrite legitimate pending ORM edits in a
+        caller-owned transaction.
+        """
+        row = db.execute(
+            select(User.id, User.is_active)
+            .where(User.id == user_id)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
             raise InactiveAdministratorError()
-        return user
+        locked_user_id, is_active = row
+        if not is_active:
+            raise InactiveAdministratorError()
+        return locked_user_id
 
     def _evict_excess_active_sessions(
         self,
@@ -639,16 +681,29 @@ class SessionService:
     ) -> CreatedSession:
         """Create a full multi-device session strictly after completed MFA.
 
-        Locks the administrator row, enforces the maximum active session cap
-        with deterministic oldest-session eviction, persists only the SHA-256
-        token digest, updates ``users.last_login_at``, and stages an audit log
-        event in the caller's active transaction (without calling ``commit()``).
+        Security boundary note: callers must only invoke this inside a trusted
+        server-side MFA completion transaction that verifies and consumes the
+        matching ``auth_challenges`` row (``mfa_proof.challenge_id``) for the
+        same administrator atomically. Never use this path for session rotation
+        (use ``rotate_session()`` instead) or password-only authentication.
+
+        Locks the administrator row, resolves wall-clock time after lock
+        acquisition when ``now`` is omitted, enforces the maximum active session
+        cap with deterministic oldest-session eviction, persists only the
+        SHA-256 token digest, updates ``users.last_login_at``, and stages an
+        audit log event in the caller's active transaction (without calling
+        ``commit()``).
         """
-        if not isinstance(mfa_proof, MfaVerificationProof):
+        if (
+            not isinstance(mfa_proof, MfaVerificationProof)
+            or mfa_proof.method not in _APPROVED_MFA_COMPLETION_METHODS
+            or not isinstance(mfa_proof.challenge_id, uuid.UUID)
+        ):
             raise ValueError(
-                "Full session creation requires an explicit MfaVerificationProof."
+                "Full session creation requires an explicit MfaVerificationProof "
+                "with an approved MFA method and challenge_id."
             )
-        current_time = _resolve_now(now)
+        explicit_now = _validate_explicit_now(now)
         sanitized_label = sanitize_device_label(
             explicit_label=device_label,
             user_agent=user_agent,
@@ -656,53 +711,46 @@ class SessionService:
         ip_prefix = minimize_ip_prefix(client_ip)
 
         try:
-            user = self._lock_active_user(db, user_id)
+            locked_user_id = self._lock_active_user(db, user_id)
+            current_time = _resolve_now(explicit_now)
             evicted_ids = self._evict_excess_active_sessions(
                 db,
-                user_id=user.id,
+                user_id=locked_user_id,
                 current_time=current_time,
             )
             auth_session, raw_token, csrf_token = self._insert_session_row(
                 db,
-                user_id=user.id,
+                user_id=locked_user_id,
                 device_label=sanitized_label,
                 ip_prefix=ip_prefix,
                 current_time=current_time,
             )
 
-            if mfa_proof.method is not MfaCompletionMethod.SESSION_ROTATION:
-                db.execute(
-                    update(User)
-                    .where(User.id == user.id)
-                    .values(
-                        last_login_at=current_time,
-                        updated_at=current_time,
-                    )
-                    .execution_options(synchronize_session=False)
+            db.execute(
+                update(User)
+                .where(User.id == locked_user_id)
+                .values(
+                    last_login_at=current_time,
+                    updated_at=current_time,
                 )
+                .execution_options(synchronize_session=False)
+            )
 
             if record_audit:
-                action = (
-                    AUDIT_ACTION_SESSION_ROTATED
-                    if mfa_proof.method is MfaCompletionMethod.SESSION_ROTATION
-                    else AUDIT_ACTION_LOGIN_SUCCEEDED
-                )
-                details: dict[str, object] = {
-                    "auth_method": mfa_proof.method.value,
-                    "device_label": sanitized_label,
-                    "evicted_sessions_count": len(evicted_ids),
-                }
-                if mfa_proof.challenge_id is not None:
-                    details["challenge_id"] = str(mfa_proof.challenge_id)
                 db.add(
                     AuditLog(
                         id=uuid.uuid4(),
-                        actor_id=user.id,
+                        actor_id=locked_user_id,
                         channel_id=None,
-                        action=action,
+                        action=AUDIT_ACTION_LOGIN_SUCCEEDED,
                         entity_type="auth_session",
                         entity_id=auth_session.id,
-                        details=details,
+                        details={
+                            "auth_method": mfa_proof.method.value,
+                            "challenge_id": str(mfa_proof.challenge_id),
+                            "device_label": sanitized_label,
+                            "evicted_sessions_count": len(evicted_ids),
+                        },
                         created_at=current_time,
                     )
                 )
@@ -744,6 +792,49 @@ class SessionService:
         except SQLAlchemyError:
             raise AuthStorageUnavailableError() from None
 
+    def _load_and_verify_session_state(
+        self,
+        db: Session,
+        *,
+        token_digest: str,
+        current_time: datetime,
+    ) -> tuple[AuthSession, str, datetime, datetime, datetime]:
+        """Read authoritative session and administrator state and enforce validity."""
+        try:
+            row = db.execute(
+                select(AuthSession, User.email, User.is_active)
+                .join(User, AuthSession.user_id == User.id)
+                .where(AuthSession.token_digest == token_digest)
+                .execution_options(populate_existing=True)
+            ).one_or_none()
+        except SQLAlchemyError:
+            raise AuthStorageUnavailableError() from None
+
+        if row is None:
+            raise InvalidSessionError()
+
+        auth_session, user_email, is_active = row
+
+        if auth_session.revoked_at is not None:
+            raise SessionRevokedError()
+
+        idle_expires_at = _as_utc(auth_session.idle_expires_at)
+        absolute_expires_at = _as_utc(auth_session.absolute_expires_at)
+        if current_time >= absolute_expires_at or current_time >= idle_expires_at:
+            raise SessionExpiredError()
+
+        if not is_active:
+            raise InactiveAdministratorError()
+
+        last_activity_at = _as_utc(auth_session.last_activity_at)
+        return (
+            auth_session,
+            user_email,
+            last_activity_at,
+            idle_expires_at,
+            absolute_expires_at,
+        )
+
     def validate_session(
         self,
         db: Session,
@@ -764,6 +855,9 @@ class SessionService:
           ``allow_idle_extension=False``.
         - Expiration boundaries are exact: ``now >= idle_expires_at`` or
           ``now >= absolute_expires_at`` raises ``SessionExpiredError``.
+        - When the guarded activity ``UPDATE`` affects zero rows (or returns an
+          unreliable rowcount), authoritative session and administrator state
+          are re-read once and revalidated rather than trusting stale state.
         """
         if raw_token is None:
             raise UnauthenticatedError()
@@ -775,33 +869,17 @@ class SessionService:
 
         current_time = _resolve_now(now)
 
-        try:
-            row = db.execute(
-                select(AuthSession, User)
-                .join(User, AuthSession.user_id == User.id)
-                .where(AuthSession.token_digest == token_digest)
-                .execution_options(populate_existing=True)
-            ).one_or_none()
-        except SQLAlchemyError:
-            raise AuthStorageUnavailableError() from None
-
-        if row is None:
-            raise InvalidSessionError()
-
-        auth_session, user = row
-
-        if auth_session.revoked_at is not None:
-            raise SessionRevokedError()
-
-        idle_expires_at = _as_utc(auth_session.idle_expires_at)
-        absolute_expires_at = _as_utc(auth_session.absolute_expires_at)
-        if current_time >= absolute_expires_at or current_time >= idle_expires_at:
-            raise SessionExpiredError()
-
-        if not user.is_active:
-            raise InactiveAdministratorError()
-
-        last_activity_at = _as_utc(auth_session.last_activity_at)
+        (
+            auth_session,
+            user_email,
+            last_activity_at,
+            idle_expires_at,
+            absolute_expires_at,
+        ) = self._load_and_verify_session_state(
+            db,
+            token_digest=token_digest,
+            current_time=current_time,
+        )
         activity_extended = False
 
         should_extend = allow_idle_extension and not background_poll_opt_out
@@ -819,7 +897,7 @@ class SessionService:
                         update(AuthSession)
                         .where(
                             AuthSession.id == auth_session.id,
-                            AuthSession.user_id == user.id,
+                            AuthSession.user_id == auth_session.user_id,
                             AuthSession.revoked_at.is_(None),
                             AuthSession.idle_expires_at > current_time,
                             AuthSession.absolute_expires_at > current_time,
@@ -841,10 +919,36 @@ class SessionService:
                 except SQLAlchemyError:
                     raise AuthStorageUnavailableError() from None
 
-                if (touch_result.rowcount or 0) == 1:
+                if touch_result.rowcount == 1:
                     last_activity_at = current_time
                     idle_expires_at = bounded_idle
                     activity_extended = True
+                else:
+                    # Guarded UPDATE affected 0 rows (or unreliable rowcount): re-read
+                    # authoritative session & admin state once rather than trusting
+                    # potentially stale state from the initial SELECT.
+                    (
+                        refreshed_session,
+                        refreshed_email,
+                        refreshed_last_activity,
+                        refreshed_idle_expires,
+                        _refreshed_abs_expires,
+                    ) = self._load_and_verify_session_state(
+                        db,
+                        token_digest=token_digest,
+                        current_time=current_time,
+                    )
+                    if (
+                        refreshed_session.id != auth_session.id
+                        or refreshed_session.user_id != auth_session.user_id
+                        or refreshed_session.token_digest != token_digest
+                    ):
+                        raise InvalidSessionError()
+                    auth_session = refreshed_session
+                    user_email = refreshed_email
+                    last_activity_at = refreshed_last_activity
+                    idle_expires_at = refreshed_idle_expires
+                    activity_extended = False
 
         return ValidatedSession(
             session=_to_summary(
@@ -853,8 +957,8 @@ class SessionService:
                 last_activity_at=last_activity_at,
                 idle_expires_at=idle_expires_at,
             ),
-            user_id=user.id,
-            user_email=user.email,
+            user_id=auth_session.user_id,
+            user_email=user_email,
             csrf_token=auth_session.csrf_token,
             activity_extended=activity_extended,
         )
@@ -922,7 +1026,7 @@ class SessionService:
         now: datetime | None = None,
     ) -> RevokedSessionResult:
         """Revoke one specific administrator session without affecting other devices."""
-        current_time = _resolve_now(now)
+        explicit_now = _validate_explicit_now(now)
         resolved_action = (
             audit_action
             if audit_action is not None
@@ -953,6 +1057,8 @@ class SessionService:
                     already_revoked=True,
                     reason=reason,
                 )
+
+            current_time = _resolve_now(explicit_now)
 
             db.execute(
                 update(AuthSession)
@@ -1023,20 +1129,28 @@ class SessionService:
         audit_action: str = AUDIT_ACTION_LOGOUT_ALL,
         now: datetime | None = None,
     ) -> RevokeAllSessionsResult:
-        """Revoke all active administrator sessions and invalidate open challenges."""
-        current_time = _resolve_now(now)
+        """Revoke all active administrator sessions and invalidate open challenges.
+
+        Uses a scalar ``User.id`` lock projection so incident handling can
+        revoke sessions for disabled administrators while preserving pending
+        caller ORM changes (such as setting ``user.is_active = False`` in the
+        same transaction).
+        """
+        explicit_now = _validate_explicit_now(now)
 
         try:
-            user = db.execute(
-                select(User).where(User.id == user_id).with_for_update()
+            locked_user_id = db.execute(
+                select(User.id).where(User.id == user_id).with_for_update()
             ).scalar_one_or_none()
-            if user is None:
+            if locked_user_id is None:
                 raise InactiveAdministratorError()
+
+            current_time = _resolve_now(explicit_now)
 
             sessions_result = db.execute(
                 update(AuthSession)
                 .where(
-                    AuthSession.user_id == user.id,
+                    AuthSession.user_id == locked_user_id,
                     AuthSession.revoked_at.is_(None),
                 )
                 .values(
@@ -1055,18 +1169,18 @@ class SessionService:
                     disabled_pending_totp_count,
                 ) = self._invalidate_outstanding_challenges(
                     db,
-                    user_id=user.id,
+                    user_id=locked_user_id,
                     current_time=current_time,
                 )
 
             db.add(
                 AuditLog(
                     id=uuid.uuid4(),
-                    actor_id=user.id,
+                    actor_id=locked_user_id,
                     channel_id=None,
                     action=audit_action,
                     entity_type="user",
-                    entity_id=user.id,
+                    entity_id=locked_user_id,
                     details={
                         "reason": reason.value,
                         "revoked_sessions_count": revoked_sessions_count,
@@ -1083,7 +1197,7 @@ class SessionService:
             raise AuthStorageUnavailableError() from None
 
         return RevokeAllSessionsResult(
-            user_id=user.id,
+            user_id=locked_user_id,
             revoked_sessions_count=revoked_sessions_count,
             revoked_challenges_count=revoked_challenges_count,
             disabled_pending_totp_count=disabled_pending_totp_count,
@@ -1109,21 +1223,26 @@ class SessionService:
         """Atomically revoke the current session and issue a fresh rotated session.
 
         Used after reauthentication or password change to prevent session
-        fixation and immediately invalidate the prior session token.
+        fixation and immediately invalidate the prior session token. Requires a
+        valid, active, unrevoked, unexpired existing session belonging to the
+        administrator and evaluates expiration using post-lock wall-clock time
+        when ``now`` is omitted.
         """
-        current_time = _resolve_now(now)
+        explicit_now = _validate_explicit_now(now)
 
         try:
-            user = self._lock_active_user(db, user_id)
+            locked_user_id = self._lock_active_user(db, user_id)
             current_row = db.execute(
                 select(AuthSession)
                 .where(
                     AuthSession.id == current_session_id,
-                    AuthSession.user_id == user.id,
+                    AuthSession.user_id == locked_user_id,
                 )
                 .with_for_update()
                 .execution_options(populate_existing=True)
             ).scalar_one_or_none()
+            current_time = _resolve_now(explicit_now)
+
             if current_row is None:
                 raise SessionNotFoundError()
             if current_row.revoked_at is not None:
@@ -1137,7 +1256,7 @@ class SessionService:
                 update(AuthSession)
                 .where(
                     AuthSession.id == current_row.id,
-                    AuthSession.user_id == user.id,
+                    AuthSession.user_id == locked_user_id,
                     AuthSession.revoked_at.is_(None),
                 )
                 .values(
@@ -1152,7 +1271,7 @@ class SessionService:
                 other_result = db.execute(
                     update(AuthSession)
                     .where(
-                        AuthSession.user_id == user.id,
+                        AuthSession.user_id == locked_user_id,
                         AuthSession.id != current_row.id,
                         AuthSession.revoked_at.is_(None),
                     )
@@ -1172,13 +1291,13 @@ class SessionService:
                     disabled_pending_totp_count,
                 ) = self._invalidate_outstanding_challenges(
                     db,
-                    user_id=user.id,
+                    user_id=locked_user_id,
                     current_time=current_time,
                 )
 
             evicted_ids = self._evict_excess_active_sessions(
                 db,
-                user_id=user.id,
+                user_id=locked_user_id,
                 current_time=current_time,
             )
 
@@ -1198,7 +1317,7 @@ class SessionService:
 
             new_session, raw_token, csrf_token = self._insert_session_row(
                 db,
-                user_id=user.id,
+                user_id=locked_user_id,
                 device_label=resolved_label,
                 ip_prefix=resolved_ip_prefix,
                 current_time=current_time,
@@ -1208,7 +1327,7 @@ class SessionService:
                 db.add(
                     AuditLog(
                         id=uuid.uuid4(),
-                        actor_id=user.id,
+                        actor_id=locked_user_id,
                         channel_id=None,
                         action=AUDIT_ACTION_SESSION_ROTATED,
                         entity_type="auth_session",
@@ -1336,7 +1455,7 @@ class SessionService:
         current_time = _resolve_now(now)
         cutoff = current_time - timedelta(days=resolved_retention)
 
-        # Fetch batch_size + 1 (capped within safe query) to report ``has_more`` cleanly.
+        # Select one bounded batch of past-retention candidate IDs before deleting.
         candidate_ids = self.find_cleanup_candidate_session_ids(
             db,
             batch_size=validated_batch,
@@ -1356,6 +1475,13 @@ class SessionService:
                 delete(AuthSession)
                 .where(
                     AuthSession.id.in_(candidate_ids),
+                    or_(
+                        AuthSession.absolute_expires_at < cutoff,
+                        (
+                            AuthSession.revoked_at.is_not(None)
+                            & (AuthSession.revoked_at < cutoff)
+                        ),
+                    ),
                     or_(
                         AuthSession.revoked_at.is_not(None),
                         AuthSession.absolute_expires_at <= current_time,
