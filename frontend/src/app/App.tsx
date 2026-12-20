@@ -1,56 +1,161 @@
+import { ShieldCheck, Sparkles } from "lucide-react";
+
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+  Input,
+  Logo,
+  Skeleton,
+  ThemeToggle,
+} from "@/components/ui";
+import { useTheme } from "@/hooks/useTheme";
 import { getFrontendConfig } from "@/lib/env";
 
 export function App() {
   const { apiBaseUrl } = getFrontendConfig();
+  const { theme } = useTheme();
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-[#0B0D12] px-6 py-12 text-[#F5F7FA]">
-      <section
-        aria-labelledby="viralflow-title"
-        className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#121620] p-8 shadow-2xl"
-      >
-        <div className="mb-6 flex items-center gap-3">
-          <span
-            aria-hidden="true"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#7C5CFF]/15 ring-1 ring-[#7C5CFF]/40"
-          >
-            <svg width="20" height="20" viewBox="0 0 32 32" fill="none">
-              <path
-                d="M8.5 10.5L14.5 22.5L23.5 9.5"
-                stroke="#7C5CFF"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <circle cx="23.5" cy="9.5" r="2" fill="#A78BFA" />
-            </svg>
-          </span>
-          <div>
-            <h1 id="viralflow-title" className="text-xl font-semibold tracking-tight text-white">
-              ViralFlow
-            </h1>
-            <p className="text-xs text-[#94A3B8]">Admin Frontend Foundation</p>
+    <div className="min-h-screen bg-background text-foreground">
+      <header className="border-b border-border bg-sidebar/90 backdrop-blur-sm">
+        <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <Logo variant="wordmark" size="md" />
+            <Badge variant="accent" className="hidden sm:inline-flex">
+              Design System V1
+            </Badge>
+          </div>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="capitalize">
+              {theme} mode
+            </Badge>
+            <ThemeToggle showLabel />
           </div>
         </div>
+      </header>
 
-        <p className="text-sm leading-relaxed text-[#CBD5E1]">
-          The React, TypeScript, Vite, and Tailwind CSS frontend foundation is initialized. Design
-          system tokens, navigation, and backend authentication interfaces will be layered onto this
-          shell in upcoming Milestone 03 tasks.
-        </p>
+      <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-8 sm:px-6 sm:py-10">
+        <section
+          aria-labelledby="viralflow-hero-heading"
+          className="rounded-2xl border border-border bg-card p-6 shadow-[var(--vf-shadow-glow)] sm:p-8"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="accent">
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              VF-018 Brand &amp; Theme Foundation
+            </Badge>
+            <Badge variant="success">WCAG AA Contrast</Badge>
+          </div>
 
-        <dl className="mt-6 grid grid-cols-1 gap-3 rounded-xl border border-white/8 bg-[#0B0D12]/70 p-4 text-xs">
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-[#94A3B8]">API Base Path</dt>
-            <dd className="font-mono text-[#E2E8F0]">{apiBaseUrl}</dd>
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-[#94A3B8]">Auth Storage Policy</dt>
-            <dd className="text-[#E2E8F0]">HttpOnly cookies (no localStorage)</dd>
-          </div>
-        </dl>
-      </section>
-    </main>
+          <h1
+            id="viralflow-hero-heading"
+            className="mt-4 font-display text-2xl font-semibold tracking-tight text-foreground sm:text-3xl"
+          >
+            ViralFlow Admin Design System
+          </h1>
+          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-foreground-secondary sm:text-base">
+            Branded frontend foundation featuring Graphite Black, Soft White, and Electric Violet
+            semantic tokens, self-hosted Inter and Space Grotesk typography, dark-default theme
+            persistence, and accessible UI primitives.
+          </p>
+
+          <dl className="mt-6 grid grid-cols-1 gap-3 rounded-xl border border-border bg-surface-secondary p-4 text-xs sm:grid-cols-3">
+            <div className="space-y-1">
+              <dt className="text-foreground-muted">API Base Path</dt>
+              <dd className="font-mono font-medium text-foreground">{apiBaseUrl}</dd>
+            </div>
+            <div className="space-y-1">
+              <dt className="text-foreground-muted">Active Theme</dt>
+              <dd className="font-medium capitalize text-foreground">{theme}</dd>
+            </div>
+            <div className="space-y-1">
+              <dt className="text-foreground-muted">Auth Storage Policy</dt>
+              <dd className="font-medium text-foreground">HttpOnly cookies only</dd>
+            </div>
+          </dl>
+        </section>
+
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>Interactive Primitives</CardTitle>
+              <CardDescription>
+                Core button, input, and badge states calibrated for dark and light themes.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div className="flex flex-wrap gap-2">
+                <Button variant="primary">Primary Action</Button>
+                <Button variant="secondary">Secondary</Button>
+                <Button variant="outline">Outline</Button>
+                <Button variant="ghost">Ghost</Button>
+                <Button variant="destructive">Revoke</Button>
+              </div>
+
+              <Input
+                label="Channel Identifier Preview"
+                placeholder="twistloop"
+                hint="Read-only preview field; backend forms arrive in VF-021."
+                readOnly
+                value="twistloop"
+              />
+
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="default">Neutral</Badge>
+                <Badge variant="accent">Electric Violet</Badge>
+                <Badge variant="success">Ready</Badge>
+                <Badge variant="warning">Pending</Badge>
+                <Badge variant="error">Blocked</Badge>
+                <Badge variant="info">Info</Badge>
+              </div>
+            </CardContent>
+            <CardFooter>
+              <span className="text-xs text-foreground-muted">
+                Keyboard focus rings use semantic accent contrast.
+              </span>
+            </CardFooter>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Status &amp; Loading Feedback</CardTitle>
+              <CardDescription>
+                Accessible alert landmarks and reduced-motion-aware loading skeletons.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Alert variant="info" title="Navigation & Auth Pending">
+                Dashboard navigation (VF-019) and cookie-backed authentication flows (VF-020–VF-021)
+                will compose these primitives next.
+              </Alert>
+              <Alert variant="success" title="Self-Hosted Typography">
+                Inter and Space Grotesk are bundled locally with zero runtime external font calls.
+              </Alert>
+              <Alert variant="warning" title="No Credentials in Storage">
+                Only the UI theme preference is persisted in localStorage; authentication remains
+                strictly server-side HttpOnly cookies.
+              </Alert>
+
+              <div className="space-y-2 rounded-xl border border-border bg-surface-secondary/60 p-3.5">
+                <div className="flex items-center gap-2 text-xs text-foreground-muted">
+                  <ShieldCheck className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  <span>Skeleton Preview (respects prefers-reduced-motion)</span>
+                </div>
+                <Skeleton className="h-3.5 w-3/4" />
+                <Skeleton className="h-3.5 w-1/2" />
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      </main>
+    </div>
   );
 }
 
