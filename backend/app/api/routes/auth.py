@@ -1,6 +1,8 @@
 """Versioned HTTP authentication & multi-device session endpoints (/api/v1/auth).
 
-Implements VF-012B and VF-013B endpoints matching ``docs/api/authentication-api.md``:
+Implements VF-012B, VF-013B, and VF-014 endpoints matching
+``docs/api/authentication-api.md``:
+- ``GET    /api/v1/auth/csrf``
 - ``POST   /api/v1/auth/login``
 - ``POST   /api/v1/auth/mfa/enroll``
 - ``POST   /api/v1/auth/mfa/enroll/confirm``
@@ -15,13 +17,15 @@ Implements VF-012B and VF-013B endpoints matching ``docs/api/authentication-api.
 - ``GET    /api/v1/auth/sessions``
 - ``DELETE /api/v1/auth/sessions/{session_id}``
 
-Production-readiness gate:
+Security controls:
 - VF-013 MFA runtime guards (active TOTP enforcement on authenticated sessions
   and fresh TOTP reauthentication) are wired directly to ``MfaService``.
-- Pending VF-014 CSRF and progressive rate-limit dependencies remain fail-closed
-  (HTTP 503 ``auth_unavailable``) by default until VF-014 is implemented.
-  Offline tests may override these explicit FastAPI dependencies via
-  ``app.dependency_overrides``.
+- VF-014 pre-authentication and session-bound CSRF validation, Origin /
+  ``Sec-Fetch-Site`` enforcement, trusted reverse-proxy IP resolution, and
+  PostgreSQL progressive rate limiting (``RateLimitService`` backed by
+  ``auth_rate_limits``) are active by default and fail closed (HTTP 503
+  ``auth_unavailable``) when required secrets or database storage are
+  unavailable.
 """
 
 from __future__ import annotations
