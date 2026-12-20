@@ -1547,6 +1547,8 @@ def main() -> int:
         expire_on_commit=False,
     )
     executed = 0
+    cleanup_authorized = False
+    primary_error: BaseException | None = None
     try:
         with engine.connect() as conn:
             verify_target_identity(
@@ -1555,6 +1557,7 @@ def main() -> int:
                 allowed_tables=EXPECTED_HEAD_UPGRADED_TABLES,
             )
         _verify_all_app_tables_empty(engine)
+        cleanup_authorized = True
         print("OK: Verified migrated disposable PostgreSQL 17 CI target (all 10 tables empty).")
 
         total = len(SCENARIOS)
@@ -1565,12 +1568,28 @@ def main() -> int:
             runner(engine, factory)
             executed += 1
             print(f"OK: [{idx}/{total}] {name}")
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
         try:
-            _truncate_app_tables(engine)
-        except Exception:
-            pass
-        engine.dispose()
+            if cleanup_authorized:
+                try:
+                    _truncate_app_tables(engine)
+                except Exception as cleanup_exc:
+                    if primary_error is not None:
+                        primary_error.add_note(
+                            f"Post-run cleanup also failed: {type(cleanup_exc).__name__}"
+                        )
+                        print(
+                            "ERROR: Post-run table cleanup failed after primary error "
+                            f"({type(cleanup_exc).__name__}).",
+                            file=sys.stderr,
+                        )
+                    else:
+                        raise
+        finally:
+            engine.dispose()
 
     _assert(
         executed == len(SCENARIOS),

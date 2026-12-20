@@ -17,8 +17,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.engine import URL
 
 from scripts import verify_ci_auth_concurrency as verifier
 from scripts.verify_ci_migrations import (
@@ -151,3 +153,150 @@ def test_verifier_helper_invariants_and_factories() -> None:
     # build_ci_database_url remains fail-closed if invoked directly with empty env.
     with pytest.raises(SafetyGuardError):
         verifier.build_ci_database_url({})
+
+
+def _mock_engine_and_url() -> tuple[MagicMock, URL]:
+    mock_conn = MagicMock()
+    mock_connect_cm = MagicMock()
+    mock_connect_cm.__enter__.return_value = mock_conn
+    mock_connect_cm.__exit__.return_value = False
+
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value = mock_connect_cm
+    dummy_url = URL.create(
+        drivername="postgresql+psycopg",
+        username="viralflow_ci_test",
+        password="synthetic_ephemeral_pw",
+        host="127.0.0.1",
+        port=5432,
+        database="viralflow_ci_test",
+    )
+    return mock_engine, dummy_url
+
+
+def test_identity_verification_failure_never_truncates_and_disposes_engine() -> None:
+    mock_engine, dummy_url = _mock_engine_and_url()
+    with (
+        patch.object(verifier, "build_ci_database_url", return_value=dummy_url),
+        patch.object(verifier, "create_engine", return_value=mock_engine),
+        patch.object(
+            verifier,
+            "verify_target_identity",
+            side_effect=SafetyGuardError("Unexpected database target 'prod'."),
+        ),
+        patch.object(verifier, "_verify_all_app_tables_empty") as mock_empty_check,
+        patch.object(verifier, "_truncate_app_tables") as mock_truncate,
+    ):
+        with pytest.raises(SafetyGuardError, match="Unexpected database target"):
+            verifier.main()
+
+    mock_empty_check.assert_not_called()
+    mock_truncate.assert_not_called()
+    mock_engine.dispose.assert_called_once()
+
+
+def test_non_empty_target_never_truncates_and_disposes_engine() -> None:
+    mock_engine, dummy_url = _mock_engine_and_url()
+    with (
+        patch.object(verifier, "build_ci_database_url", return_value=dummy_url),
+        patch.object(verifier, "create_engine", return_value=mock_engine),
+        patch.object(verifier, "verify_target_identity"),
+        patch.object(
+            verifier,
+            "_verify_all_app_tables_empty",
+            side_effect=VerificationError("Expected 0 rows in 'users', found 1."),
+        ),
+        patch.object(verifier, "_truncate_app_tables") as mock_truncate,
+    ):
+        with pytest.raises(VerificationError, match="Expected 0 rows in 'users'"):
+            verifier.main()
+
+    mock_truncate.assert_not_called()
+    mock_engine.dispose.assert_called_once()
+
+
+def test_authorized_scenario_failure_runs_cleanup_and_disposes_engine() -> None:
+    mock_engine, dummy_url = _mock_engine_and_url()
+
+    def _failing_scenario(_eng: object, _fac: object) -> None:
+        raise VerificationError("Synthetic concurrency assertion failed.")
+
+    with (
+        patch.object(verifier, "build_ci_database_url", return_value=dummy_url),
+        patch.object(verifier, "create_engine", return_value=mock_engine),
+        patch.object(verifier, "verify_target_identity"),
+        patch.object(verifier, "_verify_all_app_tables_empty"),
+        patch.object(verifier, "SCENARIOS", (("failing_case", _failing_scenario),)),
+        patch.object(verifier, "_truncate_app_tables") as mock_truncate,
+    ):
+        with pytest.raises(VerificationError, match="Synthetic concurrency assertion failed"):
+            verifier.main()
+
+    # Called once before the scenario and once in finally cleanup.
+    assert mock_truncate.call_count == 2
+    mock_engine.dispose.assert_called_once()
+
+
+def test_authorized_scenario_failure_preserves_original_error_when_cleanup_fails(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mock_engine, dummy_url = _mock_engine_and_url()
+
+    def _failing_scenario(_eng: object, _fac: object) -> None:
+        raise VerificationError("Primary scenario failure.")
+
+    truncate_calls = 0
+
+    def _truncate_fails_on_cleanup(_eng: object) -> None:
+        nonlocal truncate_calls
+        truncate_calls += 1
+        if truncate_calls == 2:
+            raise RuntimeError("cleanup connection dropped")
+
+    with (
+        patch.object(verifier, "build_ci_database_url", return_value=dummy_url),
+        patch.object(verifier, "create_engine", return_value=mock_engine),
+        patch.object(verifier, "verify_target_identity"),
+        patch.object(verifier, "_verify_all_app_tables_empty"),
+        patch.object(verifier, "SCENARIOS", (("failing_case", _failing_scenario),)),
+        patch.object(
+            verifier, "_truncate_app_tables", side_effect=_truncate_fails_on_cleanup
+        ),
+    ):
+        with pytest.raises(VerificationError, match="Primary scenario failure") as exc_info:
+            verifier.main()
+
+    assert truncate_calls == 2
+    assert any(
+        "Post-run cleanup also failed: RuntimeError" in note
+        for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert "RuntimeError" in capsys.readouterr().err
+    mock_engine.dispose.assert_called_once()
+
+
+def test_cleanup_failure_after_passing_scenarios_never_returns_success() -> None:
+    mock_engine, dummy_url = _mock_engine_and_url()
+    truncate_calls = 0
+
+    def _truncate_fails_at_end(_eng: object) -> None:
+        nonlocal truncate_calls
+        truncate_calls += 1
+        if truncate_calls == 2:
+            raise RuntimeError("final truncate failed")
+
+    with (
+        patch.object(verifier, "build_ci_database_url", return_value=dummy_url),
+        patch.object(verifier, "create_engine", return_value=mock_engine),
+        patch.object(verifier, "verify_target_identity"),
+        patch.object(verifier, "_verify_all_app_tables_empty"),
+        patch.object(verifier, "SCENARIOS", (("passing_case", lambda _e, _f: None),)),
+        patch.object(
+            verifier, "_truncate_app_tables", side_effect=_truncate_fails_at_end
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="final truncate failed"):
+            verifier.main()
+
+    assert truncate_calls == 2
+    mock_engine.dispose.assert_called_once()
