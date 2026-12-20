@@ -2,7 +2,7 @@
 
 Admin web application for managing ViralFlow channels, editorial workflows, content approvals, publishing schedules, and analytics.
 
-> **Status:** Frontend foundation, design system, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, and interactive login / MFA enrollment / TOTP verification / recovery interfaces are implemented (`VF-017`–`VF-021`). Live administrator bootstrap and end-to-end auth verification (`VF-022`), live dashboard health (`VF-023`), multi-device session & password/recovery management UI (`VF-024`), installable PWA support (`VF-025`), and frontend GitHub Actions CI (`VF-026`) remain planned in Milestone 03.
+> **Status:** Frontend foundation, design system, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, and interactive login / MFA enrollment / TOTP verification / recovery interfaces are implemented (`VF-017`–`VF-021`). Under `VF-022`, owner-confirmed live development testing verified `bootstrap-admin`, password login, local QR MFA enrollment, TOTP verification, protected dashboard access, logout, and repeat MFA login against FastAPI + Neon (`AUTH_COOKIE_SECURE=true` via `http://127.0.0.1:5173`), alongside `51` automated frontend tests; manual live checks for single-use recovery code sign-in and multi-device/mobile viewport isolation remain pending. Live dashboard health (`VF-023`), multi-device session & password/recovery management UI (`VF-024`), installable PWA support (`VF-025`), and frontend GitHub Actions CI (`VF-026`) remain planned in Milestone 03.
 
 ## Implemented Tooling & Stack (`VF-017`–`VF-021`)
 
@@ -82,10 +82,11 @@ Set-Location frontend
 npm ci
 ```
 
-### Local Development Workflow
+### Local Development Workflow & Cookie Behavior
 
-1. Run the FastAPI backend locally at `http://127.0.0.1:8000` (with `APP_ENV=development` and local HTTP dev cookies when testing without TLS).
+1. Run the FastAPI backend locally at `http://127.0.0.1:8000` (keeping `APP_ENV=development` and `AUTH_COOKIE_SECURE=true`).
 2. Run `npm run dev` from `frontend/` (`http://127.0.0.1:5173`). Vite proxies `/api`, `/health`, and `/ready` to `http://127.0.0.1:8000` so browser requests remain same-origin and cookies/Origin checks behave identically to production.
+3. **Loopback Secure Cookies:** Chromium browsers (Chrome/Edge) treat `http://127.0.0.1:5173` as a secure context and accept `__Host-vf_csrf`, `__Host-vf_challenge`, and `__Host-vf_session` with `Secure=true` directly. If testing from a separate LAN mobile device or browser that rejects `Secure` cookies over plain HTTP, front the local dev server with a free dev-only HTTPS proxy (`mkcert` + Caddy/Vite TLS) instead of weakening production cookie defaults.
 
 | Script                 | Purpose                                                                                                                        |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |

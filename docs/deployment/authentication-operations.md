@@ -133,7 +133,11 @@ python -m app.cli.auth revoke-all-sessions
    - Unauthenticated `GET /api/v1/auth/me` and `GET /api/v1/auth/session` → `401 unauthenticated`
    - `GET /api/v1/auth/csrf` → `200 OK` (`Cache-Control: no-store`, signed `__Host-vf_csrf` cookie)
 
-> **Development DB Status:** Revision `41b22b63caf2` has been applied and verified with zero drift (`alembic check`, 10 application tables + `alembic_version`, `0` administrator rows) on the Neon development database; interactive administrator bootstrap (`bootstrap-admin`) remains pending.
+> **Development DB & Live Verification Status (`VF-022`):** Revision `41b22b63caf2` is applied with zero drift (`10` application tables + `alembic_version`) on the Neon development database. Owner-confirmed live verification completed interactive `bootstrap-admin`, password login, local QR TOTP enrollment, TOTP verification, protected dashboard access, logout, and repeat MFA login (verified via read-only aggregate DB counts: `1` active administrator, `1` active TOTP credential, `10` unused recovery codes, `3` active / `2` revoked sessions, and recorded audit events). Manual live verification of single-use recovery code login and multi-device / mobile viewport session isolation remains pending alongside automated coverage (`550` backend `-W error` tests, PostgreSQL 17 & ARM64 CI, and `51` frontend Vitest tests).
+
+### Local Development Cookie Behavior (Without Weakening Production Security)
+- Keep `AUTH_COOKIE_SECURE=true` by default. Modern Chromium browsers (Chrome/Edge) treat loopback (`http://127.0.0.1:5173`) as a secure context and accept RFC 6265bis `__Host-` `Secure` cookies seamlessly through Vite's same-origin proxy to `http://127.0.0.1:8000` without disabling `AUTH_COOKIE_SECURE`.
+- If testing from a separate LAN mobile device or browser that rejects `Secure` cookies on plain HTTP, use a free development-only HTTPS proxy (e.g., `mkcert` + local Caddy or Vite TLS) rather than weakening production defaults. Setting `AUTH_COOKIE_SECURE=false` is enforced by config validation as strictly `APP_ENV=development`-only and is always rejected in `production`/`testing`.
 
 ### Recovery Procedure
 - If an unexpected issue occurs during upgrade on Neon: stop traffic, restore the pre-migration Neon branch/snapshot (preferred over live downgrade when data may exist), or—only on an empty auth schema before administrator bootstrap—step back explicitly with `python -m alembic downgrade c6706b1eb6ae` after owner approval.
