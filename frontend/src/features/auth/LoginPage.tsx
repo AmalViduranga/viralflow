@@ -1,5 +1,6 @@
-import { Lock, RefreshCw } from "lucide-react";
-import { Navigate, useLocation } from "react-router";
+import { Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import { useCallback, useState } from "react";
+import { Navigate, useLocation, useNavigate } from "react-router";
 
 import { ROUTES } from "@/app/routes";
 import {
@@ -14,26 +15,83 @@ import {
   ThemeToggle,
 } from "@/components/ui";
 import { AuthLoadingScreen, type AuthRedirectState } from "@/features/auth/AuthGuardBoundary";
+import { LoginForm } from "@/features/auth/LoginForm";
+import { MfaEnrollmentFlow } from "@/features/auth/MfaEnrollmentFlow";
+import { MfaVerificationFlow } from "@/features/auth/MfaVerificationFlow";
 import { useAuth } from "@/hooks/useAuth";
 import { sanitizeRedirectPath } from "@/lib/redirects";
 
 export function LoginPage() {
-  const { status, error, isBusy, retryAuthCheck } = useAuth();
+  const {
+    status,
+    pendingChallenge,
+    error,
+    isBusy,
+    retryAuthCheck,
+    setMfaChallengePending,
+    clearMfaChallenge,
+    completeAuthentication,
+  } = useAuth();
+
   const location = useLocation();
+  const navigate = useNavigate();
   const redirectState = (location.state as AuthRedirectState | null) ?? null;
+  const destination = sanitizeRedirectPath(redirectState?.from, ROUTES.OVERVIEW);
+
+  // Prevents premature automatic redirect while one-time recovery codes await acknowledgment.
+  const [holdingForRecoveryAck, setHoldingForRecoveryAck] = useState(false);
+
+  const handleMfaComplete = useCallback(async () => {
+    await completeAuthentication();
+    navigate(destination, { replace: true });
+  }, [completeAuthentication, destination, navigate]);
+
+  const handleCancelChallenge = useCallback(() => {
+    setHoldingForRecoveryAck(false);
+    clearMfaChallenge();
+  }, [clearMfaChallenge]);
 
   if (status === "initializing") {
     return <AuthLoadingScreen />;
   }
 
-  if (status === "authenticated") {
-    const destination = sanitizeRedirectPath(redirectState?.from, ROUTES.OVERVIEW);
+  if (status === "authenticated" && !holdingForRecoveryAck) {
     return <Navigate to={destination} replace />;
   }
 
   const isExpired = status === "session_expired" || redirectState?.reason === "session_expired";
   const isUnavailable = status === "backend_unavailable";
-  const isMfaPending = status === "mfa_challenge_pending";
+  const isEnrollmentFlow =
+    holdingForRecoveryAck ||
+    (status === "mfa_challenge_pending" && pendingChallenge?.status === "mfa_enrollment_required");
+  const isVerificationFlow =
+    !isEnrollmentFlow &&
+    status === "mfa_challenge_pending" &&
+    pendingChallenge?.status === "mfa_required";
+
+  const heading = isEnrollmentFlow
+    ? holdingForRecoveryAck
+      ? "Save recovery codes"
+      : "Set up two-factor authentication"
+    : isVerificationFlow
+      ? "Two-factor verification"
+      : "Sign in to ViralFlow";
+
+  const description = isEnrollmentFlow
+    ? holdingForRecoveryAck
+      ? "Store these single-use backup codes before entering your studio."
+      : "Two-factor authentication is required to protect your administrator workspace."
+    : isVerificationFlow
+      ? "Enter your authenticator code or a single-use recovery code to finish signing in."
+      : "Private studio access requires administrator credentials and two-factor verification.";
+
+  const badgeText = isEnrollmentFlow
+    ? holdingForRecoveryAck
+      ? "Action Required"
+      : "Step 2 of 2 · Setup"
+    : isVerificationFlow
+      ? "Step 2 of 2 · MFA"
+      : "Administrator Access";
 
   return (
     <div className="grid min-h-screen grid-cols-1 bg-background text-foreground lg:grid-cols-2">
@@ -41,7 +99,7 @@ export function LoginPage() {
         aria-label="ViralFlow brand introduction"
         className="relative hidden flex-col justify-between overflow-hidden border-r border-border bg-gradient-to-br from-[#211635] via-[#17122B] to-[#0E0E13] p-12 text-[#F3F3FA] lg:flex"
       >
-        <Logo variant="wordmark" size="lg" />
+        <Logo variant="wordmark" size="lg" className="[&>span]:text-[#F3F3FA]" />
         <div className="max-w-md space-y-4">
           <Badge variant="accent">Private Administrator Studio</Badge>
           <h2 className="font-display text-4xl font-semibold leading-tight tracking-tight text-white">
@@ -65,64 +123,75 @@ export function LoginPage() {
           <ThemeToggle />
         </header>
 
-        <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center py-10">
+        <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center py-8 sm:py-10">
           <Card>
             <CardHeader>
-              <div className="mb-2 flex items-center justify-between">
+              <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent-surface text-accent">
-                  <Lock className="h-5 w-5" aria-hidden="true" />
+                  {isEnrollmentFlow || isVerificationFlow ? (
+                    <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+                  ) : (
+                    <Lock className="h-5 w-5" aria-hidden="true" />
+                  )}
                 </span>
-                <Badge variant="accent">Administrator Access</Badge>
+                <Badge variant={holdingForRecoveryAck ? "warning" : "accent"}>{badgeText}</Badge>
               </div>
               <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
-                Sign in to ViralFlow
+                {heading}
               </h1>
-              <CardDescription>
-                Private studio access requires administrator credentials and two-factor
-                verification.
-              </CardDescription>
+              <CardDescription>{description}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {isExpired && (
-                <Alert variant="warning" title="Session expired">
-                  Your previous session ended. Sign in again to return to your workspace.
-                </Alert>
+              {isEnrollmentFlow && (
+                <MfaEnrollmentFlow
+                  challengeExpiresAt={pendingChallenge?.challengeExpiresAt ?? ""}
+                  onRecoveryPhaseChange={setHoldingForRecoveryAck}
+                  onComplete={handleMfaComplete}
+                  onCancel={handleCancelChallenge}
+                />
               )}
 
-              {isMfaPending && (
-                <Alert variant="info" title="Two-factor verification required">
-                  Complete authenticator verification to finish signing in.
-                </Alert>
+              {isVerificationFlow && pendingChallenge && (
+                <MfaVerificationFlow
+                  challengeExpiresAt={pendingChallenge.challengeExpiresAt}
+                  onVerified={handleMfaComplete}
+                  onCancel={handleCancelChallenge}
+                />
               )}
 
-              {isUnavailable && (
-                <div className="space-y-3">
-                  <Alert variant="error" title="Service unavailable">
-                    {error?.message ?? "Unable to reach the authentication service right now."}
-                  </Alert>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={() => {
-                      void retryAuthCheck();
-                    }}
-                    disabled={isBusy}
-                    className="w-full min-h-[44px]"
-                  >
-                    <RefreshCw
-                      className={isBusy ? "h-4 w-4 animate-spin" : "h-4 w-4"}
-                      aria-hidden="true"
-                    />
-                    <span>{isBusy ? "Checking connection…" : "Retry connection"}</span>
-                  </Button>
-                </div>
-              )}
+              {!isEnrollmentFlow && !isVerificationFlow && (
+                <>
+                  {isExpired && (
+                    <Alert variant="warning" title="Session expired">
+                      Your previous session ended. Sign in again to return to your workspace.
+                    </Alert>
+                  )}
 
-              {!isUnavailable && (
-                <Alert variant="info" title="Interactive sign-in coming next">
-                  Session protection is active. Interactive email, password, and authenticator
-                  verification forms will appear here shortly.
-                </Alert>
+                  {isUnavailable && (
+                    <div className="space-y-3">
+                      <Alert variant="error" title="Service unavailable">
+                        {error?.message ?? "Unable to reach the authentication service right now."}
+                      </Alert>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={() => {
+                          void retryAuthCheck();
+                        }}
+                        disabled={isBusy}
+                        className="w-full min-h-[44px]"
+                      >
+                        <RefreshCw
+                          className={isBusy ? "h-4 w-4 animate-spin" : "h-4 w-4"}
+                          aria-hidden="true"
+                        />
+                        <span>{isBusy ? "Checking connection…" : "Retry connection"}</span>
+                      </Button>
+                    </div>
+                  )}
+
+                  {!isUnavailable && <LoginForm onChallengeCreated={setMfaChallengePending} />}
+                </>
               )}
             </CardContent>
           </Card>

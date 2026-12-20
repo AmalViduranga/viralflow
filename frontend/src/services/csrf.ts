@@ -63,10 +63,15 @@ export class CsrfTokenManager {
     const requestGeneration = this.generation;
     const promise = this.fetchTokenFn()
       .then((payload) => {
-        const token = validateCsrfTokenValue(payload?.csrf_token);
-        if (this.generation === requestGeneration) {
-          this.cached = { token, scope };
+        if (this.generation !== requestGeneration) {
+          throw new ApiError({
+            status: 0,
+            code: "csrf_failed",
+            message: "Security token changed while preparing the request. Please try again.",
+          });
         }
+        const token = validateCsrfTokenValue(payload?.csrf_token);
+        this.cached = { token, scope };
         return token;
       })
       .finally(() => {

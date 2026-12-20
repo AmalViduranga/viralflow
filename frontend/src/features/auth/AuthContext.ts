@@ -1,6 +1,7 @@
 import { createContext } from "react";
 
 import type { ApiError } from "@/services/apiError";
+import type { AuthApiClient } from "@/services/authApi";
 import type {
   AdminProfile,
   AuthStatus,
@@ -10,6 +11,7 @@ import type {
 } from "@/types/auth";
 
 export interface AuthContextValue {
+  api: AuthApiClient;
   status: AuthStatus;
   user: AdminProfile | null;
   session: CurrentSession | null;

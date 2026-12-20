@@ -184,9 +184,8 @@ export class ApiClient {
           }, timeoutMs)
         : null;
 
-    let response: Response;
     try {
-      response = await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         method,
         credentials: "include",
         cache: "no-store",
@@ -194,7 +193,50 @@ export class ApiClient {
         body: serializedBody,
         signal: controller.signal,
       });
+
+      if (!response.ok) {
+        const errorPayload = await this.tryParseJsonBody(response, controller.signal);
+        const apiError = buildApiErrorFromResponse(
+          response.status,
+          errorPayload,
+          response.headers.get("Retry-After"),
+        );
+
+        // Invalidate stale in-memory CSRF token on CSRF failure or auth expiry.
+        // Never replay mutations automatically.
+        if (
+          (apiError.status === 403 && apiError.code === "csrf_failed") ||
+          apiError.status === 401
+        ) {
+          this.csrfManager.invalidate();
+        }
+
+        throw apiError;
+      }
+
+      if (response.status === 204 || response.status === 205) {
+        return undefined as T;
+      }
+
+      const rawText = await this.readTextWithSignal(response, controller.signal);
+      if (rawText.trim() === "") {
+        return undefined as T;
+      }
+
+      try {
+        return JSON.parse(rawText) as T;
+      } catch {
+        throw new ApiError({
+          status: response.status,
+          code: "invalid_response",
+          message: "Received a malformed JSON response from the server.",
+        });
+      }
     } catch (error) {
+      if (error instanceof ApiError) {
+        throw error;
+      }
+
       if (didTimeout) {
         throw new ApiError({
           status: 0,
@@ -209,7 +251,9 @@ export class ApiClient {
         externalSignal?.aborted ||
         (error instanceof DOMException && error.name === "AbortError")
       ) {
-        throw error;
+        throw error instanceof DOMException
+          ? error
+          : new DOMException("The operation was aborted.", "AbortError");
       }
 
       throw new ApiError({
@@ -226,50 +270,38 @@ export class ApiClient {
         externalSignal.removeEventListener("abort", handleExternalAbort);
       }
     }
+  }
 
-    if (!response.ok) {
-      const errorPayload = await this.tryParseJsonBody(response);
-      const apiError = buildApiErrorFromResponse(
-        response.status,
-        errorPayload,
-        response.headers.get("Retry-After"),
-      );
-
-      // Invalidate stale in-memory CSRF token on CSRF failure or auth expiry.
-      // Never replay mutations automatically.
-      if ((apiError.status === 403 && apiError.code === "csrf_failed") || apiError.status === 401) {
-        this.csrfManager.invalidate();
-      }
-
-      throw apiError;
+  private async readTextWithSignal(response: Response, signal: AbortSignal): Promise<string> {
+    if (signal.aborted) {
+      void response.body?.cancel?.().catch(() => undefined);
+      throw new DOMException("The operation was aborted.", "AbortError");
     }
 
-    if (response.status === 204 || response.status === 205) {
-      return undefined as T;
-    }
-
-    const rawText = await response.text();
-    if (rawText.trim() === "") {
-      return undefined as T;
-    }
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        void response.body?.cancel?.().catch(() => undefined);
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
 
     try {
-      return JSON.parse(rawText) as T;
-    } catch {
-      throw new ApiError({
-        status: response.status,
-        code: "invalid_response",
-        message: "Received a malformed JSON response from the server.",
-      });
+      return await Promise.race([response.text(), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
     }
   }
 
-  private async tryParseJsonBody(response: Response): Promise<unknown> {
+  private async tryParseJsonBody(response: Response, signal: AbortSignal): Promise<unknown> {
+    const rawText = await this.readTextWithSignal(response, signal);
+    if (rawText.trim() === "") {
+      return null;
+    }
     try {
-      const rawText = await response.text();
-      if (rawText.trim() === "") {
-        return null;
-      }
       return JSON.parse(rawText) as unknown;
     } catch {
       return null;

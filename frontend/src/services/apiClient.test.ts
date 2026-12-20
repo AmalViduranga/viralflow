@@ -345,4 +345,109 @@ describe("ApiClient and CSRF lifecycle", () => {
     await pollClient.request("/auth/session", { backgroundPoll: true });
     expect(pollFetch).toHaveBeenCalledTimes(1);
   });
+
+  it("rejects stale in-flight CSRF results after invalidation so waiting mutations never use invalidated tokens", async () => {
+    let csrfCalls = 0;
+    let mutationCalls = 0;
+    let resolveFirstCsrf!: (response: Response) => void;
+
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = String(input);
+      if (url === "/api/v1/auth/csrf") {
+        csrfCalls += 1;
+        if (csrfCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstCsrf = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({ csrf_token: "fresh-csrf-token-v2" }));
+      }
+      if (url.startsWith("/api/v1/auth/sessions/")) {
+        mutationCalls += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const client = createApiClient({ baseUrl: "/api/v1", fetchImpl: fetchMock });
+    const authApi = createAuthApi(client);
+
+    // Two concurrent mutations share one deduplicated GET /auth/csrf request.
+    const firstMutation = authApi.revokeSession("session-a");
+    const secondMutation = authApi.revokeSession("session-b");
+    expect(csrfCalls).toBe(1);
+
+    // Invalidate CSRF generation while the first GET /auth/csrf is still in flight.
+    client.invalidateCsrf();
+    resolveFirstCsrf(jsonResponse({ csrf_token: "stale-invalidated-token" }));
+
+    await expect(firstMutation).rejects.toMatchObject({ code: "csrf_failed", status: 0 });
+    await expect(secondMutation).rejects.toMatchObject({ code: "csrf_failed", status: 0 });
+    expect(mutationCalls).toBe(0);
+    expect(client.hasCachedCsrf()).toBe(false);
+
+    // A subsequent request fetches a fresh CSRF token and succeeds.
+    await authApi.revokeSession("session-c");
+    expect(csrfCalls).toBe(2);
+    expect(mutationCalls).toBe(1);
+  });
+
+  it("enforces timeouts and external cancellation during delayed success and error response body consumption", async () => {
+    const createStalledBodyResponse = (status: number) =>
+      ({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: new Headers({ "Content-Type": "application/json" }),
+        body: { cancel: vi.fn(async () => undefined) },
+        text: () => new Promise<string>(() => undefined),
+      }) as unknown as Response;
+
+    // 1. Timeout while reading a delayed 200 JSON body
+    const slowSuccessFetch = vi.fn<typeof fetch>(async () => createStalledBodyResponse(200));
+    const timeoutSuccessClient = createApiClient({
+      baseUrl: "/api/v1",
+      fetchImpl: slowSuccessFetch,
+      timeoutMs: 30,
+    });
+    await expect(timeoutSuccessClient.request("/auth/me")).rejects.toMatchObject({
+      code: "timeout_error",
+      isTimeout: true,
+    });
+
+    // 2. Timeout while reading a delayed 503 error body on a POST mutation (never replayed)
+    let postAttempts = 0;
+    const slowErrorFetch = vi.fn<typeof fetch>(async (input) => {
+      if (String(input) === "/api/v1/auth/csrf") {
+        return jsonResponse({ csrf_token: "synthetic-token" });
+      }
+      postAttempts += 1;
+      return createStalledBodyResponse(503);
+    });
+    const timeoutErrorClient = createApiClient({
+      baseUrl: "/api/v1",
+      fetchImpl: slowErrorFetch,
+      timeoutMs: 30,
+    });
+    await expect(
+      timeoutErrorClient.request("/auth/logout", { method: "POST", csrfScope: "session" }),
+    ).rejects.toMatchObject({
+      code: "timeout_error",
+      isTimeout: true,
+    });
+    expect(postAttempts).toBe(1);
+
+    // 3. External AbortSignal cancellation while response body is streaming
+    const abortController = new AbortController();
+    const cancelFetch = vi.fn<typeof fetch>(async () => createStalledBodyResponse(200));
+    const cancelClient = createApiClient({
+      baseUrl: "/api/v1",
+      fetchImpl: cancelFetch,
+      timeoutMs: 5_000,
+    });
+    const requestPromise = cancelClient.request("/auth/me", { signal: abortController.signal });
+    await Promise.resolve();
+    abortController.abort();
+
+    await expect(requestPromise).rejects.toMatchObject({ name: "AbortError" });
+  });
 });

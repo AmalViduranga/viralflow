@@ -462,6 +462,7 @@ export function AuthProvider({
 
   const value = useMemo<AuthContextValue>(
     () => ({
+      api,
       status: state.status,
       user: state.user,
       session: state.session,
@@ -479,6 +480,7 @@ export function AuthProvider({
       handleUnauthorized,
     }),
     [
+      api,
       completeAuthentication,
       clearMfaChallenge,
       handleUnauthorized,
