@@ -1,10 +1,10 @@
 # ViralFlow Database ER Diagrams
 
-> **Status:** Approved core ER architecture (`VF-007`), extended in `VF-009` with Diagram 4 for the 5 proposed authentication tables (`22` total planned entities). Entity names, keys, and relationships match [Database Design](database-design.md). See [Authentication Architecture](authentication-design.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
+> **Status:** Approved ER architecture (`22` total entities: `10` implemented, PostgreSQL 17 CI-verified, and applied to the Neon development database across `VF-008` (`c6706b1eb6ae`) and `VF-010`–`VF-016` (`41b22b63caf2`), plus `alembic_version`; `12` remaining domain entities planned). Entity names, keys, and relationships match [Database Design](database-design.md). See [Authentication Architecture](authentication-design.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
 
 ## Reading Conventions
 
-- **Entities:** All 22 tables (`4` implemented in `VF-008`, `5` proposed authentication tables + `audit_logs` planned for `VF-010`, and `12` remaining planned domain tables) share exact snake_case names with [Database Design](database-design.md). A `channel` is an editorial brand (initially **TwistLoop**); a `social_account` is a platform publishing destination (`youtube` or `facebook`).
+- **Entities:** All 22 tables (`4` core tables implemented in `VF-008`, `5` authentication tables + `audit_logs` implemented in `VF-010` and applied to Neon dev in `VF-016B`, and `12` remaining planned domain tables) share exact snake_case names with [Database Design](database-design.md). A `channel` is an editorial brand (initially **TwistLoop**); a `social_account` is a platform publishing destination (`youtube` or `facebook`).
 - **Cardinality:** `||` = exactly one, `|o` on the left or `o|` on the right = zero or one, `o{` = zero or many.
 - **Keys:** `PK` = primary key, `FK` = foreign key, `UK` = unique key or part of a composite unique key (including parent `(channel_id, id)` isolation pairs).
 - **Mermaid Type Note:** `text_array` represents PostgreSQL `text[]` for clean Mermaid parser compatibility.

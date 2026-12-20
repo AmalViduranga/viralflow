@@ -1,6 +1,6 @@
 # ViralFlow Authentication API Contract
 
-> **Status:** Proposed versioned FastAPI contract (`VF-009` — **designed, not yet implemented**). Endpoints are scheduled for implementation across `VF-012`, `VF-013`, and `VF-014`. All examples below use strictly fictional, non-sensitive placeholder values. See [Authentication Architecture](../architecture/authentication-design.md) and [Authentication Threat Model](../architecture/authentication-threat-model.md).
+> **Status:** Implemented versioned FastAPI contract (`backend/app/api/routes/auth.py` and `backend/app/cli/auth.py`, `VF-011`–`VF-016`). All 14 `/api/v1/auth/*` endpoints, CSRF/CORS/Origin/proxy defenses, PostgreSQL progressive rate limiting, and CLI administration commands are implemented and verified across offline `-W error` tests, PostgreSQL 17 CI concurrency checks, Linux ARM64 CI runtime checks, and Neon development smoke tests. Interactive administrator bootstrap, frontend dashboard integration, and AWS EC2 production deployment remain pending. All examples below use strictly fictional, non-sensitive placeholder values. See [Authentication Architecture](../architecture/authentication-design.md), [Authentication Threat Model](../architecture/authentication-threat-model.md), and [Authentication Operations Runbook](../deployment/authentication-operations.md).
 
 ## 1. Global Conventions, Cookies & Headers
 

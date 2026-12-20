@@ -1,6 +1,6 @@
 # ViralFlow Authentication Threat Model (STRIDE)
 
-> **Status:** Defensive STRIDE threat model (`VF-009` — **designed, not yet implemented**). Guides implementation across `VF-010`–`VF-016` and establishes concrete security verification targets for `VF-015`. See [Authentication Architecture](authentication-design.md) and [Authentication API Contract](../api/authentication-api.md).
+> **Status:** Active defensive STRIDE threat model (`VF-009` design; backend mitigations implemented across `VF-010`–`VF-014` and verified via offline `-W error` tests, PostgreSQL 17 CI migration/concurrency checks in `VF-015`, and Linux ARM64 CI runtime checks in `VF-016A`). Frontend CSP/UI controls and AWS EC2/Caddy production hardening remain pending. See [Authentication Architecture](authentication-design.md), [Authentication API Contract](../api/authentication-api.md), and [Authentication Operations Runbook](../deployment/authentication-operations.md).
 
 ## 1. Scope & Primary Assets
 
@@ -45,6 +45,6 @@
 
 ## 3. Verification Mapping
 
-Every mitigation above maps to automated verification in **VF-010 through VF-015**:
-- **Offline `pytest` suite (`VF-010`–`VF-015`):** Fast unit/integration tests covering hashing bounds, timing dummy-hash path, session rotation/expiry/polling non-extension, MFA challenge isolation, TOTP replay rejection, atomic recovery code redemption, CSRF/CORS/origin checks, trusted-proxy IP parsing, progressive throttling, fail-closed DB behavior, and log redaction.
-- **GitHub Actions PostgreSQL 17 CI (`VF-015`):** Live disposable PostgreSQL 17 verification of `ux_users_single_admin`, `auth_*` constraints, partial unique TOTP indexes, FK `ON DELETE RESTRICT`, downgrade/re-upgrade, and zero drift (`alembic check`).
+Every backend mitigation above maps to implemented automated verification (`VF-010`–`VF-016A`):
+- **Offline `pytest -W error` suite (`backend/tests/`):** Unit and integration tests covering Argon2id bounds, dummy-hash timing parity, session rotation/expiry/polling non-extension, MFA challenge isolation, TOTP replay rejection, atomic recovery code redemption, pre-auth & session CSRF, CORS/Origin checks, trusted-proxy IP parsing, progressive throttling, channel ownership isolation, fail-closed DB behavior, and log/error redaction.
+- **GitHub Actions PostgreSQL 17 & Linux ARM64 CI (`.github/workflows/backend-migrations.yml`):** Disposable PostgreSQL 17 verification of `ux_users_single_admin`, `auth_*` constraints, partial unique TOTP indexes, FK `ON DELETE RESTRICT`, downgrade/re-upgrade, `alembic check`, and 12 multi-connection concurrency scenarios (`backend/scripts/verify_ci_auth_concurrency.py`), plus Linux ARM64 (`ubuntu-24.04-arm`) runtime verification (`backend/scripts/verify_ci_arm64_runtime.py`). Frontend CSP/UI checks remain pending frontend implementation.

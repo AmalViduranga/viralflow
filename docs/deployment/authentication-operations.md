@@ -130,7 +130,10 @@ python -m app.cli.auth revoke-all-sessions
 3. Verify application readiness and fail-closed protection:
    - `GET /health` → `200 OK`
    - `GET /ready` → `200 OK`
-   - Unauthenticated `GET /api/v1/auth/me` → `401 unauthorized`
+   - Unauthenticated `GET /api/v1/auth/me` and `GET /api/v1/auth/session` → `401 unauthenticated`
+   - `GET /api/v1/auth/csrf` → `200 OK` (`Cache-Control: no-store`, signed `__Host-vf_csrf` cookie)
+
+> **Development DB Status:** Revision `41b22b63caf2` has been applied and verified with zero drift (`alembic check`, 10 application tables + `alembic_version`, `0` administrator rows) on the Neon development database; interactive administrator bootstrap (`bootstrap-admin`) remains pending.
 
 ### Recovery Procedure
 - If an unexpected issue occurs during upgrade on Neon: stop traffic, restore the pre-migration Neon branch/snapshot (preferred over live downgrade when data may exist), or—only on an empty auth schema before administrator bootstrap—step back explicitly with `python -m alembic downgrade c6706b1eb6ae` after owner approval.
@@ -143,4 +146,4 @@ Target host: **AWS EC2 Linux ARM64 (Ubuntu 24.04 LTS, ~2 vCPUs, 2 GiB RAM)** beh
 - **Database pooling & write load:** Keep `DB_POOL_SIZE=2` and `DB_MAX_OVERFLOW=1` to fit modest RAM and Neon connection limits. Interactive session activity writes are throttled to once per `60s`, and polling routes (`GET /api/v1/auth/session`, `X-ViralFlow-Background-Poll: 1`) perform zero write extensions.
 - **Reverse proxy:** Configure Caddy on loopback with `TRUSTED_PROXIES=127.0.0.1/32,::1/128` so rate-limit IP buckets use real client IPs while ignoring spoofed `X-Forwarded-For` headers from untrusted peers.
 - **Bounded maintenance:** Cleanup helpers (`purge_expired_and_revoked_sessions`, `purge_expired_rate_limits`) execute in bounded batches (`100` rows default) without spawning background daemons or keeping Neon compute awake.
-- **ARM64 CI status:** Automated Linux ARM64 runtime verification (`verify-linux-arm64-runtime` on GitHub-hosted `ubuntu-24.04-arm` with Python 3.13) is configured in `.github/workflows/backend-migrations.yml` and verifies FastAPI, Argon2id, AES-256-GCM, TOTP, SQLAlchemy, Psycopg 3 binary bindings, and the full `-W error` offline test suite once executed in GitHub Actions.
+- **ARM64 CI status:** Automated Linux ARM64 runtime verification (`verify-linux-arm64-runtime` on GitHub-hosted `ubuntu-24.04-arm`, Python `3.13`) is active in `.github/workflows/backend-migrations.yml` and verified green (CI run `50605655943`: `Linux aarch64`, `26.1 ms` per default Argon2id hash, native Psycopg `binary` bindings, AES-256-GCM, TOTP, SQLAlchemy, FastAPI `/health 200`, and `550 passed` offline `-W error` tests). Live AWS EC2 deployment remains pending.

@@ -1,6 +1,6 @@
 # ViralFlow Database Design
 
-> **Status:** Approved core specification (`VF-007`), extended in `VF-009`/`VF-009.1` with 5 authentication tables (`22` total planned tables: `4` core tables implemented, PostgreSQL 17 CI-verified, and applied to the Neon development database in `VF-008`/`VF-008.1`; `5` authentication tables + reused `audit_logs` + `ux_users_single_admin` **implemented locally and verified offline in `VF-010`** via additive revision `41b22b63caf2` — **not yet verified on live PostgreSQL 17 CI and not yet applied to Neon**; and `12` remaining domain tables planned for later milestones). See [Authentication Architecture](authentication-design.md), [Database ER Diagrams](database-erd.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
+> **Status:** Approved database specification (`22` total planned tables: `10` application tables + `alembic_version` implemented, PostgreSQL 17 CI-verified, and applied with zero drift to the Neon development database — `4` core tables in `VF-008`/`VF-008.1` via `c6706b1eb6ae`, and `5` authentication tables + `audit_logs` + `ux_users_single_admin` in `VF-010`–`VF-016` via additive revision `41b22b63caf2`; `12` remaining domain tables planned for later milestones). Administrator bootstrap, frontend UI, AI worker, and production deployment remain pending. See [Authentication Architecture](authentication-design.md), [Database ER Diagrams](database-erd.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
 
 ## 1. Current Repository Baseline vs. Planned Schema
 
@@ -11,10 +11,10 @@
 | Shared `Base(DeclarativeBase)` with PostgreSQL constraint naming convention | Implemented (`backend/app/db/base.py`) |
 | Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented, CI-verified on PostgreSQL 17, and applied to the development database (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
 | Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
-| Disposable PostgreSQL 17 CI migration/constraint workflow | Implemented & verified (`.github/workflows/backend-migrations.yml`, `backend/scripts/verify_ci_migrations.py`) — VF-008.1 |
-| Authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`), `audit_logs`, & `ux_users_single_admin` (`41b22b63caf2`) | **Implemented locally & verified offline (`VF-010`) — Pending live PG 17 CI & Neon application** |
-| Remaining 12 domain tables (`trends`..`api_usage`), subsequent migrations, & production deployment | **Planned (Future Milestones)** |
-| Auth, scheduler, AI worker, quota reservations, publishing, and media cleanup | **Planned (VF-009+)** |
+| Disposable PostgreSQL 17 CI migration, constraint & concurrency workflow + Linux ARM64 runtime CI | Implemented & verified (`.github/workflows/backend-migrations.yml`, `verify_ci_migrations.py`, `verify_ci_auth_concurrency.py`, `verify_ci_arm64_runtime.py`) — `VF-008.1`, `VF-015`, `VF-016A` |
+| Authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`), `audit_logs`, & `ux_users_single_admin` (`41b22b63caf2`) | Implemented, CI-verified on PostgreSQL 17, and applied with zero drift to the Neon development database (`VF-010`–`VF-016B`; 0 admin rows, bootstrap pending) |
+| Authentication, MFA, CSRF, PostgreSQL rate limiting, channel-ownership authz, & admin CLI | Implemented & verified (`backend/app/auth/`, `backend/app/api/routes/auth.py`, `backend/app/cli/auth.py`) — `VF-011`–`VF-016` |
+| Remaining 12 domain tables (`trends`..`api_usage`), scheduler, AI worker, quota reservations, publishing, media cleanup, frontend UI, & production deployment | **Planned (Future Milestones)** |
 
 ## 2. Product Decisions Governing the Schema
 
