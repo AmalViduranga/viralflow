@@ -1,7 +1,12 @@
 """Versioned HTTP authentication & multi-device session endpoints (/api/v1/auth).
 
-Implements VF-012B endpoints matching ``docs/api/authentication-api.md``:
+Implements VF-012B and VF-013B endpoints matching ``docs/api/authentication-api.md``:
 - ``POST   /api/v1/auth/login``
+- ``POST   /api/v1/auth/mfa/enroll``
+- ``POST   /api/v1/auth/mfa/enroll/confirm``
+- ``POST   /api/v1/auth/mfa/verify``
+- ``POST   /api/v1/auth/mfa/recovery``
+- ``POST   /api/v1/auth/mfa/recovery-codes/regenerate``
 - ``POST   /api/v1/auth/logout``
 - ``POST   /api/v1/auth/logout-all``
 - ``POST   /api/v1/auth/password/change``
@@ -11,10 +16,12 @@ Implements VF-012B endpoints matching ``docs/api/authentication-api.md``:
 - ``DELETE /api/v1/auth/sessions/{session_id}``
 
 Production-readiness gate:
-Pending VF-013 MFA runtime guards and VF-014 CSRF/rate-limit dependencies fail
-closed (HTTP 503 ``auth_unavailable``) by default until those milestones are
-implemented. Offline tests may override these explicit FastAPI dependencies via
-``app.dependency_overrides``.
+- VF-013 MFA runtime guards (active TOTP enforcement on authenticated sessions
+  and fresh TOTP reauthentication) are wired directly to ``MfaService``.
+- Pending VF-014 CSRF and progressive rate-limit dependencies remain fail-closed
+  (HTTP 503 ``auth_unavailable``) by default until VF-014 is implemented.
+  Offline tests may override these explicit FastAPI dependencies via
+  ``app.dependency_overrides``.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import logging
 from typing import Annotated, Literal
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -33,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.cookies import (
     AuthCookieConfig,
+    clear_challenge_cookie,
     clear_session_cookie,
     read_challenge_cookie,
     read_session_cookie,
@@ -44,9 +52,13 @@ from app.auth.exceptions import (
     AuthStorageUnavailableError,
     CsrfFailedError,
     InactiveAdministratorError,
+    InvalidChallengeError,
     InvalidCredentialsError,
     InvalidMfaCodeError,
     InvalidSessionError,
+    MfaAlreadyActiveError,
+    MfaConfigurationError,
+    MfaEncryptionError,
     RateLimitedError,
     SessionExpiredError,
     SessionNotFoundError,
@@ -60,6 +72,7 @@ from app.auth.login_service import (
     change_administrator_password,
     get_administrator_profile,
 )
+from app.auth.mfa_service import MfaService
 from app.auth.passwords import PasswordHashingService
 from app.auth.sessions import SessionService, ValidatedSession
 from app.auth.validation import PasswordValidationError
@@ -158,6 +171,86 @@ class PasswordChangeResponse(BaseModel):
     other_sessions_revoked: bool = True
 
 
+class MfaEnrollRequest(BaseModel):
+    """Empty JSON object payload for ``POST /api/v1/auth/mfa/enroll``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class MfaEnrollResponse(BaseModel):
+    """Provisioning payload for local QR rendering and mobile manual entry."""
+
+    otpauth_uri: str
+    manual_entry_key: str
+    issuer: str
+    digits: int
+    period_seconds: int
+
+
+class MfaCodeRequest(BaseModel):
+    """6/8-digit TOTP code payload for ``/mfa/enroll/confirm`` and ``/mfa/verify``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    code: SecretStr = Field(min_length=1, max_length=16)
+
+
+class MfaRecoveryRequest(BaseModel):
+    """Single-use recovery code payload for ``POST /api/v1/auth/mfa/recovery``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    recovery_code: SecretStr = Field(min_length=1, max_length=64)
+
+
+class PromotedSessionSummaryResponse(BaseModel):
+    """Sanitized newly promoted session metadata returned on MFA completion."""
+
+    id: uuid.UUID
+    device_label: str
+    idle_expires_at: datetime
+    absolute_expires_at: datetime
+
+
+class MfaEnrollConfirmResponse(BaseModel):
+    """Response for ``POST /api/v1/auth/mfa/enroll/confirm`` (recovery codes shown once)."""
+
+    status: Literal["authenticated"] = "authenticated"
+    mfa_enabled: bool = True
+    recovery_codes: list[str]
+    session: PromotedSessionSummaryResponse
+
+
+class MfaVerifyResponse(BaseModel):
+    """Response for ``POST /api/v1/auth/mfa/verify``."""
+
+    status: Literal["authenticated"] = "authenticated"
+    session: PromotedSessionSummaryResponse
+
+
+class MfaRecoveryResponse(BaseModel):
+    """Response for ``POST /api/v1/auth/mfa/recovery``."""
+
+    status: Literal["authenticated"] = "authenticated"
+    remaining_recovery_codes: int
+    session: PromotedSessionSummaryResponse
+
+
+class RecoveryCodeRegenerateRequest(BaseModel):
+    """Strong-reauth payload for ``POST /api/v1/auth/mfa/recovery-codes/regenerate``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    current_password: SecretStr = Field(min_length=1, max_length=256)
+    totp_code: SecretStr = Field(min_length=1, max_length=16)
+
+
+class RecoveryCodeRegenerateResponse(BaseModel):
+    """Response for ``POST /api/v1/auth/mfa/recovery-codes/regenerate`` (shown once)."""
+
+    recovery_codes: list[str]
+
+
 # ---------------------------------------------------------------------------
 # Sanitized HTTP error mapping & response header helpers
 # ---------------------------------------------------------------------------
@@ -207,6 +300,18 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
             code="invalid_mfa_code",
             message="Invalid authentication code.",
         ) from None
+    if isinstance(exc, InvalidChallengeError):
+        raise _auth_http_error(
+            status.HTTP_401_UNAUTHORIZED,
+            code="invalid_challenge",
+            message="Authentication challenge is invalid or expired.",
+        ) from None
+    if isinstance(exc, MfaAlreadyActiveError):
+        raise _auth_http_error(
+            status.HTTP_409_CONFLICT,
+            code="mfa_already_active",
+            message="MFA is already active for this administrator.",
+        ) from None
     if isinstance(
         exc,
         (
@@ -240,7 +345,14 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
             message="Too many authentication requests. Try again later.",
             extra_headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from None
-    if isinstance(exc, AuthStorageUnavailableError):
+    if isinstance(
+        exc,
+        (
+            AuthStorageUnavailableError,
+            MfaConfigurationError,
+            MfaEncryptionError,
+        ),
+    ):
         raise _auth_http_error(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             code="auth_unavailable",
@@ -308,6 +420,22 @@ def get_password_hashing_service(request: Request) -> PasswordHashingService:
     return existing
 
 
+def get_mfa_service(request: Request) -> MfaService:
+    """Lazily initialize ``MfaService`` from settings, failing closed (503) if unconfigured."""
+    existing: MfaService | None = getattr(request.app.state, "mfa_service", None)
+    if existing is None:
+        try:
+            existing = MfaService.from_settings(request.app.state.settings)
+        except MfaConfigurationError:
+            raise _auth_http_error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="auth_unavailable",
+                message="Authentication service is temporarily unavailable.",
+            ) from None
+        request.app.state.mfa_service = existing
+    return existing
+
+
 def get_auth_clock() -> Callable[[], datetime | None]:
     """Return clock provider (``None`` uses authoritative wall-clock UTC)."""
     return lambda: None
@@ -334,7 +462,7 @@ def verify_session_csrf(request: Request) -> None:
 
 
 def enforce_login_rate_limit(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 PostgreSQL progressive rate limiting."""
+    """Fail-closed placeholder for VF-014 PostgreSQL progressive login rate limiting."""
     del request
     raise _auth_http_error(
         status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -343,21 +471,23 @@ def enforce_login_rate_limit(request: Request) -> None:
     )
 
 
-def verify_mfa_session_enrolled(
-    db: Session,
-    validated_session: ValidatedSession,
-) -> None:
-    """Fail-closed placeholder for VF-013 mandatory active-MFA session guard.
-
-    Production requests fail closed (503) until VF-013 enables TOTP runtime
-    enforcement. Tests overriding this seam may delegate to
-    ``check_active_totp_enrolled()`` to exercise the real database check.
-    """
-    del db, validated_session
+def enforce_mfa_rate_limit(request: Request) -> None:
+    """Fail-closed placeholder for VF-014 PostgreSQL ``mfa_verify`` rate limiting."""
+    del request
     raise _auth_http_error(
         status.HTTP_503_SERVICE_UNAVAILABLE,
         code="auth_unavailable",
-        message="Mandatory MFA session enforcement is not yet configured.",
+        message="MFA rate limiting is not yet configured.",
+    )
+
+
+def enforce_recovery_rate_limit(request: Request) -> None:
+    """Fail-closed placeholder for VF-014 PostgreSQL ``recovery_verify`` rate limiting."""
+    del request
+    raise _auth_http_error(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        code="auth_unavailable",
+        message="Recovery code rate limiting is not yet configured.",
     )
 
 
@@ -391,28 +521,15 @@ def check_active_totp_enrolled(
 
 
 def get_mfa_session_guard() -> Callable[[Session, ValidatedSession], None]:
-    """Return the active MFA session guard (fail-closed by default until VF-013)."""
-    return verify_mfa_session_enrolled
+    """Return the active-MFA database session guard wired in VF-013B."""
+    return check_active_totp_enrolled
 
 
-def _fail_closed_reauth_totp(
-    db: Session,
-    user_id: uuid.UUID,
-    totp_code: str,
-    current_time: datetime,
-) -> None:
-    """Fail-closed placeholder for VF-013 fresh TOTP reauthentication."""
-    del db, user_id, totp_code, current_time
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="MFA reauthentication is not yet configured.",
-    )
-
-
-def get_reauth_totp_verifier() -> TotpReauthVerifier:
-    """Return the fresh TOTP reauth verifier (fail-closed by default until VF-013)."""
-    return _fail_closed_reauth_totp
+def get_reauth_totp_verifier(
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+) -> TotpReauthVerifier:
+    """Return the real fresh-TOTP reauthentication verifier wired in VF-013B."""
+    return mfa_service.as_reauth_totp_verifier()
 
 
 def _extract_client_ip(request: Request) -> str | None:
@@ -798,14 +915,6 @@ def post_password_change(
     """Change password atomically, rotating current session and revoking all others."""
     _apply_no_store_headers(response)
 
-    # Fail fast before Argon2id work when default fail-closed VF-013 TOTP verifier is active.
-    if totp_verifier is _fail_closed_reauth_totp:
-        raise _auth_http_error(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="auth_unavailable",
-            message="MFA reauthentication is not yet configured.",
-        )
-
     try:
         result = change_administrator_password(
             db,
@@ -840,4 +949,273 @@ def post_password_change(
     return PasswordChangeResponse(
         status="password_changed",
         other_sessions_revoked=result.other_sessions_revoked,
+    )
+
+
+# ---------------------------------------------------------------------------
+# VF-013B MFA Enrollment, Verification & Recovery Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/mfa/enroll",
+    response_model=MfaEnrollResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Provision pending Google Authenticator TOTP secret bound to mfa_enroll challenge",
+)
+def post_mfa_enroll(
+    request: Request,
+    response: Response,
+    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+    payload: Annotated[MfaEnrollRequest | None, Body()] = None,
+) -> MfaEnrollResponse:
+    """Provision encrypted pending TOTP secret and local QR otpauth:// URI."""
+    del payload
+    _apply_no_store_headers(response)
+    raw_challenge = read_challenge_cookie(request, cookie_config)
+
+    try:
+        provisioning = mfa_service.start_enrollment(
+            db,
+            raw_challenge_token=raw_challenge,
+            now=clock(),
+        )
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+    _commit_or_fail_closed(db)
+    return MfaEnrollResponse(
+        otpauth_uri=provisioning.otpauth_uri,
+        manual_entry_key=provisioning.manual_entry_key,
+        issuer=provisioning.issuer,
+        digits=provisioning.digits,
+        period_seconds=provisioning.period_seconds,
+    )
+
+
+@router.post(
+    "/mfa/enroll/confirm",
+    response_model=MfaEnrollConfirmResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm TOTP enrollment, return recovery codes once, and issue full session",
+)
+def post_mfa_enroll_confirm(
+    payload: MfaCodeRequest,
+    request: Request,
+    response: Response,
+    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> MfaEnrollConfirmResponse:
+    """Atomically activate TOTP, store recovery digests, consume challenge, and promote session."""
+    _apply_no_store_headers(response)
+    raw_challenge = read_challenge_cookie(request, cookie_config)
+
+    try:
+        confirmed = mfa_service.confirm_enrollment(
+            db,
+            raw_challenge_token=raw_challenge,
+            totp_code=payload.code.get_secret_value(),
+            session_service=session_service,
+            user_agent=request.headers.get("User-Agent"),
+            client_ip=_extract_client_ip(request),
+            now=clock(),
+        )
+    except InvalidMfaCodeError as exc:
+        # Persist ONLY incremented attempt_count and sanitized auth.mfa_failed audit.
+        _commit_or_fail_closed(db)
+        _raise_for_auth_exception(exc)
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+    # Commit transaction BEFORE clearing challenge cookie and issuing session cookie.
+    _commit_or_fail_closed(db)
+    clear_challenge_cookie(response, cookie_config)
+    set_session_cookie(
+        response,
+        confirmed.created_session.raw_session_token,
+        cookie_config,
+    )
+    summary = confirmed.created_session.session
+    return MfaEnrollConfirmResponse(
+        status="authenticated",
+        mfa_enabled=confirmed.mfa_enabled,
+        recovery_codes=list(confirmed.recovery_codes),
+        session=PromotedSessionSummaryResponse(
+            id=summary.id,
+            device_label=summary.device_label,
+            idle_expires_at=summary.idle_expires_at,
+            absolute_expires_at=summary.absolute_expires_at,
+        ),
+    )
+
+
+@router.post(
+    "/mfa/verify",
+    response_model=MfaVerifyResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify TOTP code against mfa_verify challenge and promote to full session",
+)
+def post_mfa_verify(
+    payload: MfaCodeRequest,
+    request: Request,
+    response: Response,
+    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> MfaVerifyResponse:
+    """Verify TOTP with replay prevention, consume challenge, and issue session cookie."""
+    _apply_no_store_headers(response)
+    raw_challenge = read_challenge_cookie(request, cookie_config)
+
+    try:
+        verified = mfa_service.verify_totp_challenge(
+            db,
+            raw_challenge_token=raw_challenge,
+            totp_code=payload.code.get_secret_value(),
+            session_service=session_service,
+            user_agent=request.headers.get("User-Agent"),
+            client_ip=_extract_client_ip(request),
+            now=clock(),
+        )
+    except InvalidMfaCodeError as exc:
+        _commit_or_fail_closed(db)
+        _raise_for_auth_exception(exc)
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+    _commit_or_fail_closed(db)
+    clear_challenge_cookie(response, cookie_config)
+    set_session_cookie(
+        response,
+        verified.created_session.raw_session_token,
+        cookie_config,
+    )
+    summary = verified.created_session.session
+    return MfaVerifyResponse(
+        status="authenticated",
+        session=PromotedSessionSummaryResponse(
+            id=summary.id,
+            device_label=summary.device_label,
+            idle_expires_at=summary.idle_expires_at,
+            absolute_expires_at=summary.absolute_expires_at,
+        ),
+    )
+
+
+@router.post(
+    "/mfa/recovery",
+    response_model=MfaRecoveryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Redeem a single-use recovery code and promote to full session",
+)
+def post_mfa_recovery(
+    payload: MfaRecoveryRequest,
+    request: Request,
+    response: Response,
+    _rate_limit: Annotated[None, Depends(enforce_recovery_rate_limit)],
+    _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> MfaRecoveryResponse:
+    """Atomically redeem one recovery code, consume challenge, and issue session cookie."""
+    _apply_no_store_headers(response)
+    raw_challenge = read_challenge_cookie(request, cookie_config)
+
+    try:
+        redeemed = mfa_service.verify_recovery_code_challenge(
+            db,
+            raw_challenge_token=raw_challenge,
+            recovery_code=payload.recovery_code.get_secret_value(),
+            session_service=session_service,
+            user_agent=request.headers.get("User-Agent"),
+            client_ip=_extract_client_ip(request),
+            now=clock(),
+        )
+    except InvalidMfaCodeError as exc:
+        _commit_or_fail_closed(db)
+        _raise_for_auth_exception(exc)
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+    _commit_or_fail_closed(db)
+    clear_challenge_cookie(response, cookie_config)
+    set_session_cookie(
+        response,
+        redeemed.created_session.raw_session_token,
+        cookie_config,
+    )
+    summary = redeemed.created_session.session
+    return MfaRecoveryResponse(
+        status="authenticated",
+        remaining_recovery_codes=redeemed.remaining_recovery_codes,
+        session=PromotedSessionSummaryResponse(
+            id=summary.id,
+            device_label=summary.device_label,
+            idle_expires_at=summary.idle_expires_at,
+            absolute_expires_at=summary.absolute_expires_at,
+        ),
+    )
+
+
+@router.post(
+    "/mfa/recovery-codes/regenerate",
+    response_model=RecoveryCodeRegenerateResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Replace single-use recovery codes after strong reauthentication",
+)
+def post_mfa_recovery_codes_regenerate(
+    payload: RecoveryCodeRegenerateRequest,
+    response: Response,
+    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
+    validated: Annotated[
+        ValidatedSession, Depends(require_authenticated_admin_non_extending)
+    ],
+    db: Annotated[Session, Depends(get_auth_db)],
+    mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
+    password_hasher: Annotated[
+        PasswordHashingService, Depends(get_password_hashing_service)
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> RecoveryCodeRegenerateResponse:
+    """Require full session + current password + fresh TOTP to replace recovery codes."""
+    _apply_no_store_headers(response)
+
+    try:
+        regenerated = mfa_service.regenerate_recovery_codes(
+            db,
+            user_id=validated.user_id,
+            current_password=payload.current_password.get_secret_value(),
+            totp_code=payload.totp_code.get_secret_value(),
+            password_hasher=password_hasher,
+            now=clock(),
+        )
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+    _commit_or_fail_closed(db)
+    return RecoveryCodeRegenerateResponse(
+        recovery_codes=list(regenerated.recovery_codes),
     )

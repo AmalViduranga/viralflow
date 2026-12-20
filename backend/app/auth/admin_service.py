@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import uuid
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth.exceptions import MfaConfigurationError
+from app.auth.mfa_crypto import TotpSecretEncryptor
+from app.auth.mfa_service import (
+    AUDIT_ACTION_MFA_RESET_CLI,
+    AUDIT_ACTION_TOTP_KEY_ROTATED,
+)
 from app.auth.passwords import PasswordHashingService
+from app.auth.sessions import SessionService
 from app.auth.validation import normalize_and_validate_email, validate_password
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge
+from app.models.auth_recovery_code import AuthRecoveryCode
 from app.models.auth_session import AuthSession, AuthSessionRevokeReason
 from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
 from app.models.user import User
 
 AUDIT_ACTION_ADMIN_BOOTSTRAPPED = "admin.bootstrapped"
 AUDIT_ACTION_PASSWORD_RESET_CLI = "auth.password_reset_cli"
+AUDIT_ACTION_SESSIONS_REVOKED_CLI = "auth.sessions_revoked_cli"
 _SINGLE_ADMIN_CONSTRAINTS: frozenset[str] = frozenset(
     {"ux_users_single_admin", "ux_users_email_lower"}
 )
@@ -47,6 +57,39 @@ class BootstrapAdminResult:
 @dataclass(frozen=True, slots=True)
 class PasswordResetResult:
     """Sanitized summary returned after a CLI administrator password reset."""
+
+    user_id: uuid.UUID
+    email: str
+    revoked_sessions_count: int
+    revoked_challenges_count: int
+    disabled_pending_totp_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdminMfaResetResult:
+    """Sanitized summary returned after a CLI emergency MFA reset."""
+
+    user_id: uuid.UUID
+    email: str
+    disabled_totp_count: int
+    revoked_recovery_codes_count: int
+    revoked_sessions_count: int
+    revoked_challenges_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdminTotpKeyRotationResult:
+    """Sanitized summary returned after CLI TOTP encryption key rotation."""
+
+    user_id: uuid.UUID
+    email: str
+    target_key_version: str
+    rotated_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdminSessionRevokeAllResult:
+    """Sanitized summary returned after CLI global session revocation."""
 
     user_id: uuid.UUID
     email: str
@@ -271,4 +314,248 @@ def reset_admin_password(
         revoked_sessions_count=revoked_sessions_count,
         revoked_challenges_count=revoked_challenges_count,
         disabled_pending_totp_count=disabled_pending_totp_count,
+    )
+
+
+def reset_admin_mfa(
+    session: Session,
+    *,
+    session_service: SessionService | None = None,
+    now: datetime | None = None,
+) -> AdminMfaResetResult:
+    """Atomically reset administrator MFA via CLI emergency recovery.
+
+    Intentionally does NOT require TOTP encryption keys or recovery peppers so
+    recovery succeeds even when encryption keys are lost or compromised.
+    """
+    resolved_sessions = session_service or SessionService()
+    current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+
+    try:
+        admin = session.execute(
+            select(User)
+            .order_by(User.created_at.asc(), User.id.asc())
+            .with_for_update()
+            .limit(1)
+        ).scalar_one_or_none()
+        if admin is None:
+            session.rollback()
+            raise AdminNotFoundError(
+                "No administrator account exists. Run 'bootstrap-admin' first."
+            )
+
+        disabled_result = session.execute(
+            update(AuthTotpCredential)
+            .where(
+                AuthTotpCredential.user_id == admin.id,
+                AuthTotpCredential.status.in_(
+                    (
+                        TotpCredentialStatus.ACTIVE.value,
+                        TotpCredentialStatus.PENDING.value,
+                    )
+                ),
+            )
+            .values(
+                status=TotpCredentialStatus.DISABLED.value,
+                disabled_at=current_time,
+                enrollment_challenge_id=None,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        disabled_totp_count = max(int(disabled_result.rowcount or 0), 0)
+
+        revoked_codes_result = session.execute(
+            update(AuthRecoveryCode)
+            .where(
+                AuthRecoveryCode.user_id == admin.id,
+                AuthRecoveryCode.used_at.is_(None),
+                AuthRecoveryCode.revoked_at.is_(None),
+            )
+            .values(revoked_at=current_time)
+            .execution_options(synchronize_session=False)
+        )
+        revoked_recovery_codes_count = max(
+            int(revoked_codes_result.rowcount or 0), 0
+        )
+
+        revoked_all = resolved_sessions.revoke_all_sessions(
+            session,
+            user_id=admin.id,
+            reason=AuthSessionRevokeReason.MFA_RECOVERY,
+            invalidate_challenges=True,
+            record_audit=False,
+            now=current_time,
+        )
+
+        session.add(
+            AuditLog(
+                id=uuid.uuid4(),
+                actor_id=admin.id,
+                channel_id=None,
+                action=AUDIT_ACTION_MFA_RESET_CLI,
+                entity_type="user",
+                entity_id=admin.id,
+                details={
+                    "method": "cli",
+                    "disabled_totp_count": disabled_totp_count,
+                    "revoked_recovery_codes_count": revoked_recovery_codes_count,
+                    "revoked_sessions_count": revoked_all.revoked_sessions_count,
+                    "revoked_challenges_count": revoked_all.revoked_challenges_count,
+                },
+                created_at=current_time,
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return AdminMfaResetResult(
+        user_id=admin.id,
+        email=admin.email,
+        disabled_totp_count=disabled_totp_count,
+        revoked_recovery_codes_count=revoked_recovery_codes_count,
+        revoked_sessions_count=revoked_all.revoked_sessions_count,
+        revoked_challenges_count=revoked_all.revoked_challenges_count,
+    )
+
+
+def rotate_admin_totp_keys(
+    session: Session,
+    *,
+    encryptor: TotpSecretEncryptor,
+    target_key_version: str | None = None,
+    now: datetime | None = None,
+) -> AdminTotpKeyRotationResult:
+    """Atomically re-encrypt active/pending TOTP secrets under ``target_key_version``."""
+    chosen_version = (
+        encryptor.active_key_version
+        if target_key_version is None
+        else target_key_version.strip()
+    )
+    if chosen_version not in encryptor.available_key_versions:
+        raise MfaConfigurationError(
+            f"Target TOTP key version '{chosen_version}' is not configured in keyring."
+        )
+    current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+
+    try:
+        admin = session.execute(
+            select(User)
+            .order_by(User.created_at.asc(), User.id.asc())
+            .with_for_update()
+            .limit(1)
+        ).scalar_one_or_none()
+        if admin is None:
+            session.rollback()
+            raise AdminNotFoundError(
+                "No administrator account exists. Run 'bootstrap-admin' first."
+            )
+
+        credentials = (
+            session.execute(
+                select(AuthTotpCredential)
+                .where(
+                    AuthTotpCredential.user_id == admin.id,
+                    AuthTotpCredential.status.in_(
+                        (
+                            TotpCredentialStatus.ACTIVE.value,
+                            TotpCredentialStatus.PENDING.value,
+                        )
+                    ),
+                    AuthTotpCredential.key_version != chosen_version,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            .scalars()
+            .all()
+        )
+
+        rotated_count = 0
+        for cred in credentials:
+            reencrypted = encryptor.reencrypt_secret(
+                cred.secret_ciphertext,
+                user_id=cred.user_id,
+                current_key_version=cred.key_version,
+                target_key_version=chosen_version,
+            )
+            cred.secret_ciphertext = reencrypted.ciphertext
+            cred.key_version = reencrypted.key_version
+            cred.updated_at = current_time
+            rotated_count += 1
+
+        if rotated_count > 0:
+            session.add(
+                AuditLog(
+                    id=uuid.uuid4(),
+                    actor_id=admin.id,
+                    channel_id=None,
+                    action=AUDIT_ACTION_TOTP_KEY_ROTATED,
+                    entity_type="auth_totp_credential",
+                    entity_id=admin.id,
+                    details={
+                        "method": "cli",
+                        "target_key_version": chosen_version,
+                        "rotated_count": rotated_count,
+                    },
+                    created_at=current_time,
+                )
+            )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return AdminTotpKeyRotationResult(
+        user_id=admin.id,
+        email=admin.email,
+        target_key_version=chosen_version,
+        rotated_count=rotated_count,
+    )
+
+
+def revoke_all_admin_sessions(
+    session: Session,
+    *,
+    session_service: SessionService | None = None,
+    now: datetime | None = None,
+) -> AdminSessionRevokeAllResult:
+    """Atomically revoke all active sessions and open MFA challenges via CLI."""
+    resolved_sessions = session_service or SessionService()
+    current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+
+    try:
+        admin = session.execute(
+            select(User)
+            .order_by(User.created_at.asc(), User.id.asc())
+            .with_for_update()
+            .limit(1)
+        ).scalar_one_or_none()
+        if admin is None:
+            session.rollback()
+            raise AdminNotFoundError(
+                "No administrator account exists. Run 'bootstrap-admin' first."
+            )
+
+        revoked_all = resolved_sessions.revoke_all_sessions(
+            session,
+            user_id=admin.id,
+            reason=AuthSessionRevokeReason.ADMIN_REVOKE_ALL,
+            invalidate_challenges=True,
+            audit_action=AUDIT_ACTION_SESSIONS_REVOKED_CLI,
+            now=current_time,
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return AdminSessionRevokeAllResult(
+        user_id=admin.id,
+        email=admin.email,
+        revoked_sessions_count=revoked_all.revoked_sessions_count,
+        revoked_challenges_count=revoked_all.revoked_challenges_count,
+        disabled_pending_totp_count=revoked_all.disabled_pending_totp_count,
     )

@@ -463,14 +463,14 @@ def test_fail_closed_defaults_block_login_and_authenticated_routes_without_overr
     assert resp_no_cookie.json()["detail"]["code"] == "unauthenticated"
     _assert_no_store_headers(resp_no_cookie)
 
-    # Valid session cookie on GET /me and GET /session fails closed (503) due to pending VF-013 MFA guard.
+    # Valid session cookie on GET /me, /session, /sessions now uses the real VF-013B
+    # active-TOTP guard: succeeds (200) when TOTP is active, fails (401) if disabled.
     for path in ("/api/v1/auth/me", "/api/v1/auth/session", "/api/v1/auth/sessions"):
         resp = _send(client, "GET", path, session_token=raw_token)
-        assert resp.status_code == 503
-        assert resp.json()["detail"]["code"] == "auth_unavailable"
+        assert resp.status_code == 200
         _assert_no_store_headers(resp)
 
-    # State-changing session endpoints fail closed (503) due to pending VF-014 CSRF guard.
+    # State-changing session and MFA endpoints remain fail-closed (503) due to pending VF-014 gates.
     for method, path, body in (
         ("POST", "/api/v1/auth/logout", None),
         ("POST", "/api/v1/auth/logout-all", None),
@@ -484,12 +484,38 @@ def test_fail_closed_defaults_block_login_and_authenticated_routes_without_overr
                 "totp_code": _SYNTHETIC_TOTP_CODE,
             },
         ),
+        ("POST", "/api/v1/auth/mfa/enroll", {}),
+        ("POST", "/api/v1/auth/mfa/enroll/confirm", {"code": _SYNTHETIC_TOTP_CODE}),
+        ("POST", "/api/v1/auth/mfa/verify", {"code": _SYNTHETIC_TOTP_CODE}),
+        (
+            "POST",
+            "/api/v1/auth/mfa/recovery",
+            {"recovery_code": "AAAA-BBBB-CCCC-DDDD"},
+        ),
+        (
+            "POST",
+            "/api/v1/auth/mfa/recovery-codes/regenerate",
+            {
+                "current_password": _SYNTHETIC_PASSWORD,
+                "totp_code": _SYNTHETIC_TOTP_CODE,
+            },
+        ),
     ):
         resp = _send(client, method, path, json=body, session_token=raw_token)
         assert resp.status_code == 503
         assert resp.json()["detail"]["code"] == "auth_unavailable"
         assert "set-cookie" not in resp.headers
         _assert_no_store_headers(resp)
+
+    # Disabling active TOTP causes GET /me to reject with 401 via real VF-013B guard (no overrides).
+    totp = db.execute(select(AuthTotpCredential)).scalar_one()
+    totp.status = TotpCredentialStatus.DISABLED.value
+    totp.disabled_at = _BASE_NOW
+    db.commit()
+    denied = _send(client, "GET", "/api/v1/auth/me", session_token=raw_token)
+    assert denied.status_code == 401
+    assert denied.json()["detail"]["code"] == "unauthenticated"
+    _assert_no_store_headers(denied)
 
 
 def test_password_change_fails_closed_when_only_reauth_totp_is_not_overridden(

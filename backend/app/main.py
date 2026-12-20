@@ -53,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.session_service = SessionService.from_settings(resolved_settings)
     application.state.password_hashing_service = None
+    application.state.mfa_service = None
 
     @application.exception_handler(RequestValidationError)
     async def _sanitized_validation_error_handler(
