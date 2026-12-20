@@ -92,3 +92,33 @@ jobs:
           VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
           VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
         run: python scripts/verify_ci_auth_concurrency.py
+
+  verify-linux-arm64-runtime:
+    name: Verify Linux ARM64 Runtime & Offline Tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pinned backend dependencies and check consistency
+        working-directory: backend
+        run: |
+          python -m pip install --no-cache-dir -r requirements-dev.txt
+          python -m pip check
+
+      - name: Verify Linux ARM64 architecture and runtime compatibility
+        working-directory: backend
+        run: python scripts/verify_ci_arm64_runtime.py
+
+      - name: Run offline backend test suite on Linux ARM64
+        working-directory: backend
+        run: python -W error -m pytest -v

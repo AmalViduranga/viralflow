@@ -120,6 +120,7 @@ backend/
 │           └── health.py     # GET /health liveness and GET /ready database readiness routes
 ├── scripts/
 │   ├── __init__.py
+│   ├── verify_ci_arm64_runtime.py  # GitHub Actions ubuntu-24.04-arm Linux ARM64 runtime compatibility verifier (outside pytest)
 │   ├── verify_ci_auth_concurrency.py  # Isolated GitHub Actions PostgreSQL 17 auth integration & concurrency verifier (outside pytest)
 │   └── verify_ci_migrations.py  # Isolated GitHub Actions PostgreSQL 17 migration verifier (outside pytest)
 ├── tests/
@@ -131,6 +132,7 @@ backend/
 │   ├── test_auth_sessions.py # Offline multi-device session lifecycle, throttling, rotation, and cleanup tests
 │   ├── test_auth_tokens_and_cookies.py  # Offline opaque token, session config, and cookie helper tests
 │   ├── test_auth_validation.py  # Offline password policy and email normalization/validation tests
+│   ├── test_ci_arm64_runtime_verifier.py  # Offline unit & CI workflow contract tests for VF-016A ARM64 verifier
 │   ├── test_ci_auth_concurrency_verifier.py  # Offline safeguard & CI contract tests for VF-015 verifier
 │   ├── test_ci_migration_verifier.py  # Offline safeguard and target-guard tests for CI verifier
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
@@ -157,7 +159,7 @@ backend/
 
 - **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
 - **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
-- **ARM64 Verification Status:** Pending — Linux ARM64 dependency resolution and runtime execution have not yet been tested on an ARM64 host or container (prebuilt `aarch64` wheels exist on PyPI for `SQLAlchemy==2.1.10`, `psycopg-binary==3.3.10`, `argon2-cffi-bindings==26.2.0` (`cp310-abi3`), `cryptography==51.0.1` (`cp311-abi3`), and `cffi==2.1.1` (`cp313`), alongside pure-Python `argon2-cffi==25.1.0`; actual ARM64 testing and Argon2id latency benchmarking remain pending)
+- **ARM64 Verification Status:** CI job configured (`verify-linux-arm64-runtime` on GitHub-hosted `ubuntu-24.04-arm` in `.github/workflows/backend-migrations.yml` using `scripts/verify_ci_arm64_runtime.py`) — **pending live GitHub Actions `ubuntu-24.04-arm` run after push** (prebuilt `aarch64` wheels exist on PyPI for `SQLAlchemy==2.1.10`, `psycopg-binary==3.3.10`, `argon2-cffi-bindings==26.2.0` (`cp310-abi3`), `cryptography==51.0.1` (`cp311-abi3`), and `cffi==2.1.1` (`cp313`), alongside pure-Python `argon2-cffi==25.1.0`)
 - **Direct Runtime Dependencies (`requirements.txt`):** `alembic==1.20.1`, `argon2-cffi==25.1.0`, `cryptography==51.0.1`, `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
 - **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
 
@@ -438,8 +440,8 @@ ViralFlow's session infrastructure (`app/auth/tokens.py`, `app/auth/cookies.py`,
 
 ### Authentication Implementation Status
 
-- **Implemented (`VF-010`–`VF-015`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, interactive CLI (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`), opaque token utilities, RFC 6265bis cookie helpers, multi-device `SessionService`, AES-256-GCM TOTP secret encryption, Google Authenticator RFC 6238 TOTP with replay prevention, single-use recovery codes, all 14 `/api/v1/auth` endpoints (`GET /csrf`, `/login`, `/mfa/*`, `/me`, `/session`, `/sessions`, `DELETE /sessions/{id}`, `/logout`, `/logout-all`, `/password/change`), pre-auth & session-bound CSRF protection, strict CORS allowlist, `Origin`/`Sec-Fetch-Site` enforcement, `TRUSTED_PROXIES` IP handling, PostgreSQL progressive rate limiting (`auth_rate_limits`, with monotonic lock-skew timestamp clamping), reusable DB-scoped channel-ownership authorization dependencies, and the fail-closed GitHub Actions PostgreSQL 17 auth integration & multi-connection concurrency verifier (`backend/scripts/verify_ci_auth_concurrency.py`, wired into `.github/workflows/backend-migrations.yml` — live PostgreSQL 17 execution verified in GitHub Actions upon push).
-- **Pending (`VF-016`):** Owner-authorized Neon development migration application, final documentation sync, and operator runbooks (`VF-016`).
+- **Implemented (`VF-010`–`VF-016A`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, interactive CLI (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`), opaque token utilities, RFC 6265bis cookie helpers, multi-device `SessionService`, AES-256-GCM TOTP secret encryption, Google Authenticator RFC 6238 TOTP with replay prevention, single-use recovery codes, all 14 `/api/v1/auth` endpoints (`GET /csrf`, `/login`, `/mfa/*`, `/me`, `/session`, `/sessions`, `DELETE /sessions/{id}`, `/logout`, `/logout-all`, `/password/change`), pre-auth & session-bound CSRF protection, strict CORS allowlist, `Origin`/`Sec-Fetch-Site` enforcement, `TRUSTED_PROXIES` IP handling, PostgreSQL progressive rate limiting (`auth_rate_limits`, with monotonic lock-skew timestamp clamping), reusable DB-scoped channel-ownership authorization dependencies, PostgreSQL 17 CI integration & concurrency verification (`backend/scripts/verify_ci_auth_concurrency.py`, verified green on CI run `50604337122`), Linux ARM64 CI workflow job (`verify-linux-arm64-runtime` on `ubuntu-24.04-arm`, pending live CI run), and the [Authentication Operations Runbook](../docs/deployment/authentication-operations.md).
+- **Pending (`VF-016B`):** Live `ubuntu-24.04-arm` CI confirmation and owner-authorized Neon development migration application (`41b22b63caf2`) + live `/health`/`/ready`/`alembic check` verification.
 
 ## Logging Configuration
 

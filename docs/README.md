@@ -2,7 +2,7 @@
 
 Central technical documentation for ViralFlow architecture, APIs, deployment procedures, development workflows, and engineering decisions.
 
-> **Status:** Milestone 01 (Database Foundation: VF-007 architecture, VF-008 four core ORM models, VF-008.1 initial Alembic revision `c6706b1eb6ae`) is implemented, verified on PostgreSQL 17 CI, and applied to the development database. Milestone 02 authentication architecture, API contract, STRIDE threat model, and ADR-0002 (VF-009 / VF-009.1) are **designed and in review**; VF-010 authentication/audit ORM models and additive Alembic revision `41b22b63caf2` are **implemented locally and verified offline only** (**not yet verified on live PostgreSQL 17 CI and not yet applied to Neon**). Authentication runtime services, endpoints, and CLI commands (`VF-011`–`VF-014`) are not yet implemented.
+> **Status:** Milestone 01 (Database Foundation: `VF-007` architecture, `VF-008` four core ORM models, `VF-008.1` initial Alembic revision `c6706b1eb6ae`) is implemented, verified on PostgreSQL 17 CI, and applied to the Neon development database. Milestone 02 authentication design (`VF-009`), authentication/audit ORM models & additive Alembic revision `41b22b63caf2` (`VF-010`), Argon2id hashing & CLI bootstrap/reset (`VF-011`), multi-device sessions & `/api/v1/auth` routes (`VF-012`), TOTP MFA, AES-256-GCM encryption & CLI recovery (`VF-013`), CSRF/CORS/Origin/proxy protection, PostgreSQL progressive rate limiting & channel-ownership authorization (`VF-014`), PostgreSQL 17 CI concurrency verification (`VF-015`), and Linux ARM64 CI workflow + operational runbooks (`VF-016A`) are implemented on `feature/authentication-access-control`. Live `ubuntu-24.04-arm` CI execution and owner-authorized Neon development migration application (`41b22b63caf2`, `VF-016B`) remain pending.
 
 ## Directory Layout
 
@@ -14,6 +14,7 @@ Central technical documentation for ViralFlow architecture, APIs, deployment pro
 - `api/` — Backend REST API contracts, authentication flows, error conventions, and webhook/integration notes.
   - [Authentication API Contract](api/authentication-api.md) — Proposed `/api/v1/auth/*` REST API specification, cookie/CSRF rules, standardized error envelopes, and server-side CLI-only administration commands (VF-009).
 - `deployment/` — EC2 setup guides, Docker/Caddy runbooks, monitoring procedures, and backup/recovery documentation.
+  - [Authentication Operations Runbook](deployment/authentication-operations.md) — Environment configuration, secret generation/storage, CLI admin bootstrap, MFA enrollment & emergency recovery, TOTP key rotation, global session revocation, Neon migration prep/recovery, and EC2 ARM64 resource guidance (`VF-016A`).
 - `development/` — Local environment setup, coding conventions, testing practices, and contribution workflows.
 - `decisions/` — Architecture Decision Records (ADRs) documenting key technology, security, and cost trade-offs.
   - [ADR-0001: Database Architecture](decisions/0001-database-architecture.md) — PostgreSQL relational architecture, job queue, channel isolation, cost controls, and trade-offs.
