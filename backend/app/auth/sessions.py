@@ -1133,6 +1133,7 @@ class SessionService:
         reason: AuthSessionRevokeReason = AuthSessionRevokeReason.LOGOUT_ALL,
         invalidate_challenges: bool = True,
         audit_action: str = AUDIT_ACTION_LOGOUT_ALL,
+        record_audit: bool = True,
         now: datetime | None = None,
     ) -> RevokeAllSessionsResult:
         """Revoke all active administrator sessions and invalidate open challenges.
@@ -1179,23 +1180,24 @@ class SessionService:
                     current_time=current_time,
                 )
 
-            db.add(
-                AuditLog(
-                    id=uuid.uuid4(),
-                    actor_id=locked_user_id,
-                    channel_id=None,
-                    action=audit_action,
-                    entity_type="user",
-                    entity_id=locked_user_id,
-                    details={
-                        "reason": reason.value,
-                        "revoked_sessions_count": revoked_sessions_count,
-                        "revoked_challenges_count": revoked_challenges_count,
-                        "disabled_pending_totp_count": disabled_pending_totp_count,
-                    },
-                    created_at=current_time,
+            if record_audit:
+                db.add(
+                    AuditLog(
+                        id=uuid.uuid4(),
+                        actor_id=locked_user_id,
+                        channel_id=None,
+                        action=audit_action,
+                        entity_type="user",
+                        entity_id=locked_user_id,
+                        details={
+                            "reason": reason.value,
+                            "revoked_sessions_count": revoked_sessions_count,
+                            "revoked_challenges_count": revoked_challenges_count,
+                            "disabled_pending_totp_count": disabled_pending_totp_count,
+                        },
+                        created_at=current_time,
+                    )
                 )
-            )
             db.flush()
         except InactiveAdministratorError:
             raise

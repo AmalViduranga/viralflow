@@ -85,6 +85,34 @@ class InvalidMfaCodeError(AuthenticationError):
     default_message = "Invalid authentication code."
 
 
+class InvalidChallengeError(AuthenticationError):
+    """Raised when an MFA challenge is missing, expired, consumed, revoked, or locked."""
+
+    code = "invalid_challenge"
+    default_message = "Authentication challenge is invalid or expired."
+
+
+class MfaAlreadyActiveError(AuthenticationError):
+    """Raised when enrollment is attempted while an active TOTP credential exists."""
+
+    code = "mfa_already_active"
+    default_message = "MFA is already active for this administrator."
+
+
+class MfaConfigurationError(AuthenticationError):
+    """Raised fail-closed when required MFA encryption or pepper configuration is missing."""
+
+    code = "auth_unavailable"
+    default_message = "Authentication service is temporarily unavailable."
+
+
+class MfaEncryptionError(AuthenticationError):
+    """Raised when AEAD encryption or decryption of TOTP credentials fails."""
+
+    code = "auth_unavailable"
+    default_message = "Authentication service is temporarily unavailable."
+
+
 class CsrfFailedError(AuthenticationError):
     """Raised when CSRF or origin validation fails."""
 

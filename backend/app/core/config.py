@@ -57,6 +57,9 @@ AUTH_CHALLENGE_MAX_TTL_SECONDS = 900
 AUTH_SESSION_DEFAULT_RETENTION_DAYS = 7
 AUTH_SESSION_MIN_RETENTION_DAYS = 1
 AUTH_SESSION_MAX_RETENTION_DAYS = 90
+AUTH_HASH_PEPPER_MIN_BYTES = 32
+TOTP_DEFAULT_ISSUER = "ViralFlow"
+TOTP_ISSUER_MAX_LENGTH = 64
 
 
 def _get_single_query_param(url: URL, key: str) -> str | None:
@@ -266,6 +269,10 @@ class Settings(BaseSettings):
         le=AUTH_SESSION_MAX_RETENTION_DAYS,
     )
     auth_cookie_secure: bool = Field(default=True)
+    totp_encryption_keys: SecretStr | None = Field(default=None)
+    totp_active_key_version: str | None = Field(default=None)
+    totp_issuer: str = Field(default=TOTP_DEFAULT_ISSUER)
+    auth_hash_pepper: SecretStr | None = Field(default=None)
     gemini_api_key: SecretStr | None = Field(default=None)
 
     @field_validator("app_env", mode="before")
@@ -284,7 +291,13 @@ class Settings(BaseSettings):
             return value.strip().upper()
         return value
 
-    @field_validator("database_url", "gemini_api_key", mode="before")
+    @field_validator(
+        "database_url",
+        "totp_encryption_keys",
+        "auth_hash_pepper",
+        "gemini_api_key",
+        mode="before",
+    )
     @classmethod
     def _blank_secret_to_none(cls, value: object) -> object:
         """Treat blank optional secret strings from .env files as unset."""
@@ -292,6 +305,45 @@ class Settings(BaseSettings):
             return None
         if isinstance(value, SecretStr) and not value.get_secret_value().strip():
             return None
+        return value
+
+    @field_validator("totp_active_key_version", mode="before")
+    @classmethod
+    def _blank_key_version_to_none(cls, value: object) -> object:
+        """Normalize blank TOTP_ACTIVE_KEY_VERSION to None and strip whitespace."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("totp_issuer", mode="after")
+    @classmethod
+    def _validate_totp_issuer(cls, value: str) -> str:
+        """Ensure TOTP_ISSUER is safe for Google Authenticator otpauth:// URIs."""
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > TOTP_ISSUER_MAX_LENGTH:
+            raise ValueError(
+                f"TOTP_ISSUER must be between 1 and {TOTP_ISSUER_MAX_LENGTH} characters."
+            )
+        if ":" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError(
+                "TOTP_ISSUER must contain only printable characters and must not include ':'."
+            )
+        return cleaned
+
+    @field_validator("auth_hash_pepper", mode="after")
+    @classmethod
+    def _validate_auth_hash_pepper(
+        cls, value: SecretStr | None
+    ) -> SecretStr | None:
+        """Enforce >= 256-bit length when AUTH_HASH_PEPPER is provided."""
+        if value is None:
+            return None
+        secret_val = value.get_secret_value()
+        if len(secret_val.encode("utf-8")) < AUTH_HASH_PEPPER_MIN_BYTES:
+            raise ValueError(
+                f"AUTH_HASH_PEPPER must be at least {AUTH_HASH_PEPPER_MIN_BYTES} bytes."
+            )
         return value
 
     @field_validator("database_url", mode="after")
@@ -367,6 +419,32 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AUTH_COOKIE_SECURE=false is permitted only when APP_ENV is 'development' "
                 "for local HTTP development."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_mfa_keyring_settings(self) -> "Settings":
+        """Validate TOTP AEAD encryption keyring and active key version consistency."""
+        from app.auth.mfa_crypto import parse_totp_encryption_keys, validate_key_version
+
+        if self.totp_encryption_keys is None:
+            if self.totp_active_key_version is not None:
+                raise ValueError(
+                    "TOTP_ACTIVE_KEY_VERSION requires TOTP_ENCRYPTION_KEYS to be configured."
+                )
+            return self
+
+        parsed_keys = parse_totp_encryption_keys(
+            self.totp_encryption_keys.get_secret_value()
+        )
+        if self.totp_active_key_version is None:
+            raise ValueError(
+                "TOTP_ACTIVE_KEY_VERSION must be set when TOTP_ENCRYPTION_KEYS is configured."
+            )
+        active_version = validate_key_version(self.totp_active_key_version)
+        if active_version not in parsed_keys:
+            raise ValueError(
+                f"TOTP_ACTIVE_KEY_VERSION '{active_version}' is not present in TOTP_ENCRYPTION_KEYS."
             )
         return self
 
