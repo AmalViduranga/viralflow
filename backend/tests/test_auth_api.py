@@ -470,11 +470,20 @@ def test_fail_closed_defaults_block_login_and_authenticated_routes_without_overr
         assert resp.status_code == 200
         _assert_no_store_headers(resp)
 
-    # State-changing session and MFA endpoints remain fail-closed (503) due to pending VF-014 gates.
+    # Logout / session revocation routes enforce real VF-014A Origin/CSRF checks (403 without headers).
+    for method, path in (
+        ("POST", "/api/v1/auth/logout"),
+        ("POST", "/api/v1/auth/logout-all"),
+        ("DELETE", f"/api/v1/auth/sessions/{sid}"),
+    ):
+        resp = _send(client, method, path, session_token=raw_token)
+        assert resp.status_code == 403
+        assert resp.json()["detail"]["code"] == "origin_not_allowed"
+        assert "set-cookie" not in resp.headers
+        _assert_no_store_headers(resp)
+
+    # Rate-limited credential & MFA endpoints remain fail-closed (503) pending VF-014B.
     for method, path, body in (
-        ("POST", "/api/v1/auth/logout", None),
-        ("POST", "/api/v1/auth/logout-all", None),
-        ("DELETE", f"/api/v1/auth/sessions/{sid}", None),
         (
             "POST",
             "/api/v1/auth/password/change",

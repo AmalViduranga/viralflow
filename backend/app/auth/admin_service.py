@@ -43,7 +43,36 @@ class AdminAlreadyExistsError(AdminLifecycleError):
 
 
 class AdminNotFoundError(AdminLifecycleError):
-    """Raised when CLI password reset is invoked with no administrator account."""
+    """Raised when an administrator CLI operation is invoked with no user account."""
+
+
+class MultipleAdminsFoundError(AdminLifecycleError):
+    """Raised when multiple user rows exist, violating single-admin expectations."""
+
+
+def _lock_single_admin(session: Session) -> User:
+    """Lock and return the sole administrator row, failing safely if 0 or >1 exist."""
+    admins = (
+        session.execute(
+            select(User)
+            .order_by(User.created_at.asc(), User.id.asc())
+            .with_for_update()
+            .limit(2)
+        )
+        .scalars()
+        .all()
+    )
+    if not admins:
+        session.rollback()
+        raise AdminNotFoundError(
+            "No administrator account exists. Run 'bootstrap-admin' first."
+        )
+    if len(admins) > 1:
+        session.rollback()
+        raise MultipleAdminsFoundError(
+            "Multiple user accounts detected; refusing single-administrator CLI operation."
+        )
+    return admins[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,17 +242,7 @@ def reset_admin_password(
     validate_password(new_password)
 
     try:
-        admin = session.execute(
-            select(User)
-            .order_by(User.created_at.asc(), User.id.asc())
-            .with_for_update()
-            .limit(1)
-        ).scalar_one_or_none()
-        if admin is None:
-            session.rollback()
-            raise AdminNotFoundError(
-                "No administrator account exists. Run 'bootstrap-admin' first."
-            )
+        admin = _lock_single_admin(session)
 
         validate_password(new_password, email=admin.email)
         new_hash = password_hasher.hash_password(new_password)
@@ -332,17 +351,7 @@ def reset_admin_mfa(
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
 
     try:
-        admin = session.execute(
-            select(User)
-            .order_by(User.created_at.asc(), User.id.asc())
-            .with_for_update()
-            .limit(1)
-        ).scalar_one_or_none()
-        if admin is None:
-            session.rollback()
-            raise AdminNotFoundError(
-                "No administrator account exists. Run 'bootstrap-admin' first."
-            )
+        admin = _lock_single_admin(session)
 
         disabled_result = session.execute(
             update(AuthTotpCredential)
@@ -441,17 +450,7 @@ def rotate_admin_totp_keys(
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
 
     try:
-        admin = session.execute(
-            select(User)
-            .order_by(User.created_at.asc(), User.id.asc())
-            .with_for_update()
-            .limit(1)
-        ).scalar_one_or_none()
-        if admin is None:
-            session.rollback()
-            raise AdminNotFoundError(
-                "No administrator account exists. Run 'bootstrap-admin' first."
-            )
+        admin = _lock_single_admin(session)
 
         credentials = (
             session.execute(
@@ -527,17 +526,7 @@ def revoke_all_admin_sessions(
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
 
     try:
-        admin = session.execute(
-            select(User)
-            .order_by(User.created_at.asc(), User.id.asc())
-            .with_for_update()
-            .limit(1)
-        ).scalar_one_or_none()
-        if admin is None:
-            session.rollback()
-            raise AdminNotFoundError(
-                "No administrator account exists. Run 'bootstrap-admin' first."
-            )
+        admin = _lock_single_admin(session)
 
         revoked_all = resolved_sessions.revoke_all_sessions(
             session,

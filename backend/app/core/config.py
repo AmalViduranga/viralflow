@@ -58,6 +58,10 @@ AUTH_SESSION_DEFAULT_RETENTION_DAYS = 7
 AUTH_SESSION_MIN_RETENTION_DAYS = 1
 AUTH_SESSION_MAX_RETENTION_DAYS = 90
 AUTH_HASH_PEPPER_MIN_BYTES = 32
+AUTH_CSRF_SECRET_MIN_BYTES = 32
+AUTH_PRE_AUTH_CSRF_DEFAULT_TTL_SECONDS = 3600
+AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS = 300
+AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS = 86400
 TOTP_DEFAULT_ISSUER = "ViralFlow"
 TOTP_ISSUER_MAX_LENGTH = 64
 
@@ -269,6 +273,14 @@ class Settings(BaseSettings):
         le=AUTH_SESSION_MAX_RETENTION_DAYS,
     )
     auth_cookie_secure: bool = Field(default=True)
+    auth_csrf_secret: SecretStr | None = Field(default=None)
+    auth_pre_auth_csrf_ttl_seconds: int = Field(
+        default=AUTH_PRE_AUTH_CSRF_DEFAULT_TTL_SECONDS,
+        ge=AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS,
+        le=AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS,
+    )
+    trusted_origins: str = Field(default="")
+    trusted_proxies: str = Field(default="")
     totp_encryption_keys: SecretStr | None = Field(default=None)
     totp_active_key_version: str | None = Field(default=None)
     totp_issuer: str = Field(default=TOTP_DEFAULT_ISSUER)
@@ -293,6 +305,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "database_url",
+        "auth_csrf_secret",
         "totp_encryption_keys",
         "auth_hash_pepper",
         "gemini_api_key",
@@ -305,6 +318,20 @@ class Settings(BaseSettings):
             return None
         if isinstance(value, SecretStr) and not value.get_secret_value().strip():
             return None
+        return value
+
+    @field_validator("auth_csrf_secret", mode="after")
+    @classmethod
+    def _validate_auth_csrf_secret(
+        cls, value: SecretStr | None
+    ) -> SecretStr | None:
+        """Enforce >= 256-bit length when AUTH_CSRF_SECRET is provided."""
+        if value is None:
+            return None
+        if len(value.get_secret_value().encode("utf-8")) < AUTH_CSRF_SECRET_MIN_BYTES:
+            raise ValueError(
+                f"AUTH_CSRF_SECRET must be at least {AUTH_CSRF_SECRET_MIN_BYTES} bytes."
+            )
         return value
 
     @field_validator("totp_active_key_version", mode="before")
@@ -447,6 +474,42 @@ class Settings(BaseSettings):
                 f"TOTP_ACTIVE_KEY_VERSION '{active_version}' is not present in TOTP_ENCRYPTION_KEYS."
             )
         return self
+
+    @model_validator(mode="after")
+    def _validate_origins_and_proxies(self) -> "Settings":
+        """Validate TRUSTED_ORIGINS (HTTPS-only in production) and TRUSTED_PROXIES."""
+        from app.auth.security import parse_trusted_origins, parse_trusted_proxies
+
+        parse_trusted_origins(
+            self.trusted_origins,
+            require_https=(self.app_env is AppEnvironment.PRODUCTION),
+        )
+        parse_trusted_proxies(self.trusted_proxies)
+        return self
+
+    @property
+    def trusted_origins_list(self) -> tuple[str, ...]:
+        """Return effective normalized trusted origins (safe local defaults in dev only)."""
+        from app.auth.security import DEV_DEFAULT_TRUSTED_ORIGINS, parse_trusted_origins
+
+        parsed = parse_trusted_origins(
+            self.trusted_origins,
+            require_https=(self.app_env is AppEnvironment.PRODUCTION),
+        )
+        if parsed:
+            return parsed
+        if self.app_env is AppEnvironment.DEVELOPMENT:
+            return DEV_DEFAULT_TRUSTED_ORIGINS
+        return ()
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Return parsed trusted reverse-proxy IP/CIDR networks."""
+        from app.auth.security import parse_trusted_proxies
+
+        return parse_trusted_proxies(self.trusted_proxies)
 
     def get_database_url(self) -> URL | None:
         """Return the normalized SQLAlchemy URL object when DATABASE_URL is set."""

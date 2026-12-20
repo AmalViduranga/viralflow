@@ -34,10 +34,13 @@ from app.auth.exceptions import (
     InvalidChallengeError,
     InvalidCredentialsError,
     InvalidMfaCodeError,
+    InvalidSessionError,
     MfaAlreadyActiveError,
     MfaConfigurationError,
     MfaEncryptionError,
     RateLimitedError,
+    SessionExpiredError,
+    SessionRevokedError,
     TokenFormatError,
 )
 from app.auth.mfa_crypto import TotpSecretEncryptor
@@ -75,7 +78,7 @@ from app.core.config import (
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
 from app.models.auth_recovery_code import AuthRecoveryCode
-from app.models.auth_session import AuthSessionRevokeReason
+from app.models.auth_session import AuthSession, AuthSessionRevokeReason
 from app.models.auth_totp_credential import (
     AuthTotpCredential,
     TotpAlgorithm,
@@ -1041,12 +1044,19 @@ class MfaService:
         db: Session,
         *,
         user_id: uuid.UUID,
+        current_session_id: uuid.UUID,
         current_password: str,
         totp_code: str,
         password_hasher: PasswordHashingService,
         now: datetime | None = None,
     ) -> RecoveryCodeRegenerationResult:
-        """Replace unused recovery codes atomically after password + fresh TOTP reauth."""
+        """Replace unused recovery codes atomically after password + fresh TOTP reauth.
+
+        Revalidates current session ownership, revocation, and expiration under
+        a ``SELECT ... FOR UPDATE`` lock inside the transaction after Argon2id
+        password verification so a concurrently revoked or expired session can
+        never regenerate recovery codes or advance TOTP ``last_used_step``.
+        """
         explicit_now = _validate_explicit_now(now)
         try:
             user_row = db.execute(
@@ -1079,12 +1089,29 @@ class MfaService:
                 .where(User.id == user_id)
                 .with_for_update()
             ).one_or_none()
+
+            locked_session = db.execute(
+                select(AuthSession)
+                .where(AuthSession.id == current_session_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
             current_time = _resolve_now(explicit_now)
 
             if locked_user is None or not bool(locked_user[2]):
                 raise InactiveAdministratorError()
             if not constant_time_equals(locked_user[1], verified_hash):
                 raise InvalidCredentialsError()
+
+            if locked_session is None or locked_session.user_id != user_id:
+                raise InvalidSessionError()
+            if locked_session.revoked_at is not None:
+                raise SessionRevokedError()
+            if (
+                current_time >= _as_utc(locked_session.idle_expires_at)
+                or current_time >= _as_utc(locked_session.absolute_expires_at)
+            ):
+                raise SessionExpiredError()
 
             self.verify_reauth_totp(
                 db,
@@ -1121,6 +1148,7 @@ class MfaService:
                     entity_id=user_id,
                     details={
                         "batch_id": str(batch_id),
+                        "session_id": str(current_session_id),
                         "revoked_previous_count": revoked_count,
                         "issued_count": len(plaintext_codes),
                     },
@@ -1132,6 +1160,9 @@ class MfaService:
             InactiveAdministratorError,
             InvalidCredentialsError,
             InvalidMfaCodeError,
+            InvalidSessionError,
+            SessionExpiredError,
+            SessionRevokedError,
             MfaEncryptionError,
             AuthStorageUnavailableError,
         ):

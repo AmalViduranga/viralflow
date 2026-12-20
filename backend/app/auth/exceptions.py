@@ -114,10 +114,24 @@ class MfaEncryptionError(AuthenticationError):
 
 
 class CsrfFailedError(AuthenticationError):
-    """Raised when CSRF or origin validation fails."""
+    """Raised when CSRF token validation fails."""
 
     code = "csrf_failed"
     default_message = "CSRF verification failed."
+
+
+class OriginNotAllowedError(AuthenticationError):
+    """Raised when Origin/Referer or Sec-Fetch-Site fails trusted-origin validation."""
+
+    code = "origin_not_allowed"
+    default_message = "Request origin is not allowed."
+
+
+class CsrfConfigurationError(AuthenticationError):
+    """Raised fail-closed when required CSRF signing secret is not configured."""
+
+    code = "auth_unavailable"
+    default_message = "Authentication service is temporarily unavailable."
 
 
 class RateLimitedError(AuthenticationError):

@@ -26,6 +26,9 @@ from app.core.config import (
     AUTH_CHALLENGE_DEFAULT_TTL_SECONDS,
     AUTH_CHALLENGE_MAX_TTL_SECONDS,
     AUTH_CHALLENGE_MIN_TTL_SECONDS,
+    AUTH_PRE_AUTH_CSRF_DEFAULT_TTL_SECONDS,
+    AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS,
+    AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS,
     AppEnvironment,
     Settings,
 )
@@ -34,10 +37,13 @@ PROD_SESSION_COOKIE_NAME = "__Host-vf_session"
 DEV_SESSION_COOKIE_NAME = "vf_session"
 PROD_CHALLENGE_COOKIE_NAME = "__Host-vf_challenge"
 DEV_CHALLENGE_COOKIE_NAME = "vf_challenge"
+PROD_PRE_AUTH_CSRF_COOKIE_NAME = "__Host-vf_csrf"
+DEV_PRE_AUTH_CSRF_COOKIE_NAME = "vf_csrf"
 
 COOKIE_PATH = "/"
 SESSION_COOKIE_SAMESITE: Literal["lax"] = "lax"
 CHALLENGE_COOKIE_SAMESITE: Literal["strict"] = "strict"
+PRE_AUTH_CSRF_COOKIE_SAMESITE: Literal["lax"] = "lax"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +52,7 @@ class AuthCookieConfig:
 
     secure: bool = True
     challenge_max_age_seconds: int = AUTH_CHALLENGE_DEFAULT_TTL_SECONDS
+    pre_auth_csrf_max_age_seconds: int = AUTH_PRE_AUTH_CSRF_DEFAULT_TTL_SECONDS
     app_env: AppEnvironment = AppEnvironment.PRODUCTION
 
     def __post_init__(self) -> None:
@@ -71,6 +78,19 @@ class AuthCookieConfig:
                 "challenge_max_age_seconds must be between "
                 f"{AUTH_CHALLENGE_MIN_TTL_SECONDS} and {AUTH_CHALLENGE_MAX_TTL_SECONDS}."
             )
+        if isinstance(self.pre_auth_csrf_max_age_seconds, bool) or not isinstance(
+            self.pre_auth_csrf_max_age_seconds, int
+        ):
+            raise ValueError("pre_auth_csrf_max_age_seconds must be an integer.")
+        if not (
+            AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS
+            <= self.pre_auth_csrf_max_age_seconds
+            <= AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS
+        ):
+            raise ValueError(
+                "pre_auth_csrf_max_age_seconds must be between "
+                f"{AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS} and {AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS}."
+            )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> AuthCookieConfig:
@@ -78,6 +98,7 @@ class AuthCookieConfig:
         return cls(
             secure=settings.auth_cookie_secure,
             challenge_max_age_seconds=settings.auth_challenge_ttl_seconds,
+            pre_auth_csrf_max_age_seconds=settings.auth_pre_auth_csrf_ttl_seconds,
             app_env=settings.app_env,
         )
 
@@ -90,6 +111,15 @@ class AuthCookieConfig:
     def challenge_cookie_name(self) -> str:
         """Return the environment-appropriate MFA challenge cookie name."""
         return PROD_CHALLENGE_COOKIE_NAME if self.secure else DEV_CHALLENGE_COOKIE_NAME
+
+    @property
+    def pre_auth_csrf_cookie_name(self) -> str:
+        """Return the environment-appropriate pre-authentication CSRF cookie name."""
+        return (
+            PROD_PRE_AUTH_CSRF_COOKIE_NAME
+            if self.secure
+            else DEV_PRE_AUTH_CSRF_COOKIE_NAME
+        )
 
     @property
     def path(self) -> str:
@@ -211,6 +241,67 @@ def read_challenge_cookie(
     """Read ONLY the configured MFA challenge cookie (never accepts session cookies)."""
     cookies = _extract_cookie_mapping(source)
     raw = cookies.get(config.challenge_cookie_name)
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw
+
+
+def set_pre_auth_csrf_cookie(
+    response: Response,
+    signed_csrf_token: str,
+    config: AuthCookieConfig,
+    *,
+    max_age_seconds: int | None = None,
+) -> None:
+    """Attach the pre-auth CSRF cookie (HttpOnly=False, SameSite=Lax, Path=/, no Domain)."""
+    if not isinstance(signed_csrf_token, str) or not signed_csrf_token.strip():
+        raise ValueError("signed_csrf_token must be a non-empty string.")
+    resolved_max_age = (
+        config.pre_auth_csrf_max_age_seconds
+        if max_age_seconds is None
+        else max_age_seconds
+    )
+    if isinstance(resolved_max_age, bool) or not isinstance(resolved_max_age, int):
+        raise ValueError("max_age_seconds must be an integer.")
+    if resolved_max_age <= 0 or resolved_max_age > AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS:
+        raise ValueError(
+            "max_age_seconds must be between 1 and "
+            f"{AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS}."
+        )
+    response.set_cookie(
+        key=config.pre_auth_csrf_cookie_name,
+        value=signed_csrf_token,
+        max_age=resolved_max_age,
+        httponly=False,
+        secure=config.secure,
+        samesite=PRE_AUTH_CSRF_COOKIE_SAMESITE,
+        path=config.path,
+        domain=config.domain,
+    )
+
+
+def clear_pre_auth_csrf_cookie(
+    response: Response,
+    config: AuthCookieConfig,
+) -> None:
+    """Expire the pre-auth CSRF cookie with exact matching attributes (Max-Age=0)."""
+    response.delete_cookie(
+        key=config.pre_auth_csrf_cookie_name,
+        path=config.path,
+        domain=config.domain,
+        secure=config.secure,
+        httponly=False,
+        samesite=PRE_AUTH_CSRF_COOKIE_SAMESITE,
+    )
+
+
+def read_pre_auth_csrf_cookie(
+    source: Request | Mapping[str, str],
+    config: AuthCookieConfig,
+) -> str | None:
+    """Read ONLY the configured pre-authentication CSRF cookie."""
+    cookies = _extract_cookie_mapping(source)
+    raw = cookies.get(config.pre_auth_csrf_cookie_name)
     if not isinstance(raw, str) or not raw:
         return None
     return raw

@@ -941,6 +941,7 @@ def test_recovery_code_consumption_reuse_rejection_and_regeneration(
         mfa_service.regenerate_recovery_codes(
             sqlite_db,
             user_id=admin.id,
+            current_session_id=enrolled.created_session.session.id,
             current_password="Wrong-Password-12345!",
             totp_code=fresh_totp,
             password_hasher=_TEST_HASHER,
@@ -951,6 +952,7 @@ def test_recovery_code_consumption_reuse_rejection_and_regeneration(
         mfa_service.regenerate_recovery_codes(
             sqlite_db,
             user_id=admin.id,
+            current_session_id=enrolled.created_session.session.id,
             current_password=_SYNTHETIC_PASSWORD,
             totp_code="000000" if fresh_totp != "000000" else "999999",
             password_hasher=_TEST_HASHER,
@@ -960,6 +962,7 @@ def test_recovery_code_consumption_reuse_rejection_and_regeneration(
     regenerated = mfa_service.regenerate_recovery_codes(
         sqlite_db,
         user_id=admin.id,
+        current_session_id=enrolled.created_session.session.id,
         current_password=_SYNTHETIC_PASSWORD,
         totp_code=fresh_totp,
         password_hasher=_TEST_HASHER,

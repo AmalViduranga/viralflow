@@ -33,6 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.auth.admin_service import (
     AdminAlreadyExistsError,
     AdminNotFoundError,
+    MultipleAdminsFoundError,
     bootstrap_admin,
     reset_admin_mfa,
     reset_admin_password,
@@ -421,7 +422,7 @@ def _handle_reset_password(
                     new_password=new_password,
                     password_hasher=hasher,
                 )
-        except AdminNotFoundError as exc:
+        except (AdminNotFoundError, MultipleAdminsFoundError) as exc:
             print(f"Administrator password reset refused: {exc}", file=stderr)
             return 1
         except (AuthValidationError, PasswordHashingError) as exc:
@@ -483,7 +484,7 @@ def _handle_reset_mfa(
         try:
             with manager.session_scope() as session:
                 result = reset_admin_mfa(session, session_service=session_service)
-        except AdminNotFoundError as exc:
+        except (AdminNotFoundError, MultipleAdminsFoundError) as exc:
             print(f"Administrator MFA reset refused: {exc}", file=stderr)
             return 1
         except SQLAlchemyError as exc:
@@ -538,7 +539,7 @@ def _handle_rotate_totp_key(
         try:
             with manager.session_scope() as session:
                 result = rotate_admin_totp_keys(session, encryptor=encryptor)
-        except AdminNotFoundError as exc:
+        except (AdminNotFoundError, MultipleAdminsFoundError) as exc:
             print(f"TOTP key rotation refused: {exc}", file=stderr)
             return 1
         except (MfaConfigurationError, MfaEncryptionError):
@@ -604,7 +605,7 @@ def _handle_revoke_all_sessions(
                 result = revoke_all_admin_sessions(
                     session, session_service=session_service
                 )
-        except AdminNotFoundError as exc:
+        except (AdminNotFoundError, MultipleAdminsFoundError) as exc:
             print(f"Session revocation refused: {exc}", file=stderr)
             return 1
         except SQLAlchemyError as exc:

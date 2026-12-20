@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models from `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (verified on PostgreSQL 17 CI — **not yet applied to the Neon development database**), **Argon2id password hashing service, offline password/email validation, and secure CLI-only administrator management (`VF-011`/`VF-011.1`/`VF-013B`: `bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`)**, **server-side multi-device session management, opaque token utilities, RFC 6265bis `__Host-` cookie helpers (`VF-012A`/`VF-012A.1`), RFC 6238 TOTP MFA, AES-256-GCM secret encryption, single-use recovery codes, and versioned `/api/v1/auth` HTTP endpoints (`VF-012B`/`VF-013A`/`VF-013B`, gated fail-closed on pending `VF-014` CSRF/rate-limit seams)**, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, CSRF/CORS/trusted-proxy/rate-limiting middleware (`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models from `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (verified on PostgreSQL 17 CI — **not yet applied to the Neon development database**), **Argon2id password hashing service, offline password/email validation, and secure CLI-only administrator management (`VF-011`/`VF-011.1`/`VF-013B`: `bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`)**, **server-side multi-device session management, opaque token utilities, RFC 6265bis `__Host-` cookie helpers (`VF-012A`/`VF-012A.1`), RFC 6238 TOTP MFA, AES-256-GCM secret encryption, single-use recovery codes, versioned `/api/v1/auth` HTTP endpoints (`VF-012B`/`VF-013A`/`VF-013B`), and `VF-014A` CSRF protection (`GET /api/v1/auth/csrf`, signed pre-auth & session-bound CSRF), strict CORS allowlist, Origin/Sec-Fetch-Site validation, and trusted reverse-proxy IP handling (PostgreSQL rate limits remain fail-closed until `VF-014B`)**, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, PostgreSQL rate limiting & authorization helpers (`VF-014B`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
 
 ## Purpose
 
@@ -28,7 +28,11 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
   - Versioned AES-256-GCM authenticated encryption for TOTP secrets (`app/auth/mfa_crypto.py` using `cryptography==51.0.1`) with random 96-bit nonces, AAD binding to `(user_id, key_version)`, key-rotation re-encryption, and strictly environment-loaded keys (`TOTP_ENCRYPTION_KEYS`, `TOTP_ACTIVE_KEY_VERSION`)
   - Pure stdlib Google Authenticator–compatible RFC 6238 TOTP & single-use recovery code primitives (`app/auth/totp.py`): 160-bit Base32 secrets, `otpauth://` URIs for local QR rendering, ±1 step (±30s) clock skew tolerance, monotonic `last_used_step` replay rejection, and 80-bit single-use recovery codes stored strictly as keyed HMAC-SHA256 digests (`AUTH_HASH_PEPPER`)
   - Transactional `MfaService` (`app/auth/mfa_service.py`) wired into `/api/v1/auth/mfa/enroll`, `/mfa/enroll/confirm`, `/mfa/verify`, `/mfa/recovery`, `/mfa/recovery-codes/regenerate`, active-MFA session guards, and fresh-TOTP password-change reauthentication, preserving failed challenge attempt counters and failure audits without committing partial auth state while keeping `VF-014` CSRF/rate-limit gates fail-closed
-  - Confirmed CLI-only operational commands (`python -m app.cli.auth reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`) in `app/cli/auth.py` and `app/auth/admin_service.py`
+  - Confirmed CLI-only operational commands (`python -m app.cli.auth reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`) in `app/cli/auth.py` and `app/auth/admin_service.py` (failing safely if zero or multiple user rows exist)
+- CSRF, CORS, Origin & Trusted Reverse-Proxy Protection (`VF-014A`):
+  - `GET /api/v1/auth/csrf` issuing HMAC-SHA256 signed pre-auth double-submit cookies (`__Host-vf_csrf` / `vf_csrf`) when unauthenticated or returning the active session's server-side `auth_sessions.csrf_token` without extending idle expiry when authenticated
+  - Enforced pre-authentication CSRF on `/login`, `/mfa/enroll`, `/mfa/enroll/confirm`, `/mfa/verify`, and `/mfa/recovery`, and session-bound synchronizer CSRF on `/logout`, `/logout-all`, `DELETE /sessions/{session_id}`, `/password/change`, and `/mfa/recovery-codes/regenerate` (rejecting pre-auth cookies on authenticated routes)
+  - Strict configurable CORS allowlist (`TRUSTED_ORIGINS`, HTTPS-only in production, never `*`), Origin/Referer + `Sec-Fetch-Site` enforcement on state-changing requests, and EC2/Caddy-compatible `TRUSTED_PROXIES` right-to-left `X-Forwarded-For` resolution ignoring forwarded headers from untrusted peers (`app/auth/security.py`); PostgreSQL rate-limit dependencies remain fail-closed (`503`) until `VF-014B`
 - Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including:
   - Initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the Neon development PostgreSQL 17 database
   - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI (`feature/authentication-access-control`); **not yet applied to the Neon development database**
@@ -42,7 +46,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 ## Planned Functionality (Not Yet Implemented)
 
 - Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
-- CSRF/CORS/trusted-proxy/rate-limiting enforcement (`VF-014`), end-to-end auth security & live PostgreSQL 17 concurrency tests (`VF-015`), and owner-authorized Neon dev migration application (`VF-016`)
+- PostgreSQL progressive rate limiting & channel-ownership authorization helpers (`VF-014B`), end-to-end auth security & live PostgreSQL 17 concurrency tests (`VF-015`), and owner-authorized Neon dev migration application (`VF-016`)
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
 - Containerization (`Dockerfile` / Docker Compose), AWS EC2 deployment, and CI checks
@@ -72,6 +76,7 @@ backend/
 │   │   ├── mfa_crypto.py     # Versioned AES-256-GCM keyring encryption/decryption for TOTP secrets
 │   │   ├── mfa_service.py    # Transactional TOTP enrollment, verification, recovery codes, and key rotation
 │   │   ├── passwords.py      # Concurrency-bounded Argon2id hashing, verification, rehash, and dummy verify
+│   │   ├── security.py       # Signed pre-auth/session CSRF, Origin/Sec-Fetch-Site, and trusted-proxy IP helpers
 │   │   ├── sessions.py       # Multi-device session lifecycle, eviction, throttling, rotation, and cleanup
 │   │   ├── tokens.py         # 256-bit opaque token generation, SHA-256 digests, and constant-time checks
 │   │   ├── totp.py           # RFC 6238 TOTP, otpauth:// URIs, and 80-bit recovery code digest primitives
@@ -130,7 +135,8 @@ backend/
 │   ├── test_migrations.py    # Offline Alembic config, SQL generation, TLS, and NullPool tests
 │   ├── test_models.py        # Offline ORM metadata, constraints, relationships, and PG DDL tests
 │   ├── test_password_hashing.py  # Offline Argon2id hashing, rehash, dummy verify, and concurrency tests
-│   └── test_readiness.py     # GET /ready (200/503), /health independence, and redaction tests
+│   ├── test_readiness.py     # GET /ready (200/503), /health independence, and redaction tests
+│   └── test_security_csrf_cors_proxy.py  # Offline CSRF, CORS, Origin, trusted-proxy, and review-fix tests
 ├── .env.example              # Safe, tracked environment template (no real secrets)
 ├── requirements.txt          # Pinned runtime dependencies
 ├── requirements-dev.txt      # Runtime + pinned test dependencies
@@ -301,6 +307,10 @@ Configuration is centralized in `backend/app/core/config.py`:
 | `AUTH_CHALLENGE_TTL_SECONDS` | `int` (`60..900`) | `300` | Optional | Short-lived pre-authentication MFA challenge lifetime and cookie `Max-Age` (default `5m`). |
 | `AUTH_SESSION_RETENTION_DAYS` | `int` (`1..90`) | `7` | Optional | Days to retain expired/revoked `auth_sessions` rows for incident visibility before bounded cleanup. |
 | `AUTH_COOKIE_SECURE` | `bool` | `true` | Optional | Enforces `Secure` `__Host-` HTTPS cookies; `false` is permitted **only** when `APP_ENV=development` for local HTTP. |
+| `AUTH_CSRF_SECRET` | `SecretStr \| None` | `None` | Required for pre-auth CSRF | Secret (`>= 32` bytes) for HMAC-SHA256 signing of pre-authentication `__Host-vf_csrf` tokens. |
+| `AUTH_PRE_AUTH_CSRF_TTL_SECONDS` | `int` (`300..86400`) | `3600` | Optional | Server-enforced TTL and cookie `Max-Age` for signed pre-authentication CSRF tokens. |
+| `TRUSTED_ORIGINS` | `str` (CSV or JSON list) | Dev: localhost `5173`/`3000`; Prod: empty | Required in prod | Exact allowed browser origins for CORS and state-changing `Origin`/`Referer` validation (HTTPS-only in production, no `*`). |
+| `TRUSTED_PROXIES` | `str` (CSV or JSON list) | Empty | Optional | Trusted reverse-proxy IP/CIDR allowlist (e.g. `127.0.0.1/32,::1/128` for Caddy on EC2; empty ignores all forwarded IP headers). |
 | `TOTP_ENCRYPTION_KEYS` | `SecretStr \| None` | `None` | Required for MFA | Versioned 256-bit AES-GCM keyring (`v1:<b64>,v2:<b64>` or JSON object); never hardcoded or auto-generated. |
 | `TOTP_ACTIVE_KEY_VERSION` | `str \| None` | `None` | Required with keys | Active key version in `TOTP_ENCRYPTION_KEYS` used for new TOTP secret encryptions and key rotation. |
 | `TOTP_ISSUER` | `str` | `ViralFlow` | Optional | Issuer label embedded in Google Authenticator–compatible `otpauth://totp/...` URIs. |
@@ -420,8 +430,8 @@ ViralFlow's session infrastructure (`app/auth/tokens.py`, `app/auth/cookies.py`,
 
 ### Authentication Implementation Status
 
-- **Implemented (`VF-010`, `VF-011`, `VF-011.1`, `VF-012A`, `VF-012A.1`, `VF-012B`, `VF-013A`, `VF-013B`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, interactive CLI (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`), opaque token utilities, RFC 6265bis cookie helpers, multi-device `SessionService`, AES-256-GCM TOTP secret encryption, Google Authenticator RFC 6238 TOTP with replay prevention, single-use recovery codes, and all 13 `/api/v1/auth` session & MFA endpoints wired to real active-MFA and fresh-TOTP guards (state-changing routes remain fail-closed `503` on pending `VF-014` CSRF/rate-limit dependencies).
-- **Pending (`VF-014`–`VF-016`):** `GET /csrf`, pre-auth & session CSRF, CORS/Origin, trusted-proxy IP extraction, and PostgreSQL progressive rate-limiting enforcement (`VF-014`); end-to-end auth security tests and live PostgreSQL 17 multi-connection `FOR UPDATE` concurrency tests (`VF-015`); and owner-authorized Neon development migration application (`VF-016`).
+- **Implemented (`VF-010`, `VF-011`, `VF-011.1`, `VF-012A`, `VF-012A.1`, `VF-012B`, `VF-013A`, `VF-013B`, `VF-014A`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, interactive CLI (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`), opaque token utilities, RFC 6265bis cookie helpers, multi-device `SessionService`, AES-256-GCM TOTP secret encryption, Google Authenticator RFC 6238 TOTP with replay prevention, single-use recovery codes, all 14 `/api/v1/auth` endpoints (including `GET /csrf`), pre-auth & session-bound CSRF protection, strict CORS allowlist, `Origin`/`Sec-Fetch-Site` enforcement, and `TRUSTED_PROXIES` IP handling (PostgreSQL rate-limit dependencies remain fail-closed `503` pending `VF-014B`).
+- **Pending (`VF-014B`–`VF-016`):** PostgreSQL progressive rate limiting (`auth_rate_limits`) and channel-ownership authorization helpers (`VF-014B`); end-to-end auth security tests and live PostgreSQL 17 multi-connection `FOR UPDATE` concurrency tests (`VF-015`); and owner-authorized Neon development migration application (`VF-016`).
 
 ## Logging Configuration
 
@@ -512,19 +522,20 @@ All default automated tests (`pytest`) run completely offline without contacting
 | --- | --- | --- |
 | `GET` | `/health` | Basic application liveness check (never queries the database; available in all environments) |
 | `GET` | `/ready` | Database readiness check executing `SELECT 1` (`200` when connected, `503` when not configured or unavailable) |
-| `POST` | `/api/v1/auth/login` | Primary credential check issuing a 5-minute MFA challenge cookie only (fail-closed `503` until `VF-014` gates are wired) |
-| `POST` | `/api/v1/auth/mfa/enroll` | Provision encrypted pending TOTP secret and local QR `otpauth://` URI (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/mfa/enroll/confirm` | Confirm TOTP enrollment, return recovery codes once, clear challenge cookie, and issue session (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/mfa/verify` | Verify TOTP code with replay prevention, clear challenge cookie, and issue session (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/mfa/recovery` | Redeem single-use recovery code, clear challenge cookie, and issue session (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/mfa/recovery-codes/regenerate` | Replace unused recovery codes after password + fresh TOTP reauthentication (fail-closed until `VF-014`) |
-| `GET` | `/api/v1/auth/me` | Sanitized administrator profile and MFA/recovery summary (enforces active TOTP via `VF-013B` guard) |
-| `GET` | `/api/v1/auth/session` | Non-extending current session metadata for expiry polling (enforces active TOTP via `VF-013B` guard) |
+| `GET` | `/api/v1/auth/csrf` | Issue signed pre-auth CSRF cookie/token when unauthenticated, or return active session `csrf_token` (non-extending) |
+| `POST` | `/api/v1/auth/login` | Primary credential check issuing a 5-minute MFA challenge cookie only (enforces pre-auth CSRF; rate limit fail-closed until `VF-014B`) |
+| `POST` | `/api/v1/auth/mfa/enroll` | Provision encrypted pending TOTP secret and local QR `otpauth://` URI (enforces pre-auth CSRF; rate limit fail-closed until `VF-014B`) |
+| `POST` | `/api/v1/auth/mfa/enroll/confirm` | Confirm TOTP enrollment, return recovery codes once, clear challenge/pre-auth cookies, and issue session (rate limit fail-closed until `VF-014B`) |
+| `POST` | `/api/v1/auth/mfa/verify` | Verify TOTP code with replay prevention, clear challenge/pre-auth cookies, and issue session (rate limit fail-closed until `VF-014B`) |
+| `POST` | `/api/v1/auth/mfa/recovery` | Redeem single-use recovery code, clear challenge/pre-auth cookies, and issue session (rate limit fail-closed until `VF-014B`) |
+| `POST` | `/api/v1/auth/mfa/recovery-codes/regenerate` | Replace unused recovery codes after session revalidation, password, fresh TOTP, and session CSRF (rate limit fail-closed until `VF-014B`) |
+| `GET` | `/api/v1/auth/me` | Sanitized administrator profile and MFA/recovery summary (enforces active TOTP) |
+| `GET` | `/api/v1/auth/session` | Non-extending current session metadata for expiry polling (enforces active TOTP) |
 | `GET` | `/api/v1/auth/sessions` | Active multi-device sessions list (supports `X-ViralFlow-Background-Poll: 1`; enforces active TOTP) |
-| `DELETE` | `/api/v1/auth/sessions/{session_id}` | Remote or current device session revocation (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/logout` | Revoke current device session only (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/logout-all` | Revoke all active sessions and open MFA challenges (fail-closed until `VF-014`) |
-| `POST` | `/api/v1/auth/password/change` | Atomic password change with real TOTP reauth, session rotation, and peer/challenge revocation (fail-closed until `VF-014`) |
+| `DELETE` | `/api/v1/auth/sessions/{session_id}` | Remote or current device session revocation (enforces Origin + session CSRF) |
+| `POST` | `/api/v1/auth/logout` | Revoke current device session only (enforces Origin + session CSRF) |
+| `POST` | `/api/v1/auth/logout-all` | Revoke all active sessions and open MFA challenges (enforces Origin + session CSRF) |
+| `POST` | `/api/v1/auth/password/change` | Atomic password change with real TOTP reauth, session/CSRF rotation, and peer revocation (rate limit fail-closed until `VF-014B`) |
 | `GET` | `/docs` | Interactive Swagger UI documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/redoc` | ReDoc API documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/openapi.json` | Generated OpenAPI 3.1 JSON schema (enabled when `API_DOCS_ENABLED=true`) |

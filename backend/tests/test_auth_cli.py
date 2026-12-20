@@ -221,7 +221,7 @@ def test_reset_admin_password_updates_hash_revokes_sessions_and_challenges_prese
     )
 
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = admin
+    select_result.scalars.return_value.all.return_value = [admin]
 
     user_update_result = MagicMock(rowcount=1)
     sessions_update_result = MagicMock(rowcount=3)  # e.g. desktop + mobile + tablet
@@ -324,7 +324,7 @@ def test_reset_admin_password_updates_hash_revokes_sessions_and_challenges_prese
 def test_reset_admin_password_handles_missing_administrator_safely() -> None:
     """Missing administrator raises AdminNotFoundError and rolls back cleanly."""
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = None
+    select_result.scalars.return_value.all.return_value = []
     session = MagicMock(spec=Session)
     session.execute.return_value = select_result
 
@@ -350,7 +350,7 @@ def test_reset_admin_password_rolls_back_everything_on_mid_transaction_failure()
         is_active=True,
     )
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = admin
+    select_result.scalars.return_value.all.return_value = [admin]
 
     session = MagicMock(spec=Session)
     session.execute.side_effect = [
@@ -547,7 +547,7 @@ def test_cli_reset_password_success_and_sanitized_output(
         is_active=True,
     )
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = admin
+    select_result.scalars.return_value.all.return_value = [admin]
 
     session = MagicMock(spec=Session)
     session.execute.side_effect = [
@@ -687,7 +687,7 @@ def test_cli_reset_password_refuses_missing_admin_and_disposes() -> None:
     """CLI reset-password returns exit code 1 safely when no admin exists."""
     session = MagicMock(spec=Session)
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = None
+    select_result.scalars.return_value.all.return_value = []
     session.execute.return_value = select_result
     fake_manager = _FakeDatabaseManager(session)
 
@@ -721,7 +721,7 @@ def test_cli_reset_password_rejects_password_matching_admin_email() -> None:
         is_active=True,
     )
     select_result = MagicMock()
-    select_result.scalar_one_or_none.return_value = admin
+    select_result.scalars.return_value.all.return_value = [admin]
     session = MagicMock(spec=Session)
     session.execute.return_value = select_result
     fake_manager = _FakeDatabaseManager(session)

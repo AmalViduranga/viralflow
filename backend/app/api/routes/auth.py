@@ -41,15 +41,19 @@ from sqlalchemy.orm import Session
 from app.auth.cookies import (
     AuthCookieConfig,
     clear_challenge_cookie,
+    clear_pre_auth_csrf_cookie,
     clear_session_cookie,
     read_challenge_cookie,
+    read_pre_auth_csrf_cookie,
     read_session_cookie,
     set_challenge_cookie,
+    set_pre_auth_csrf_cookie,
     set_session_cookie,
 )
 from app.auth.exceptions import (
     AuthenticationError,
     AuthStorageUnavailableError,
+    CsrfConfigurationError,
     CsrfFailedError,
     InactiveAdministratorError,
     InvalidChallengeError,
@@ -59,6 +63,7 @@ from app.auth.exceptions import (
     MfaAlreadyActiveError,
     MfaConfigurationError,
     MfaEncryptionError,
+    OriginNotAllowedError,
     RateLimitedError,
     SessionExpiredError,
     SessionNotFoundError,
@@ -74,6 +79,14 @@ from app.auth.login_service import (
 )
 from app.auth.mfa_service import MfaService
 from app.auth.passwords import PasswordHashingService
+from app.auth.security import (
+    CSRF_HEADER_NAME,
+    issue_pre_auth_csrf_token,
+    resolve_client_ip,
+    validate_request_origin,
+    verify_pre_auth_csrf_token,
+    verify_session_csrf_header,
+)
 from app.auth.sessions import SessionService, ValidatedSession
 from app.auth.validation import PasswordValidationError
 from app.core.logging import APP_LOGGER_NAME
@@ -94,6 +107,12 @@ router = APIRouter(prefix=AUTH_ROUTER_PREFIX, tags=["auth"])
 # ---------------------------------------------------------------------------
 # Pydantic request / response schemas (secret-redacted, extra forbidden)
 # ---------------------------------------------------------------------------
+
+
+class CsrfTokenResponse(BaseModel):
+    """Response payload for ``GET /api/v1/auth/csrf``."""
+
+    csrf_token: str
 
 
 class LoginRequest(BaseModel):
@@ -332,6 +351,12 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
             code="csrf_failed",
             message="CSRF verification failed.",
         ) from None
+    if isinstance(exc, OriginNotAllowedError):
+        raise _auth_http_error(
+            status.HTTP_403_FORBIDDEN,
+            code="origin_not_allowed",
+            message="Request origin is not allowed.",
+        ) from None
     if isinstance(exc, SessionNotFoundError):
         raise _auth_http_error(
             status.HTTP_404_NOT_FOUND,
@@ -349,6 +374,7 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
         exc,
         (
             AuthStorageUnavailableError,
+            CsrfConfigurationError,
             MfaConfigurationError,
             MfaEncryptionError,
         ),
@@ -441,24 +467,74 @@ def get_auth_clock() -> Callable[[], datetime | None]:
     return lambda: None
 
 
-def verify_pre_auth_csrf(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 pre-authentication Origin + CSRF checks."""
-    del request
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="Pre-authentication CSRF protection is not yet configured.",
-    )
+def _get_pre_auth_csrf_secret_bytes(request: Request) -> bytes:
+    """Resolve runtime ``AUTH_CSRF_SECRET`` bytes, failing closed (503) if unset."""
+    secret = request.app.state.settings.auth_csrf_secret
+    if secret is None:
+        raise _auth_http_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="auth_unavailable",
+            message="Pre-authentication CSRF protection is not configured.",
+        )
+    return secret.get_secret_value().encode("utf-8")
+
+
+def verify_pre_auth_csrf(
+    request: Request,
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> None:
+    """Enforce trusted Origin/Sec-Fetch-Site and signed pre-auth double-submit CSRF."""
+    trusted_origins = getattr(request.app.state, "trusted_origins", ())
+    try:
+        validate_request_origin(request, trusted_origins=trusted_origins)
+        secret_bytes = _get_pre_auth_csrf_secret_bytes(request)
+        cookie_token = read_pre_auth_csrf_cookie(request, cookie_config)
+        header_token = request.headers.get(CSRF_HEADER_NAME)
+        verify_pre_auth_csrf_token(
+            cookie_token=cookie_token,
+            header_token=header_token,
+            secret=secret_bytes,
+            ttl_seconds=cookie_config.pre_auth_csrf_max_age_seconds,
+            now=clock(),
+        )
+    except AuthenticationError as exc:
+        logger.warning(
+            "Rejected pre-auth request (%s) on %s %s",
+            exc.code,
+            request.method,
+            request.url.path,
+        )
+        _raise_for_auth_exception(exc)
 
 
 def verify_session_csrf(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 session-bound Origin + CSRF checks."""
-    del request
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="Authenticated CSRF protection is not yet configured.",
+    """Enforce trusted Origin/Sec-Fetch-Site and session-bound synchronizer CSRF.
+
+    Pre-authentication CSRF cookies are ignored; ``X-CSRF-Token`` must match
+    the validated session's server-side ``auth_sessions.csrf_token`` in
+    constant time.
+    """
+    trusted_origins = getattr(request.app.state, "trusted_origins", ())
+    validated: ValidatedSession | None = getattr(
+        request.state, "validated_session", None
     )
+    try:
+        validate_request_origin(request, trusted_origins=trusted_origins)
+        if validated is None:
+            raise CsrfFailedError()
+        verify_session_csrf_header(
+            header_token=request.headers.get(CSRF_HEADER_NAME),
+            expected_session_csrf_token=validated.csrf_token,
+        )
+    except AuthenticationError as exc:
+        logger.warning(
+            "Rejected authenticated mutation (%s) on %s %s",
+            exc.code,
+            request.method,
+            request.url.path,
+        )
+        _raise_for_auth_exception(exc)
 
 
 def enforce_login_rate_limit(request: Request) -> None:
@@ -533,10 +609,9 @@ def get_reauth_totp_verifier(
 
 
 def _extract_client_ip(request: Request) -> str | None:
-    """Return direct peer IP (trusted-proxy header parsing is deferred to VF-014)."""
-    if request.client is None:
-        return None
-    return request.client.host
+    """Resolve client IP using configured TRUSTED_PROXIES (ignores untrusted XFF)."""
+    trusted_proxies = getattr(request.app.state, "trusted_proxies", ())
+    return resolve_client_ip(request, trusted_proxies=trusted_proxies)
 
 
 def _authenticate_session_request(
@@ -575,6 +650,7 @@ def _authenticate_session_request(
     if validated.activity_extended:
         _commit_or_fail_closed(db)
 
+    request.state.validated_session = validated
     return validated
 
 
@@ -627,6 +703,64 @@ def require_authenticated_admin_non_extending(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/csrf",
+    response_model=CsrfTokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Issue signed pre-auth CSRF token or return active session CSRF token",
+)
+def get_csrf_token(
+    request: Request,
+    response: Response,
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> CsrfTokenResponse:
+    """Return session-bound CSRF token when authenticated, else issue pre-auth cookie."""
+    _apply_no_store_headers(response)
+    raw_session_token = read_session_cookie(request, cookie_config)
+
+    if raw_session_token is not None:
+        # Resolve DB session via overridable get_auth_db dependency or db_manager.
+        db_override = request.app.dependency_overrides.get(get_auth_db)
+        db_gen = db_override() if db_override is not None else get_auth_db(request)
+        try:
+            db = next(db_gen)
+            try:
+                validated = session_service.validate_session(
+                    db,
+                    raw_token=raw_session_token,
+                    allow_idle_extension=False,
+                    now=clock(),
+                )
+                mfa_guard(db, validated)
+                return CsrfTokenResponse(csrf_token=validated.csrf_token)
+            except HTTPException as http_exc:
+                # Propagate storage failures (503) fail-closed; fall through on 401.
+                if http_exc.status_code >= 500:
+                    raise
+            except AuthStorageUnavailableError as exc:
+                _raise_for_auth_exception(exc)
+            except AuthenticationError:
+                # Expired/revoked/invalid session falls back to fresh pre-auth CSRF token
+                # so the browser can re-authenticate cleanly.
+                pass
+        finally:
+            try:
+                next(db_gen)
+            except StopIteration:
+                pass
+
+    secret_bytes = _get_pre_auth_csrf_secret_bytes(request)
+    signed_token = issue_pre_auth_csrf_token(secret=secret_bytes, now=clock())
+    set_pre_auth_csrf_cookie(response, signed_token, cookie_config)
+    return CsrfTokenResponse(csrf_token=signed_token)
 
 
 @router.post(
@@ -798,8 +932,10 @@ def get_active_sessions(
 )
 def delete_session(
     session_id: uuid.UUID,
+    validated: Annotated[
+        ValidatedSession, Depends(require_authenticated_admin_non_extending)
+    ],
     _session_csrf: Annotated[None, Depends(verify_session_csrf)],
-    validated: Annotated[ValidatedSession, Depends(require_authenticated_admin)],
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
@@ -830,10 +966,10 @@ def delete_session(
     summary="Revoke current device session only",
 )
 def post_logout(
-    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
+    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
@@ -863,10 +999,10 @@ def post_logout(
     summary="Revoke all active sessions and open MFA challenges across all devices",
 )
 def post_logout_all(
-    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
+    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
@@ -899,10 +1035,10 @@ def post_password_change(
     payload: PasswordChangeRequest,
     response: Response,
     _rate_limit: Annotated[None, Depends(enforce_login_rate_limit)],
-    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
+    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     password_hasher: Annotated[
@@ -1039,9 +1175,10 @@ def post_mfa_enroll_confirm(
         db.rollback()
         _raise_for_auth_exception(exc)
 
-    # Commit transaction BEFORE clearing challenge cookie and issuing session cookie.
+    # Commit transaction BEFORE clearing challenge/pre-auth cookies and issuing session cookie.
     _commit_or_fail_closed(db)
     clear_challenge_cookie(response, cookie_config)
+    clear_pre_auth_csrf_cookie(response, cookie_config)
     set_session_cookie(
         response,
         confirmed.created_session.raw_session_token,
@@ -1102,6 +1239,7 @@ def post_mfa_verify(
 
     _commit_or_fail_closed(db)
     clear_challenge_cookie(response, cookie_config)
+    clear_pre_auth_csrf_cookie(response, cookie_config)
     set_session_cookie(
         response,
         verified.created_session.raw_session_token,
@@ -1160,6 +1298,7 @@ def post_mfa_recovery(
 
     _commit_or_fail_closed(db)
     clear_challenge_cookie(response, cookie_config)
+    clear_pre_auth_csrf_cookie(response, cookie_config)
     set_session_cookie(
         response,
         redeemed.created_session.raw_session_token,
@@ -1188,10 +1327,10 @@ def post_mfa_recovery_codes_regenerate(
     payload: RecoveryCodeRegenerateRequest,
     response: Response,
     _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
-    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
+    _session_csrf: Annotated[None, Depends(verify_session_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
     password_hasher: Annotated[
@@ -1206,6 +1345,7 @@ def post_mfa_recovery_codes_regenerate(
         regenerated = mfa_service.regenerate_recovery_codes(
             db,
             user_id=validated.user_id,
+            current_session_id=validated.session.id,
             current_password=payload.current_password.get_secret_value(),
             totp_code=payload.totp_code.get_secret_value(),
             password_hasher=password_hasher,
