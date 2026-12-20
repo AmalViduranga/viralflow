@@ -134,6 +134,20 @@ class CsrfConfigurationError(AuthenticationError):
     default_message = "Authentication service is temporarily unavailable."
 
 
+class RateLimitConfigurationError(AuthenticationError):
+    """Raised fail-closed when required rate-limit HMAC pepper is not configured."""
+
+    code = "auth_unavailable"
+    default_message = "Authentication service is temporarily unavailable."
+
+
+class ChannelNotFoundError(AuthenticationError):
+    """Raised when a channel does not exist or is not owned by the administrator."""
+
+    code = "channel_not_found"
+    default_message = "Channel not found."
+
+
 class RateLimitedError(AuthenticationError):
     """Raised when rate limits or Argon2id concurrency limits reject a request."""
 

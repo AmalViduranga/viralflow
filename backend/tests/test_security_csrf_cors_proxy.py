@@ -894,10 +894,24 @@ def test_strict_cors_allowlist_dev_http_csrf_cookie_and_vf014b_rate_limit_gates(
     )
     assert preflight_bad.headers.get("access-control-allow-origin") is None
 
-    # Even with valid pre-auth CSRF & Origin, VF-014B rate-limit placeholders fail closed (503)!
-    pre_tok = _send(client_prod, "GET", "/api/v1/auth/csrf").json()["csrf_token"]
+    # Without AUTH_HASH_PEPPER, rate limiting fails closed (503) even with valid CSRF & Origin!
+    client_no_pepper, _ = _build_client(
+        factory,
+        settings=Settings(
+            _env_file=None,
+            APP_ENV="production",
+            AUTH_COOKIE_SECURE=True,
+            AUTH_CSRF_SECRET=_CSRF_SECRET_STR,
+            TRUSTED_ORIGINS=_TRUSTED_ORIGIN,
+            TOTP_ENCRYPTION_KEYS=f"v1:{_KEY_V1_B64}",
+            TOTP_ACTIVE_KEY_VERSION="v1",
+            AUTH_HASH_PEPPER=None,
+        ),
+        override_rate_limits=False,
+    )
+    pre_tok = _send(client_no_pepper, "GET", "/api/v1/auth/csrf").json()["csrf_token"]
     r_login_503 = _send(
-        client_prod,
+        client_no_pepper,
         "POST",
         "/api/v1/auth/login",
         cookies={"__Host-vf_csrf": pre_tok},

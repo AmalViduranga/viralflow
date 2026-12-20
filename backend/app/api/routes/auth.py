@@ -53,6 +53,7 @@ from app.auth.cookies import (
 from app.auth.exceptions import (
     AuthenticationError,
     AuthStorageUnavailableError,
+    ChannelNotFoundError,
     CsrfConfigurationError,
     CsrfFailedError,
     InactiveAdministratorError,
@@ -64,6 +65,7 @@ from app.auth.exceptions import (
     MfaConfigurationError,
     MfaEncryptionError,
     OriginNotAllowedError,
+    RateLimitConfigurationError,
     RateLimitedError,
     SessionExpiredError,
     SessionNotFoundError,
@@ -79,6 +81,7 @@ from app.auth.login_service import (
 )
 from app.auth.mfa_service import MfaService
 from app.auth.passwords import PasswordHashingService
+from app.auth.rate_limit import RateLimitService
 from app.auth.security import (
     CSRF_HEADER_NAME,
     issue_pre_auth_csrf_token,
@@ -88,9 +91,14 @@ from app.auth.security import (
     verify_session_csrf_header,
 )
 from app.auth.sessions import SessionService, ValidatedSession
-from app.auth.validation import PasswordValidationError
+from app.auth.validation import (
+    EmailValidationError,
+    PasswordValidationError,
+    normalize_and_validate_email,
+)
 from app.core.logging import APP_LOGGER_NAME
 from app.db.session import DatabaseNotConfiguredError, get_db_manager
+from app.models.auth_rate_limit import AuthRateLimitScope
 from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
 
 AUTH_ROUTER_PREFIX = "/api/v1/auth"
@@ -363,6 +371,12 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
             code="session_not_found",
             message="Session not found.",
         ) from None
+    if isinstance(exc, ChannelNotFoundError):
+        raise _auth_http_error(
+            status.HTTP_404_NOT_FOUND,
+            code="channel_not_found",
+            message="Channel not found.",
+        ) from None
     if isinstance(exc, RateLimitedError):
         raise _auth_http_error(
             status.HTTP_429_TOO_MANY_REQUESTS,
@@ -377,6 +391,7 @@ def _raise_for_auth_exception(exc: AuthenticationError) -> None:
             CsrfConfigurationError,
             MfaConfigurationError,
             MfaEncryptionError,
+            RateLimitConfigurationError,
         ),
     ):
         raise _auth_http_error(
@@ -537,34 +552,121 @@ def verify_session_csrf(request: Request) -> None:
         _raise_for_auth_exception(exc)
 
 
-def enforce_login_rate_limit(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 PostgreSQL progressive login rate limiting."""
-    del request
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="Authentication rate limiting is not yet configured.",
+def get_rate_limit_service(request: Request) -> RateLimitService:
+    """Lazily initialize ``RateLimitService`` from settings, failing closed (503) if unset."""
+    existing: RateLimitService | None = getattr(
+        request.app.state, "rate_limit_service", None
     )
+    if existing is None:
+        try:
+            existing = RateLimitService.from_settings(request.app.state.settings)
+        except RateLimitConfigurationError:
+            raise _auth_http_error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="auth_unavailable",
+                message="Authentication rate limiting is not configured.",
+            ) from None
+        request.app.state.rate_limit_service = existing
+    return existing
 
 
-def enforce_mfa_rate_limit(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 PostgreSQL ``mfa_verify`` rate limiting."""
-    del request
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="MFA rate limiting is not yet configured.",
+def _check_rate_limit_or_raise(
+    db: Session,
+    rate_limiter: RateLimitService,
+    *,
+    scope: AuthRateLimitScope,
+    subject: str | None,
+    now: datetime | None,
+) -> None:
+    """Check one rate-limit bucket, committing sanitized audit log on block."""
+    try:
+        rate_limiter.check_allowed(db, scope=scope, subject=subject, now=now)
+    except RateLimitedError as exc:
+        _commit_or_fail_closed(db)
+        _raise_for_auth_exception(exc)
+    except AuthenticationError as exc:
+        db.rollback()
+        _raise_for_auth_exception(exc)
+
+
+def _record_rate_limit_failures_and_commit(
+    db: Session,
+    rate_limiter: RateLimitService | None,
+    *,
+    buckets: tuple[tuple[AuthRateLimitScope, str | None], ...],
+    now: datetime | None,
+    rollback_first: bool = False,
+) -> None:
+    """Persist rate-limit failure counters safely without committing partial auth state."""
+    if rollback_first:
+        db.rollback()
+    if rate_limiter is not None:
+        try:
+            for scope, subject in buckets:
+                rate_limiter.record_failure(db, scope=scope, subject=subject, now=now)
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
+    _commit_or_fail_closed(db)
+
+
+def _normalize_account_bucket_subject(raw_email: str) -> str | None:
+    """Return normalized email for account rate-limit hashing, or None for sentinel."""
+    try:
+        return normalize_and_validate_email(raw_email)
+    except EmailValidationError:
+        return None
+
+
+def enforce_login_rate_limit(
+    request: Request,
+    db: Annotated[Session, Depends(get_auth_db)],
+    rate_limiter: Annotated[RateLimitService, Depends(get_rate_limit_service)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> RateLimitService:
+    """Enforce PostgreSQL ``login_ip`` progressive throttling and return service."""
+    _check_rate_limit_or_raise(
+        db,
+        rate_limiter,
+        scope=AuthRateLimitScope.LOGIN_IP,
+        subject=_extract_client_ip(request),
+        now=clock(),
     )
+    return rate_limiter
 
 
-def enforce_recovery_rate_limit(request: Request) -> None:
-    """Fail-closed placeholder for VF-014 PostgreSQL ``recovery_verify`` rate limiting."""
-    del request
-    raise _auth_http_error(
-        status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="auth_unavailable",
-        message="Recovery code rate limiting is not yet configured.",
+def enforce_mfa_rate_limit(
+    request: Request,
+    db: Annotated[Session, Depends(get_auth_db)],
+    rate_limiter: Annotated[RateLimitService, Depends(get_rate_limit_service)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> RateLimitService:
+    """Enforce PostgreSQL ``mfa_verify`` progressive throttling and return service."""
+    _check_rate_limit_or_raise(
+        db,
+        rate_limiter,
+        scope=AuthRateLimitScope.MFA_VERIFY,
+        subject=_extract_client_ip(request),
+        now=clock(),
     )
+    return rate_limiter
+
+
+def enforce_recovery_rate_limit(
+    request: Request,
+    db: Annotated[Session, Depends(get_auth_db)],
+    rate_limiter: Annotated[RateLimitService, Depends(get_rate_limit_service)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> RateLimitService:
+    """Enforce PostgreSQL ``recovery_verify`` progressive throttling and return service."""
+    _check_rate_limit_or_raise(
+        db,
+        rate_limiter,
+        scope=AuthRateLimitScope.RECOVERY_VERIFY,
+        subject=_extract_client_ip(request),
+        now=clock(),
+    )
+    return rate_limiter
 
 
 def check_active_totp_enrolled(
@@ -773,7 +875,9 @@ def post_login(
     payload: LoginRequest,
     request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_login_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_login_rate_limit)
+    ],
     _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
@@ -785,6 +889,19 @@ def post_login(
 ) -> LoginChallengeResponse:
     """Verify email/password and issue ONLY a 5-minute MFA challenge cookie."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    account_subject = _normalize_account_bucket_subject(payload.email)
+    now_value = clock()
+
+    if rate_limiter is not None:
+        _check_rate_limit_or_raise(
+            db,
+            rate_limiter,
+            scope=AuthRateLimitScope.LOGIN_ACCOUNT,
+            subject=account_subject,
+            now=now_value,
+        )
+
     existing_challenge_token = read_challenge_cookie(request, cookie_config)
 
     try:
@@ -796,24 +913,43 @@ def post_login(
             challenge_ttl_seconds=session_service.config.challenge_ttl_seconds,
             existing_challenge_token=existing_challenge_token,
             user_agent=request.headers.get("User-Agent"),
-            client_ip=_extract_client_ip(request),
-            now=clock(),
+            client_ip=client_ip,
+            now=now_value,
         )
     except InvalidCredentialsError as exc:
-        # Commit staged sanitized login_failed audit entry without leaking secrets.
-        try:
-            db.commit()
-        except SQLAlchemyError:
-            db.rollback()
-            raise _auth_http_error(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                code="auth_unavailable",
-                message="Authentication service is temporarily unavailable.",
-            ) from None
+        # Commit staged login_failed audit + progressive rate-limit failure counters.
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=(
+                (AuthRateLimitScope.LOGIN_ACCOUNT, account_subject),
+                (AuthRateLimitScope.LOGIN_IP, client_ip),
+            ),
+            now=now_value,
+            rollback_first=False,
+        )
         _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.LOGIN_ACCOUNT,
+                subject=account_subject,
+                now=now_value,
+            )
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.LOGIN_IP,
+                subject=client_ip,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     # Commit transaction BEFORE attaching the challenge cookie.
     _commit_or_fail_closed(db)
@@ -1033,8 +1169,11 @@ def post_logout_all(
 )
 def post_password_change(
     payload: PasswordChangeRequest,
+    request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_login_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_login_rate_limit)
+    ],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
@@ -1050,6 +1189,17 @@ def post_password_change(
 ) -> PasswordChangeResponse:
     """Change password atomically, rotating current session and revoking all others."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
+
+    if rate_limiter is not None:
+        _check_rate_limit_or_raise(
+            db,
+            rate_limiter,
+            scope=AuthRateLimitScope.LOGIN_ACCOUNT,
+            subject=validated.user_email,
+            now=now_value,
+        )
 
     try:
         result = change_administrator_password(
@@ -1062,7 +1212,7 @@ def post_password_change(
             password_hasher=password_hasher,
             session_service=session_service,
             totp_verifier=totp_verifier,
-            now=clock(),
+            now=now_value,
         )
     except PasswordValidationError as exc:
         db.rollback()
@@ -1071,9 +1221,33 @@ def post_password_change(
             code="weak_password",
             message=str(exc),
         ) from None
+    except (InvalidCredentialsError, InvalidMfaCodeError) as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=(
+                (AuthRateLimitScope.LOGIN_ACCOUNT, validated.user_email),
+                (AuthRateLimitScope.LOGIN_IP, client_ip),
+            ),
+            now=now_value,
+            rollback_first=True,
+        )
+        _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.LOGIN_ACCOUNT,
+                subject=validated.user_email,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     # Commit password update + session rotation + revocations BEFORE issuing rotated cookie.
     _commit_or_fail_closed(db)
@@ -1102,7 +1276,9 @@ def post_password_change(
 def post_mfa_enroll(
     request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_mfa_rate_limit)
+    ],
     _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
@@ -1113,14 +1289,25 @@ def post_mfa_enroll(
     """Provision encrypted pending TOTP secret and local QR otpauth:// URI."""
     del payload
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
     raw_challenge = read_challenge_cookie(request, cookie_config)
 
     try:
         provisioning = mfa_service.start_enrollment(
             db,
             raw_challenge_token=raw_challenge,
-            now=clock(),
+            now=now_value,
         )
+    except InvalidChallengeError as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.MFA_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=True,
+        )
+        _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
@@ -1145,7 +1332,9 @@ def post_mfa_enroll_confirm(
     payload: MfaCodeRequest,
     request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_mfa_rate_limit)
+    ],
     _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
@@ -1155,6 +1344,8 @@ def post_mfa_enroll_confirm(
 ) -> MfaEnrollConfirmResponse:
     """Atomically activate TOTP, store recovery digests, consume challenge, and promote session."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
     raw_challenge = read_challenge_cookie(request, cookie_config)
 
     try:
@@ -1164,16 +1355,43 @@ def post_mfa_enroll_confirm(
             totp_code=payload.code.get_secret_value(),
             session_service=session_service,
             user_agent=request.headers.get("User-Agent"),
-            client_ip=_extract_client_ip(request),
-            now=clock(),
+            client_ip=client_ip,
+            now=now_value,
         )
     except InvalidMfaCodeError as exc:
-        # Persist ONLY incremented attempt_count and sanitized auth.mfa_failed audit.
-        _commit_or_fail_closed(db)
+        # Persist ONLY incremented attempt_count, sanitized auth.mfa_failed audit & rate-limit counter.
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.MFA_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=False,
+        )
+        _raise_for_auth_exception(exc)
+    except InvalidChallengeError as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.MFA_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=True,
+        )
         _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.MFA_VERIFY,
+                subject=client_ip,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     # Commit transaction BEFORE clearing challenge/pre-auth cookies and issuing session cookie.
     _commit_or_fail_closed(db)
@@ -1208,7 +1426,9 @@ def post_mfa_verify(
     payload: MfaCodeRequest,
     request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_mfa_rate_limit)
+    ],
     _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
@@ -1218,6 +1438,8 @@ def post_mfa_verify(
 ) -> MfaVerifyResponse:
     """Verify TOTP with replay prevention, consume challenge, and issue session cookie."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
     raw_challenge = read_challenge_cookie(request, cookie_config)
 
     try:
@@ -1227,15 +1449,42 @@ def post_mfa_verify(
             totp_code=payload.code.get_secret_value(),
             session_service=session_service,
             user_agent=request.headers.get("User-Agent"),
-            client_ip=_extract_client_ip(request),
-            now=clock(),
+            client_ip=client_ip,
+            now=now_value,
         )
     except InvalidMfaCodeError as exc:
-        _commit_or_fail_closed(db)
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.MFA_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=False,
+        )
+        _raise_for_auth_exception(exc)
+    except InvalidChallengeError as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.MFA_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=True,
+        )
         _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.MFA_VERIFY,
+                subject=client_ip,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     _commit_or_fail_closed(db)
     clear_challenge_cookie(response, cookie_config)
@@ -1267,7 +1516,9 @@ def post_mfa_recovery(
     payload: MfaRecoveryRequest,
     request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_recovery_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_recovery_rate_limit)
+    ],
     _pre_auth_csrf: Annotated[None, Depends(verify_pre_auth_csrf)],
     db: Annotated[Session, Depends(get_auth_db)],
     mfa_service: Annotated[MfaService, Depends(get_mfa_service)],
@@ -1277,6 +1528,8 @@ def post_mfa_recovery(
 ) -> MfaRecoveryResponse:
     """Atomically redeem one recovery code, consume challenge, and issue session cookie."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
     raw_challenge = read_challenge_cookie(request, cookie_config)
 
     try:
@@ -1286,15 +1539,42 @@ def post_mfa_recovery(
             recovery_code=payload.recovery_code.get_secret_value(),
             session_service=session_service,
             user_agent=request.headers.get("User-Agent"),
-            client_ip=_extract_client_ip(request),
-            now=clock(),
+            client_ip=client_ip,
+            now=now_value,
         )
     except InvalidMfaCodeError as exc:
-        _commit_or_fail_closed(db)
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.RECOVERY_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=False,
+        )
+        _raise_for_auth_exception(exc)
+    except InvalidChallengeError as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=((AuthRateLimitScope.RECOVERY_VERIFY, client_ip),),
+            now=now_value,
+            rollback_first=True,
+        )
         _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.RECOVERY_VERIFY,
+                subject=client_ip,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     _commit_or_fail_closed(db)
     clear_challenge_cookie(response, cookie_config)
@@ -1325,8 +1605,11 @@ def post_mfa_recovery(
 )
 def post_mfa_recovery_codes_regenerate(
     payload: RecoveryCodeRegenerateRequest,
+    request: Request,
     response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_mfa_rate_limit)],
+    rate_limiter: Annotated[
+        RateLimitService | None, Depends(enforce_mfa_rate_limit)
+    ],
     validated: Annotated[
         ValidatedSession, Depends(require_authenticated_admin_non_extending)
     ],
@@ -1340,6 +1623,17 @@ def post_mfa_recovery_codes_regenerate(
 ) -> RecoveryCodeRegenerateResponse:
     """Require full session + current password + fresh TOTP to replace recovery codes."""
     _apply_no_store_headers(response)
+    client_ip = _extract_client_ip(request)
+    now_value = clock()
+
+    if rate_limiter is not None:
+        _check_rate_limit_or_raise(
+            db,
+            rate_limiter,
+            scope=AuthRateLimitScope.MFA_VERIFY,
+            subject=validated.user_email,
+            now=now_value,
+        )
 
     try:
         regenerated = mfa_service.regenerate_recovery_codes(
@@ -1349,11 +1643,41 @@ def post_mfa_recovery_codes_regenerate(
             current_password=payload.current_password.get_secret_value(),
             totp_code=payload.totp_code.get_secret_value(),
             password_hasher=password_hasher,
-            now=clock(),
+            now=now_value,
         )
+    except (InvalidCredentialsError, InvalidMfaCodeError) as exc:
+        _record_rate_limit_failures_and_commit(
+            db,
+            rate_limiter,
+            buckets=(
+                (AuthRateLimitScope.MFA_VERIFY, validated.user_email),
+                (AuthRateLimitScope.MFA_VERIFY, client_ip),
+            ),
+            now=now_value,
+            rollback_first=True,
+        )
+        _raise_for_auth_exception(exc)
     except AuthenticationError as exc:
         db.rollback()
         _raise_for_auth_exception(exc)
+
+    if rate_limiter is not None:
+        try:
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.MFA_VERIFY,
+                subject=validated.user_email,
+                now=now_value,
+            )
+            rate_limiter.reset_bucket(
+                db,
+                scope=AuthRateLimitScope.MFA_VERIFY,
+                subject=client_ip,
+                now=now_value,
+            )
+        except AuthenticationError as exc:
+            db.rollback()
+            _raise_for_auth_exception(exc)
 
     _commit_or_fail_closed(db)
     return RecoveryCodeRegenerateResponse(

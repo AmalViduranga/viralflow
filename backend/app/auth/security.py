@@ -73,7 +73,10 @@ def normalize_origin(
     if cleaned == "*" or cleaned.lower() == "null":
         raise ValueError("Wildcard '*' and 'null' origins are not permitted.")
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        raise ValueError("Origin is not a valid URL.") from None
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError("Origin scheme must be 'http' or 'https'.")
@@ -231,11 +234,16 @@ def verify_pre_auth_csrf_token(
         or not header_token
         or len(cookie_token) > _PRE_AUTH_CSRF_MAX_LENGTH
         or len(header_token) > _PRE_AUTH_CSRF_MAX_LENGTH
+        or not cookie_token.isascii()
+        or not header_token.isascii()
     ):
         raise CsrfFailedError()
 
-    # Constant-time equality between cookie and X-CSRF-Token header.
-    if not hmac.compare_digest(cookie_token, header_token):
+    # Constant-time equality on ASCII bytes (avoids TypeError on non-ASCII strings).
+    if not hmac.compare_digest(
+        cookie_token.encode("ascii"),
+        header_token.encode("ascii"),
+    ):
         raise CsrfFailedError()
 
     parts = cookie_token.split(".")
@@ -247,13 +255,14 @@ def verify_pre_auth_csrf_token(
 
     try:
         issued_at = int(raw_iat)
-        nonce.encode("ascii")
-        supplied_sig.encode("ascii")
-    except (ValueError, UnicodeEncodeError):
+    except ValueError:
         raise CsrfFailedError() from None
 
     expected_sig = _sign_pre_auth_csrf(nonce, issued_at, validated_secret)
-    if not hmac.compare_digest(expected_sig, supplied_sig):
+    if not hmac.compare_digest(
+        expected_sig.encode("ascii"),
+        supplied_sig.encode("ascii"),
+    ):
         raise CsrfFailedError()
 
     current_time = datetime.now(UTC) if now is None else now.astimezone(UTC)
@@ -270,7 +279,11 @@ def verify_session_csrf_header(
     expected_session_csrf_token: str,
 ) -> None:
     """Verify ``X-CSRF-Token`` in constant time against ``auth_sessions.csrf_token``."""
-    if not isinstance(header_token, str) or not header_token:
+    if (
+        not isinstance(header_token, str)
+        or not header_token
+        or not header_token.isascii()
+    ):
         raise CsrfFailedError()
     if not verify_session_csrf_token(header_token, expected_session_csrf_token):
         raise CsrfFailedError()
@@ -281,7 +294,10 @@ def _extract_origin_from_referer(referer: str) -> str | None:
         return None
     if len(referer) > 2048:
         return None
-    parsed = urlsplit(referer.strip())
+    try:
+        parsed = urlsplit(referer.strip())
+    except ValueError:
+        return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         return None
     host = parsed.hostname.lower()

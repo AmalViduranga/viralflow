@@ -55,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.session_service = SessionService.from_settings(resolved_settings)
     application.state.password_hashing_service = None
     application.state.mfa_service = None
+    application.state.rate_limit_service = None
     application.state.trusted_origins = resolved_settings.trusted_origins_list
     application.state.trusted_proxies = resolved_settings.trusted_proxy_networks
 
