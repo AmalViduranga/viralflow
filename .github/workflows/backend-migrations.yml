@@ -75,7 +75,7 @@ jobs:
 
       - name: Run offline backend test suite
         working-directory: backend
-        run: python -m pytest -v
+        run: python -W error -m pytest -v
 
       - name: Verify Alembic migrations and constraints on PostgreSQL 17
         working-directory: backend
@@ -84,3 +84,11 @@ jobs:
           VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
           VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
         run: python scripts/verify_ci_migrations.py
+
+      - name: Verify PostgreSQL 17 auth integration and concurrency
+        working-directory: backend
+        env:
+          VIRALFLOW_ALLOW_CI_MIGRATION_TEST: "1"
+          VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: python scripts/verify_ci_auth_concurrency.py

@@ -240,13 +240,15 @@ def _create_sqlite_session_factory() -> tuple[sessionmaker[Session], object]:
                 id CHAR(36) PRIMARY KEY,
                 scope TEXT NOT NULL,
                 bucket_key TEXT NOT NULL,
-                failure_count INTEGER NOT NULL DEFAULT 0,
+                failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
                 window_started_at TIMESTAMP NOT NULL,
                 blocked_until TIMESTAMP,
                 last_attempt_at TIMESTAMP NOT NULL,
                 created_at TIMESTAMP NOT NULL,
                 updated_at TIMESTAMP NOT NULL,
-                UNIQUE (scope, bucket_key)
+                UNIQUE (scope, bucket_key),
+                CHECK (last_attempt_at >= window_started_at),
+                CHECK (blocked_until IS NULL OR blocked_until >= last_attempt_at)
             )
             """
         )
@@ -889,3 +891,87 @@ def test_complete_end_to_end_auth_rate_limiting_and_channel_ownership_authorizat
         ).status_code
         == 401
     )
+
+
+def test_rate_limit_out_of_order_timestamps_preserve_monotonic_invariants(
+    sqlite_env: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Out-of-order concurrent failure/reset timestamps never violate PG CHECK constraints."""
+    _, db = sqlite_env
+    service = RateLimitService(pepper=_PEPPER_STR.encode("utf-8"))
+    t1 = _BASE_NOW
+    t2 = _BASE_NOW + timedelta(seconds=5)
+    t3 = _BASE_NOW + timedelta(seconds=45)
+
+    # 1. Seed a failure at t1, then reset at t2 (window_started_at = last_attempt_at = t2).
+    service.record_failure(
+        db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t1
+    )
+    service.reset_bucket(
+        db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t2
+    )
+    db.commit()
+
+    # 2. A concurrent request holding an earlier timestamp t1 < t2 must NOT violate
+    #    ck_auth_rate_limits_last_attempt_gte_window_start.
+    status_after_late_fail = service.record_failure(
+        db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t1
+    )
+    db.commit()
+    assert status_after_late_fail.failure_count == 1
+    row = db.execute(
+        select(AuthRateLimit).where(
+            AuthRateLimit.scope == AuthRateLimitScope.LOGIN_ACCOUNT.value
+        )
+    ).scalar_one()
+    assert row.last_attempt_at.replace(tzinfo=UTC) >= row.window_started_at.replace(
+        tzinfo=UTC
+    )
+    assert row.last_attempt_at.replace(tzinfo=UTC) == t2
+
+    # 3. Push bucket into active cooldown at t3, then apply an older concurrent failure
+    #    at t1 where t1 + 30s < t3: blocked_until must stay >= last_attempt_at and never shrink.
+    for _ in range(5):
+        service.record_failure(
+            db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t3
+        )
+    db.commit()
+    db.expire_all()
+    row_at_t3 = db.execute(
+        select(AuthRateLimit).where(
+            AuthRateLimit.scope == AuthRateLimitScope.LOGIN_ACCOUNT.value
+        )
+    ).scalar_one()
+    assert row_at_t3.failure_count == 6
+    expected_blocked_t3 = t3 + timedelta(seconds=30)
+    assert row_at_t3.blocked_until.replace(tzinfo=UTC) == expected_blocked_t3
+
+    service.record_failure(
+        db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t1
+    )
+    db.commit()
+    db.expire_all()
+    row_after_skew = db.execute(
+        select(AuthRateLimit).where(
+            AuthRateLimit.scope == AuthRateLimitScope.LOGIN_ACCOUNT.value
+        )
+    ).scalar_one()
+    assert row_after_skew.failure_count == 7
+    assert row_after_skew.last_attempt_at.replace(tzinfo=UTC) == t3
+    assert row_after_skew.blocked_until.replace(tzinfo=UTC) == expected_blocked_t3
+
+    # 4. An earlier-timestamped reset_bucket(t1) preserves monotonic last_attempt_at == t3.
+    service.reset_bucket(
+        db, scope=AuthRateLimitScope.LOGIN_ACCOUNT, subject=_SYNTHETIC_EMAIL, now=t1
+    )
+    db.commit()
+    db.expire_all()
+    row_reset = db.execute(
+        select(AuthRateLimit).where(
+            AuthRateLimit.scope == AuthRateLimitScope.LOGIN_ACCOUNT.value
+        )
+    ).scalar_one()
+    assert row_reset.failure_count == 0
+    assert row_reset.blocked_until is None
+    assert row_reset.window_started_at.replace(tzinfo=UTC) == t3
+    assert row_reset.last_attempt_at.replace(tzinfo=UTC) == t3

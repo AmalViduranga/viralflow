@@ -267,14 +267,39 @@ class RateLimitService:
                 table.c.blocked_until <= current_time,
             ),
         )
+        # Keep timestamps monotonic under concurrent lock-wait skew so PostgreSQL
+        # CHECK constraints (last_attempt_at >= window_started_at and
+        # blocked_until >= last_attempt_at) can never fail when an earlier-timestamped
+        # request commits after a newer concurrent failure or reset_bucket() call.
+        next_last_attempt_at = case(
+            (table.c.last_attempt_at > current_time, table.c.last_attempt_at),
+            else_=current_time,
+        )
         next_failure_count = case(
             (window_expired, 1),
             else_=table.c.failure_count + 1,
         )
         next_window_started_at = case(
-            (window_expired, current_time),
+            (window_expired, next_last_attempt_at),
             else_=table.c.window_started_at,
         )
+
+        def _monotonic_blocked_until(candidate_dt: datetime):
+            at_least_last_attempt = case(
+                (table.c.last_attempt_at > candidate_dt, table.c.last_attempt_at),
+                else_=candidate_dt,
+            )
+            return case(
+                (
+                    and_(
+                        ~window_expired,
+                        table.c.blocked_until.is_not(None),
+                        table.c.blocked_until > at_least_last_attempt,
+                    ),
+                    table.c.blocked_until,
+                ),
+                else_=at_least_last_attempt,
+            )
 
         # Build deterministic progressive cooldown CASE expression using bind timestamps.
         cooldown_whens = []
@@ -286,10 +311,12 @@ class RateLimitService:
             cooldown_whens.append(
                 (
                     next_failure_count == threshold,
-                    current_time + timedelta(seconds=seconds),
+                    _monotonic_blocked_until(current_time + timedelta(seconds=seconds)),
                 )
             )
-        max_cooldown_until = current_time + timedelta(seconds=steps[-1])
+        max_cooldown_until = _monotonic_blocked_until(
+            current_time + timedelta(seconds=steps[-1])
+        )
         next_blocked_until = case(*cooldown_whens, else_=max_cooldown_until)
 
         initial_cooldown_sec = self._config.cooldown_for_failure_count(1)
@@ -319,8 +346,8 @@ class RateLimitService:
                 "failure_count": next_failure_count,
                 "window_started_at": next_window_started_at,
                 "blocked_until": next_blocked_until,
-                "last_attempt_at": current_time,
-                "updated_at": current_time,
+                "last_attempt_at": next_last_attempt_at,
+                "updated_at": next_last_attempt_at,
             },
         )
 
@@ -378,6 +405,10 @@ class RateLimitService:
         """Reset failure count and cooldown for a bucket after successful auth."""
         current_time = _resolve_now(now)
         key = self.bucket_key(scope=scope, subject=subject)
+        effective_time = case(
+            (AuthRateLimit.last_attempt_at > current_time, AuthRateLimit.last_attempt_at),
+            else_=current_time,
+        )
         try:
             db.execute(
                 update(AuthRateLimit)
@@ -387,10 +418,10 @@ class RateLimitService:
                 )
                 .values(
                     failure_count=0,
-                    window_started_at=current_time,
+                    window_started_at=effective_time,
                     blocked_until=None,
-                    last_attempt_at=current_time,
-                    updated_at=current_time,
+                    last_attempt_at=effective_time,
+                    updated_at=effective_time,
                 )
                 .execution_options(synchronize_session=False)
             )
