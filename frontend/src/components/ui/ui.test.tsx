@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "@/app/ThemeProvider";
@@ -111,32 +112,34 @@ describe("UI component primitives and accessibility", () => {
     expect(container.querySelector("[aria-hidden='true'].h-4.w-24")).not.toBeNull();
   });
 
-  it("toggles dark and light themes via click and keyboard and persists only theme key", async () => {
+  it("toggles dark and light themes under StrictMode with dynamic action label (no aria-pressed)", async () => {
     const user = userEvent.setup();
 
     render(
-      <ThemeProvider>
-        <ThemeToggle showLabel />
-      </ThemeProvider>,
+      <StrictMode>
+        <ThemeProvider>
+          <ThemeToggle showLabel />
+        </ThemeProvider>
+      </StrictMode>,
     );
 
     const toggle = screen.getByRole("button", { name: "Switch to light theme" });
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(toggle).not.toHaveAttribute("aria-pressed");
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    // Initial mount must not write localStorage before user changes theme.
+    expect(window.localStorage.length).toBe(0);
 
     await user.click(toggle);
-    expect(screen.getByRole("button", { name: "Switch to dark theme" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    const darkToggle = screen.getByRole("button", { name: "Switch to dark theme" });
+    expect(darkToggle).not.toHaveAttribute("aria-pressed");
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(window.localStorage.length).toBe(1);
 
-    // Keyboard activation toggles back to dark
-    const darkToggle = screen.getByRole("button", { name: "Switch to dark theme" });
+    // Keyboard activation toggles cleanly back to dark even under StrictMode.
     darkToggle.focus();
     await user.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: "Switch to light theme" })).toBeInTheDocument();
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
   });

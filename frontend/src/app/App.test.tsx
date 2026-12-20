@@ -1,34 +1,29 @@
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "@/app/App";
 import { ThemeProvider } from "@/app/ThemeProvider";
 
-describe("App branded foundation shell", () => {
+describe("App root shell", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.history.pushState({}, "", "/");
   });
 
-  it("renders the branded dark-default ViralFlow shell and toggles theme cleanly", async () => {
-    const user = userEvent.setup();
-
+  it("redirects root / to /overview inside the responsive AppShell with skip link", () => {
     render(
       <ThemeProvider>
         <App />
       </ThemeProvider>,
     );
 
+    expect(screen.getByRole("link", { name: "Skip to main content" })).toHaveAttribute(
+      "href",
+      "#main-content",
+    );
     expect(screen.getByRole("banner")).toBeInTheDocument();
-    expect(screen.getByRole("main")).toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", { level: 1, name: "ViralFlow Admin Design System" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("/api/v1")).toBeInTheDocument();
-    expect(screen.getByText("dark mode")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Switch to light theme" }));
-    expect(screen.getByText("light mode")).toBeInTheDocument();
-    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(screen.getByRole("main")).toHaveAttribute("id", "main-content");
+    expect(screen.getByRole("heading", { level: 1, name: "Overview" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/overview");
   });
 });

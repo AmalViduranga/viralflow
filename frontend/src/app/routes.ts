@@ -1,0 +1,101 @@
+import {
+  LayoutGrid,
+  type LucideIcon,
+  MonitorSmartphone,
+  SlidersHorizontal,
+  Tv,
+} from "lucide-react";
+
+export const ROUTES = {
+  ROOT: "/",
+  LOGIN: "/login",
+  OVERVIEW: "/overview",
+  CHANNELS: "/channels",
+  SESSIONS: "/sessions",
+  SETTINGS: "/settings",
+} as const;
+
+export type AppRoutePath = (typeof ROUTES)[keyof typeof ROUTES];
+export type NavGroupId = "workspace" | "account";
+
+export interface NavItemConfig {
+  readonly id: string;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly path: AppRoutePath;
+  readonly icon: LucideIcon;
+  readonly group: NavGroupId;
+  readonly mobilePrimary: boolean;
+}
+
+export interface NavGroupConfig {
+  readonly id: NavGroupId;
+  readonly label: string;
+}
+
+export const NAV_GROUPS: readonly NavGroupConfig[] = [
+  { id: "workspace", label: "Workspace" },
+  { id: "account", label: "Account" },
+] as const;
+
+export const NAV_ITEMS: readonly NavItemConfig[] = [
+  {
+    id: "overview",
+    label: "Overview",
+    shortLabel: "Overview",
+    path: ROUTES.OVERVIEW,
+    icon: LayoutGrid,
+    group: "workspace",
+    mobilePrimary: true,
+  },
+  {
+    id: "channels",
+    label: "Channels",
+    shortLabel: "Channels",
+    path: ROUTES.CHANNELS,
+    icon: Tv,
+    group: "workspace",
+    mobilePrimary: true,
+  },
+  {
+    id: "sessions",
+    label: "Sessions",
+    shortLabel: "Sessions",
+    path: ROUTES.SESSIONS,
+    icon: MonitorSmartphone,
+    group: "account",
+    mobilePrimary: true,
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    shortLabel: "Settings",
+    path: ROUTES.SETTINGS,
+    icon: SlidersHorizontal,
+    group: "account",
+    mobilePrimary: false,
+  },
+] as const;
+
+export const MOBILE_PRIMARY_NAV_ITEMS: readonly NavItemConfig[] = NAV_ITEMS.filter(
+  (item) => item.mobilePrimary,
+);
+
+export const MOBILE_SECONDARY_NAV_ITEMS: readonly NavItemConfig[] = NAV_ITEMS.filter(
+  (item) => !item.mobilePrimary,
+);
+
+export function getNavItemsByGroup(group: NavGroupId): readonly NavItemConfig[] {
+  return NAV_ITEMS.filter((item) => item.group === group);
+}
+
+export function getRouteTitle(pathname: string): string {
+  const matched = NAV_ITEMS.find((item) => item.path === pathname);
+  if (matched) {
+    return matched.label;
+  }
+  if (pathname === ROUTES.LOGIN) {
+    return "Sign in";
+  }
+  return "Not found";
+}

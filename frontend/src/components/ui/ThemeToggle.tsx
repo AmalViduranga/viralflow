@@ -20,7 +20,6 @@ export function ThemeToggle({ className, showLabel = false }: ThemeToggleProps) 
       size={showLabel ? "sm" : "icon"}
       onClick={toggleTheme}
       aria-label={actionLabel}
-      aria-pressed={!isDark}
       title={actionLabel}
       className={cn(showLabel && "px-3", className)}
     >

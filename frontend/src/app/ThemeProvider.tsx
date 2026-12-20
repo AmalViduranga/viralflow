@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ThemeContext, type ThemeContextValue } from "@/hooks/useTheme";
 import { applyThemeToDocument, readStoredTheme, type Theme, writeStoredTheme } from "@/lib/theme";
@@ -10,24 +10,23 @@ export interface ThemeProviderProps {
 
 export function ThemeProvider({ children, initialTheme }: ThemeProviderProps) {
   const [theme, setThemeState] = useState<Theme>(() => initialTheme ?? readStoredTheme());
+  const shouldPersistRef = useRef(false);
 
   useEffect(() => {
     applyThemeToDocument(theme);
+    if (shouldPersistRef.current) {
+      writeStoredTheme(theme);
+    }
   }, [theme]);
 
   const setTheme = useCallback((nextTheme: Theme) => {
+    shouldPersistRef.current = true;
     setThemeState(nextTheme);
-    applyThemeToDocument(nextTheme);
-    writeStoredTheme(nextTheme);
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setThemeState((current) => {
-      const nextTheme: Theme = current === "dark" ? "light" : "dark";
-      applyThemeToDocument(nextTheme);
-      writeStoredTheme(nextTheme);
-      return nextTheme;
-    });
+    shouldPersistRef.current = true;
+    setThemeState((current) => (current === "dark" ? "light" : "dark"));
   }, []);
 
   const value = useMemo<ThemeContextValue>(
