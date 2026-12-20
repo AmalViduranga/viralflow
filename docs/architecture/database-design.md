@@ -1,6 +1,6 @@
 # ViralFlow Database Design
 
-> **Status:** Approved architecture specification (VF-007). The initial four core ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) are implemented in `backend/app/models/` (VF-008), and the initial self-contained Alembic migration revision (`c6706b1eb6ae_create_initial_core_tables.py`) has passed GitHub Actions PostgreSQL 17 CI verification and has been applied and verified with zero schema drift (`alembic check`) on the dedicated development PostgreSQL 17 database (VF-008.1). The remaining 13 domain tables and production database deployment remain **planned** for future tasks. See [Database ER Diagrams](database-erd.md) and [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md).
+> **Status:** Approved database specification (`22` total planned tables: `10` application tables + `alembic_version` implemented, PostgreSQL 17 CI-verified, and applied with zero drift to the Neon development database — `4` core tables in `VF-008`/`VF-008.1` via `c6706b1eb6ae`, and `5` authentication tables + `audit_logs` + `ux_users_single_admin` in `VF-010`–`VF-016` via additive revision `41b22b63caf2`; `12` remaining domain tables planned for later milestones). Administrator bootstrap, frontend UI, AI worker, and production deployment remain pending. See [Authentication Architecture](authentication-design.md), [Database ER Diagrams](database-erd.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
 
 ## 1. Current Repository Baseline vs. Planned Schema
 
@@ -11,9 +11,10 @@
 | Shared `Base(DeclarativeBase)` with PostgreSQL constraint naming convention | Implemented (`backend/app/db/base.py`) |
 | Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented, CI-verified on PostgreSQL 17, and applied to the development database (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
 | Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
-| Disposable PostgreSQL 17 CI migration/constraint workflow | Implemented & verified (`.github/workflows/backend-migrations.yml`, `backend/scripts/verify_ci_migrations.py`) — VF-008.1 |
-| Remaining 13 ORM domain models, subsequent migrations, & production deployment | **Planned (VF-009+)** |
-| Auth, scheduler, AI worker, quota reservations, publishing, and media cleanup | **Planned (VF-009+)** |
+| Disposable PostgreSQL 17 CI migration, constraint & concurrency workflow + Linux ARM64 runtime CI | Implemented & verified (`.github/workflows/backend-migrations.yml`, `verify_ci_migrations.py`, `verify_ci_auth_concurrency.py`, `verify_ci_arm64_runtime.py`) — `VF-008.1`, `VF-015`, `VF-016A` |
+| Authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`), `audit_logs`, & `ux_users_single_admin` (`41b22b63caf2`) | Implemented, CI-verified on PostgreSQL 17, and applied with zero drift to the Neon development database (`VF-010`–`VF-016B`; 0 admin rows, bootstrap pending) |
+| Authentication, MFA, CSRF, PostgreSQL rate limiting, channel-ownership authz, & admin CLI | Implemented & verified (`backend/app/auth/`, `backend/app/api/routes/auth.py`, `backend/app/cli/auth.py`) — `VF-011`–`VF-016` |
+| Remaining 12 domain tables (`trends`..`api_usage`), scheduler, AI worker, quota reservations, publishing, media cleanup, frontend UI, & production deployment | **Planned (Future Milestones)** |
 
 ## 2. Product Decisions Governing the Schema
 
@@ -41,7 +42,7 @@ These launch decisions are fixed inputs to the data model:
 - **Nullability:** Columns are `NOT NULL` unless explicitly marked nullable (`Yes`).
 - **Naming Convention Note (`backend/app/db/base.py`):** Existing `Base.metadata` uses `%(column_0_name)s` for `uq` and `fk` names. Because several tables below define multiple composite unique constraints or composite foreign keys starting with `channel_id` (for example, `videos` and `publications`), VF-008+ must either assign explicit constraint names on multi-column constraints or update `NAMING_CONVENTION` to use `%(column_0_N_name)s` before generating the first migration.
 
-## 4. Complete 17-Table Catalog
+## 4. Complete 22-Table Catalog (17 Core Domain + 5 Proposed Authentication)
 
 ### Group A — Ownership and Configuration (VF-008 Initial Slice)
 
@@ -60,7 +61,8 @@ Private administrator accounts (initially only the bootstrap operator; no public
 | `updated_at` | `timestamptz` | No | `now()` | UTC last update instant |
 
 - **Unique index** — `CREATE UNIQUE INDEX ux_users_email_lower ON users (lower(email))`. Use the same expression for email lookups. Normalize surrounding whitespace before storing or searching.
-- **Deletion Rules:** Referenced by `channels.owner_id` (`ON DELETE RESTRICT`) and `audit_logs.actor_id` (`ON DELETE RESTRICT`). Deactivate via `is_active = false`.
+- **Proposed Additive Single-Admin Invariant (`VF-010`):** Add `CREATE UNIQUE INDEX ux_users_single_admin ON users ((true))` in a new additive migration (without modifying applied revision `c6706b1eb6ae`) to enforce at most one administrator row atomically inside PostgreSQL.
+- **Deletion Rules:** Referenced by `channels.owner_id` (`ON DELETE RESTRICT`), `audit_logs.actor_id` (`ON DELETE RESTRICT`), and (planned for `VF-010`) `auth_sessions.user_id`, `auth_challenges.user_id`, `auth_totp_credentials.user_id`, and `auth_recovery_codes.user_id` (`ON DELETE RESTRICT`). Deactivate via `is_active = false`.
 
 #### 2. `channels`
 
@@ -409,6 +411,125 @@ Sanitized, append-only operational audit trail (`actor_id IS NULL` denotes autom
 
 - **Unique / Indexes:** `I(channel_id, created_at)`, `I(actor_id, created_at)`, `I(entity_type, entity_id)`.
 - **Deletion Rules:** Append-only; never deleted during normal operations.
+- **Authentication Reuse (`VF-009` / `VF-010`):** Reused without a separate auth-audit table for security events (`channel_id = NULL`, `actor_id` set for authenticated actions or `NULL` for failed/unauthenticated login attempts). Pulled forward into `VF-010`.
+
+---
+
+### Group E — Proposed Authentication & Access Control Tables (`VF-009` Design — Planned for `VF-010`, Not Yet Implemented)
+
+These five tables extend the original 17-table domain model to **22 total planned tables** without introducing Redis or modifying applied migration `c6706b1eb6ae`. See [Authentication Architecture](authentication-design.md) for full lifecycle and security rules.
+
+#### 18. `auth_sessions`
+
+Server-side, multi-device browser sessions for the private administrator. Stores only SHA-256 digests of opaque session tokens.
+
+| Column | Type | Nullable | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `user_id` | `uuid` | No | — | `FK → users(id) ON DELETE RESTRICT` |
+| `token_digest` | `text` | No | — | `UNIQUE(token_digest)`; SHA-256 hex digest of 256-bit opaque cookie token; never store raw token |
+| `csrf_token` | `text` | No | — | Per-session synchronizer CSRF token (256-bit CSPRNG); never logged |
+| `device_label` | `text` | No | — | Sanitized short client summary (e.g., `Chrome on Windows`, `Safari on iOS`) |
+| `ip_prefix` | `text` | Yes | `NULL` | Privacy-minimized network hint (e.g., `/24` IPv4 or `/48` IPv6); never used for strict IP binding |
+| `created_at` | `timestamptz` | No | `now()` | UTC |
+| `last_activity_at` | `timestamptz` | No | `now()` | Throttled atomic update (at most once/60s on interactive requests; unchanged by server-classified non-extending polling routes or optional background poll header); `CHECK (last_activity_at >= created_at)` |
+| `idle_expires_at` | `timestamptz` | No | — | Default `created_at + 30 minutes`, capped at `absolute_expires_at`; `CHECK (idle_expires_at > created_at AND idle_expires_at <= absolute_expires_at)` |
+| `absolute_expires_at` | `timestamptz` | No | — | Default `created_at + 24 hours`; `CHECK (absolute_expires_at > created_at)` |
+| `revoked_at` | `timestamptz` | Yes | `NULL` | UTC revocation instant; `CHECK (revoked_at IS NULL OR revoked_at >= created_at)` |
+| `revoke_reason` | `text` | Yes | `NULL` | `CHECK (revoke_reason IS NULL OR revoke_reason IN ('logout','logout_all','remote_revoke','password_change','password_reset','mfa_recovery','session_rotated','session_limit_exceeded','admin_revoke_all','admin_disabled'))` and `CHECK (revoked_at IS NULL OR revoke_reason IS NOT NULL)` |
+
+- **Unique / Indexes:** `U(token_digest)`, `I(user_id, revoked_at, absolute_expires_at)`, `I(absolute_expires_at)`, `I(idle_expires_at)`.
+- **Deletion & Retention:** `ON DELETE RESTRICT` to `users`. Expired/revoked rows retained for 7 days for recent incident visibility, then purged by periodic cleanup.
+- **Transaction Boundaries:** Session creation locks `users` (`FOR UPDATE`) to enforce at most **10 concurrent active sessions** (atomically revoking the oldest active session(s) by `(last_activity_at ASC, created_at ASC, id ASC)` with `revoke_reason = 'session_limit_exceeded'` when at cap). Interactive activity extension updates atomically with `WHERE id = :id AND revoked_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now() AND last_activity_at <= now() - interval '60 seconds'`, capping `idle_expires_at = LEAST(now() + interval '30 minutes', absolute_expires_at)`. Session creation, rotation, and revocation commit atomically alongside the corresponding `audit_logs` entry.
+
+#### 19. `auth_challenges`
+
+Short-lived (5-minute) pre-authentication challenges issued after primary password verification. Kept strictly separate from `auth_sessions` so a password-only challenge can never pass protected-route session checks.
+
+| Column | Type | Nullable | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `user_id` | `uuid` | No | — | `FK → users(id) ON DELETE RESTRICT` |
+| `token_digest` | `text` | No | — | `UNIQUE(token_digest)`; SHA-256 hex digest of opaque `HttpOnly` challenge cookie (`__Host-vf_challenge`, `Path=/`, `SameSite=Strict`, `Domain` omitted) |
+| `purpose` | `text` | No | — | `CHECK (purpose IN ('mfa_verify','mfa_enroll'))` |
+| `attempt_count` | `integer` | No | `0` | `CHECK (attempt_count >= 0 AND attempt_count <= max_attempts)` |
+| `max_attempts` | `integer` | No | `5` | `CHECK (max_attempts > 0)` |
+| `device_label` | `text` | No | — | Sanitized client summary carried forward on session promotion |
+| `ip_prefix` | `text` | Yes | `NULL` | Privacy-minimized network hint |
+| `expires_at` | `timestamptz` | No | — | `CHECK (expires_at > created_at)` (default `created_at + 5 minutes`) |
+| `consumed_at` | `timestamptz` | Yes | `NULL` | Set atomically upon successful MFA verification, enrollment confirmation, or recovery-code redemption; `CHECK (consumed_at IS NULL OR consumed_at >= created_at)` |
+| `revoked_at` | `timestamptz` | Yes | `NULL` | Set atomically when invalidated by replacement login, password reset/change, MFA reset, `logout-all`, or CLI `revoke-all-sessions`; `CHECK (revoked_at IS NULL OR revoked_at >= created_at)` |
+| `created_at` | `timestamptz` | No | `now()` | UTC |
+
+- **Unique / Indexes:** `U(token_digest)`, parent composite unique `U(user_id, id)` (for pending TOTP enrollment binding), `I(user_id, expires_at)`, `I(expires_at)`.
+- **Checks:** `NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL)`.
+- **Deletion & Retention:** `ON DELETE RESTRICT` to `users` and from `auth_totp_credentials(user_id, enrollment_challenge_id)`. Periodic cleanup first disables any abandoned `pending` `auth_totp_credentials` referencing expired/revoked challenges (clearing `enrollment_challenge_id = NULL`), then purges expired/consumed/revoked `auth_challenges` rows older than 24 hours.
+- **Transaction Boundaries:** Every MFA completion (`mfa/verify`, `mfa/enroll/confirm`, `mfa/recovery`) executes an atomic guarded consumption (`UPDATE auth_challenges SET consumed_at = now() WHERE id = :cid AND purpose = :expected AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now() AND attempt_count < max_attempts RETURNING id`) inside the same transaction as TOTP/recovery verification, new `auth_sessions` insertion, and `users.last_login_at` update; zero updated rows triggers full rollback (`401 invalid_challenge`) so concurrent requests can never promote one challenge into multiple sessions.
+
+#### 20. `auth_totp_credentials`
+
+RFC 6238 TOTP credential state for the administrator. Secrets are stored strictly as AEAD-encrypted ciphertext with external key references (`key_version`).
+
+| Column | Type | Nullable | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `user_id` | `uuid` | No | — | `FK → users(id) ON DELETE RESTRICT` |
+| `enrollment_challenge_id` | `uuid` | Yes | `NULL` | Composite `FK (user_id, enrollment_challenge_id) → auth_challenges(user_id, id) ON DELETE RESTRICT`; required while `status = 'pending'`, cleared to `NULL` on transition to `active` or `disabled` |
+| `secret_ciphertext` | `text` | No | — | AES-256-GCM ciphertext (with `user_id` AAD); never plaintext; excluded from `__repr__` and logs |
+| `key_version` | `text` | No | — | External encryption key version identifier for key rotation (`TOTP_ENCRYPTION_KEYS`) |
+| `algorithm` | `text` | No | `'SHA1'` | `CHECK (algorithm IN ('SHA1','SHA256','SHA512'))` |
+| `digits` | `integer` | No | `6` | `CHECK (digits IN (6, 8))` |
+| `period_seconds` | `integer` | No | `30` | `CHECK (period_seconds = 30)` |
+| `status` | `text` | No | `'pending'` | `CHECK (status IN ('pending','active','disabled'))` |
+| `last_used_step` | `bigint` | Yes | `NULL` | Monotonic 30-second TOTP counter preventing replay; `CHECK (last_used_step IS NULL OR last_used_step >= 0)` |
+| `confirmed_at` | `timestamptz` | Yes | `NULL` | Required when `status = 'active'` (`CHECK (status <> 'active' OR confirmed_at IS NOT NULL)`) |
+| `disabled_at` | `timestamptz` | Yes | `NULL` | Required when `status = 'disabled'` (`CHECK (status <> 'disabled' OR disabled_at IS NOT NULL)`) |
+| `created_at` | `timestamptz` | No | `now()` | UTC |
+| `updated_at` | `timestamptz` | No | `now()` | UTC |
+
+- **Unique / Indexes:** Partial unique `ux_auth_totp_credentials_user_active` on `(user_id) WHERE status = 'active'`, partial unique `ux_auth_totp_credentials_user_pending` on `(user_id) WHERE status = 'pending'`, partial unique `ux_auth_totp_credentials_enrollment_challenge` on `(enrollment_challenge_id) WHERE enrollment_challenge_id IS NOT NULL`, `I(user_id, status)`.
+- **Checks:** `CHECK ((status = 'pending' AND enrollment_challenge_id IS NOT NULL) OR (status <> 'pending' AND enrollment_challenge_id IS NULL))`.
+- **Deletion & Retention:** `ON DELETE RESTRICT` to `users`. Preserve disabled historical metadata or purge ciphertext on explicit rotation/reset per operator policy.
+- **Transaction Boundaries:** Verification locks the active row (`SELECT ... FOR UPDATE`), checks `matched_step > COALESCE(last_used_step, -1)`, and updates `last_used_step` atomically. Enrollment confirmation locks both the `mfa_enroll` challenge and the `pending` TOTP row (`FOR UPDATE`), verifies `pending.enrollment_challenge_id = challenge.id`, transitions `status = 'active'` (`confirmed_at = now()`, `enrollment_challenge_id = NULL`), and consumes the challenge in one transaction. Emergency CLI `reset-mfa` atomically disables both `active` and `pending` rows (`disabled_at = now()`, `enrollment_challenge_id = NULL`).
+
+#### 21. `auth_recovery_codes`
+
+Single-use offline MFA recovery codes (10 per batch). Stores only keyed cryptographic digests; plaintext codes are shown once on generation and never persisted.
+
+| Column | Type | Nullable | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `user_id` | `uuid` | No | — | `FK → users(id) ON DELETE RESTRICT` |
+| `batch_id` | `uuid` | No | — | Groups a generated set of 10 codes for atomic batch revocation |
+| `code_digest` | `text` | No | — | Keyed HMAC-SHA256 digest of normalized recovery code; excluded from `__repr__` and logs |
+| `used_at` | `timestamptz` | Yes | `NULL` | Set once on atomic consumption; `CHECK (used_at IS NULL OR used_at >= created_at)` |
+| `revoked_at` | `timestamptz` | Yes | `NULL` | Set when superseded by regeneration or CLI MFA reset; `CHECK (revoked_at IS NULL OR revoked_at >= created_at)` |
+| `created_at` | `timestamptz` | No | `now()` | UTC |
+
+- **Unique / Indexes:** `U(user_id, code_digest)`, `I(user_id, batch_id)`, partial `I(user_id) WHERE used_at IS NULL AND revoked_at IS NULL`.
+- **Checks:** `NOT (used_at IS NOT NULL AND revoked_at IS NOT NULL)`.
+- **Deletion & Retention:** `ON DELETE RESTRICT` to `users`; consumed/revoked rows retained for audit traceability.
+- **Transaction Boundaries:** Atomic single-use redemption via `UPDATE auth_recovery_codes SET used_at = now() WHERE user_id = :u AND code_digest = :d AND used_at IS NULL AND revoked_at IS NULL RETURNING id`.
+
+#### 22. `auth_rate_limits`
+
+PostgreSQL-backed progressive throttling buckets for login, MFA, and recovery endpoints (avoids Redis on the 2 GiB RAM target). Intentionally has no foreign key to `users` so unknown-email throttling never leaks account existence.
+
+| Column | Type | Nullable | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
+| `scope` | `text` | No | — | `CHECK (scope IN ('login_account','login_ip','mfa_verify','recovery_verify'))` |
+| `bucket_key` | `text` | No | — | Keyed HMAC-SHA256 digest of normalized email or trusted client IP (no raw PII stored) |
+| `failure_count` | `integer` | No | `0` | `CHECK (failure_count >= 0)` |
+| `window_started_at` | `timestamptz` | No | `now()` | Start of active failure-counting window |
+| `blocked_until` | `timestamptz` | Yes | `NULL` | Progressive temporary cooldown expiry; `CHECK (blocked_until IS NULL OR blocked_until >= last_attempt_at)` |
+| `last_attempt_at` | `timestamptz` | No | `now()` | `CHECK (last_attempt_at >= window_started_at)` |
+| `created_at` | `timestamptz` | No | `now()` | UTC |
+| `updated_at` | `timestamptz` | No | `now()` | UTC |
+
+- **Unique / Indexes:** `U(scope, bucket_key)`, `I(blocked_until)`, `I(last_attempt_at)`.
+- **Deletion & Retention:** Stale buckets with `last_attempt_at < now() - interval '24 hours'` and expired `blocked_until` are purged periodically.
+- **Transaction Boundaries:** Updated atomically with `INSERT ... ON CONFLICT (scope, bucket_key) DO UPDATE` under row lock so concurrent brute-force requests cannot bypass failure counters.
 
 ---
 
@@ -435,6 +556,16 @@ PostgreSQL `MATCH SIMPLE` semantics automatically allow nullable optional refere
 - Lock `channel_settings` (`SELECT ... FOR UPDATE`) when planning a channel's local calendar day (`local_date` in `channel_settings.timezone`).
 - Reserve up to `daily_target` slots (`slot_no` `1..N`), converting each configured window into UTC `planned_at`. Repeated scheduler runs hit `U(channel_id, local_date, slot_no)` and reuse existing slots.
 - Edits to `channel_settings` apply from the next local day. Missed slots are skipped rather than publishing a backlog in a burst.
+
+### Authentication Concurrency & Race-Condition Controls (`VF-009` Design)
+- **Concurrent Administrator Bootstrap:** Enforced by PostgreSQL unique index `ux_users_single_admin ON users ((true))`; concurrent bootstrap commands serialize inside PostgreSQL and the loser receives `SQLSTATE 23505`.
+- **Concurrent Login Attempts:** Rate-limit counters update atomically via `INSERT ... ON CONFLICT (scope, bucket_key) DO UPDATE`, while each valid login revokes any stale incoming challenge cookie (`revoked_at = now()`) and generates an independent `auth_challenges` row.
+- **Atomic Challenge Consumption & Enrollment Binding:** Every MFA completion (`mfa/verify`, `mfa/enroll/confirm`, `mfa/recovery`) atomically consumes its challenge via `UPDATE auth_challenges SET consumed_at = now() WHERE id = :cid AND purpose = :expected AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now() AND attempt_count < max_attempts RETURNING id`. Zero affected rows triggers full transaction rollback (`401 invalid_challenge`), preventing concurrent requests from promoting one challenge into multiple sessions. Pending TOTP enrollments are bound via `auth_totp_credentials(user_id, enrollment_challenge_id) → auth_challenges(user_id, id)` so an unrelated or expired challenge can never confirm a pending enrollment.
+- **TOTP Replay Prevention:** `POST /api/v1/auth/mfa/verify` acquires `SELECT ... FOR UPDATE` on the active `auth_totp_credentials` row, verifies `matched_step > COALESCE(last_used_step, -1)`, and commits `last_used_step = matched_step` atomically with `auth_challenges.consumed_at = now()`.
+- **Recovery Code Reuse Prevention:** Consumed via single atomic `UPDATE auth_recovery_codes SET used_at = now() WHERE user_id = :u AND code_digest = :d AND used_at IS NULL AND revoked_at IS NULL RETURNING id` in the same transaction as atomic challenge consumption; two concurrent submissions cannot both affect a row.
+- **Atomic Session Expiry & Max Concurrent Session Cap (`10`):** Interactive activity extension executes a guarded `UPDATE` (`WHERE revoked_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now()`) capping `idle_expires_at = LEAST(now() + interval '30 minutes', absolute_expires_at)`. New session creation locks `users` (`FOR UPDATE`), counts active sessions, and atomically revokes the oldest active session(s) (`revoke_reason = 'session_limit_exceeded'`) whenever active count `>= 10`.
+- **Session Revocation & Stale-Challenge Invalidation:** Single-device revocation uses idempotent `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = :r WHERE ... AND revoked_at IS NULL`. `logout-all`, CLI `revoke-all-sessions`, `password/change`, CLI `reset-password`, and CLI `reset-mfa` all atomically invalidate outstanding `auth_challenges` (`revoked_at = now()`) inside the same transaction so pre-existing challenges cannot promote to new sessions afterward.
+- **Password Reset vs. Emergency MFA Reset Atomicity:** CLI `reset-password` and web `password/change` run in one transaction that updates `users.password_hash` + `updated_at = now()`, revokes affected `auth_sessions`, invalidates open `auth_challenges`, **preserves active `auth_totp_credentials`**, and appends `audit_logs`. CLI `reset-mfa` runs in one transaction that disables all `active` and `pending` `auth_totp_credentials`, revokes unused `auth_recovery_codes`, revokes all active `auth_sessions`, invalidates all open `auth_challenges`, forces fresh mandatory enrollment on next login, and appends `auth.mfa_reset_cli` to `audit_logs`. Any failure rolls back the full transaction.
 
 ### Production, Single Renderer & Lease Recovery
 - Workers claim due jobs (`status IN ('queued','retry_wait') AND run_after <= now()`) atomically with `FOR UPDATE SKIP LOCKED` in a short transaction, setting `status = 'running'`, `lease_until`, and a unique `lease_token`, then releasing the DB transaction before running FFmpeg or external API calls.
@@ -489,10 +620,12 @@ VF-007 delivers architecture documentation only. Permanent Alembic migrations mu
 | **VF-007** *(completed)* | Architecture docs, ERDs, ADR only | Approved 17-table design, ER diagrams, and ADR-0001 |
 | **VF-008** *(implemented)* | `users` → `channels` → `channel_settings` → `social_accounts` | First 4 ORM models implemented with explicit composite constraint/index names and offline PostgreSQL DDL tests (`backend/app/models/`, `backend/tests/test_models.py`) |
 | **VF-008.1** *(implemented & verified)* | Initial Alembic revision `c6706b1eb6ae` (`create initial core tables`) & CI PG 17 verifier | Self-contained migration verified on disposable PostgreSQL 17 in GitHub Actions CI (upgrade, runtime constraints, downgrade, re-upgrade, drift check) and applied once to the dedicated development PostgreSQL 17 database with read-only schema and zero-drift (`alembic check`) verification |
-| **VF-009 / VF-010** | Private admin auth, access controls, channel & preference APIs | Uses VF-008 tables |
+| **VF-009** *(proposed — design for review)* | Authentication architecture, API contract, STRIDE threat model, ADR-0002, & 5-table DB extension | Documentation only (`docs/architecture/authentication-design.md`, `docs/api/authentication-api.md`, `docs/architecture/authentication-threat-model.md`, `docs/decisions/0002-authentication-architecture.md`) |
+| **VF-010** *(implemented locally — offline verified)* | `auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`, `audit_logs`, & `ux_users_single_admin` | Additive Alembic migration `41b22b63caf2` chained to `c6706b1eb6ae` (preserving `c6706b1eb6ae` byte-for-byte); 6 ORM models & offline DDL/SQL/parity tests passing (**pending live PostgreSQL 17 CI and Neon dev application**) |
+| **VF-011 – VF-016** *(planned)* | Argon2id CLI bootstrap/reset, multi-device sessions, TOTP MFA & recovery, CSRF/rate limiting/auth guards, CI tests, & dev DB verification | Completes Milestone 02 (`Authentication & Access Control`) |
 | **Later Increment 1** | `trends`, `schedules`, `content_ideas`, `scripts`, `videos`, `media_assets` | Strictly ordered by FK dependencies |
 | **Later Increment 2** | `publications` | Depends on `channels`, `videos`, `social_accounts` |
 | **Later Increment 3** | `jobs`, `job_attempts`, `publication_attempts` | Depends on `schedules`, `videos`, `publications` |
-| **Later Increment 4** | `api_usage`, `audit_logs`, `analytics_snapshots` | Depends on `users`, `channels`, `jobs`, `publications` |
+| **Later Increment 4** | `api_usage`, `analytics_snapshots` | Depends on `jobs`, `publications` (`audit_logs` delivered earlier in `VF-010`) |
 
 Unattended automated publishing must remain disabled until quota enforcement, external credential resolution, retry/reconciliation logic, automated checks, and media cleanup are all implemented and verified.

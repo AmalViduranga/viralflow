@@ -44,6 +44,18 @@ from app.models import (
 )
 
 EXPECTED_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
+EXPECTED_ALL_TABLES = {
+    "users",
+    "channels",
+    "channel_settings",
+    "social_accounts",
+    "auth_sessions",
+    "auth_challenges",
+    "auth_totp_credentials",
+    "auth_recovery_codes",
+    "auth_rate_limits",
+    "audit_logs",
+}
 
 
 def _compile_table_ddl(table_name: str) -> str:
@@ -56,15 +68,16 @@ def _compile_table_ddl(table_name: str) -> str:
     return "\n".join(statements)
 
 
-def test_exactly_four_core_models_registered_on_shared_base() -> None:
-    """Central model hub registers exactly the four VF-008 models on Base.metadata."""
+def test_core_and_auth_models_registered_on_shared_base() -> None:
+    """Central model hub registers the 4 core and 6 auth/audit models on Base.metadata."""
     assert db_models.Base is Base
     for model_cls in (User, Channel, ChannelSettings, SocialAccount):
         assert issubclass(model_cls, Base)
         assert model_cls.metadata is Base.metadata
 
-    assert set(Base.metadata.tables.keys()) == set(EXPECTED_TABLES)
-    assert [table.name for table in Base.metadata.sorted_tables] == EXPECTED_TABLES
+    assert set(Base.metadata.tables.keys()) == EXPECTED_ALL_TABLES
+    sorted_names = [table.name for table in Base.metadata.sorted_tables]
+    assert [name for name in sorted_names if name in EXPECTED_TABLES] == EXPECTED_TABLES
 
 
 def test_mappers_configure_cleanly() -> None:
@@ -513,6 +526,7 @@ def test_postgresql_ddl_compilation_includes_expected_clauses() -> None:
     assert "TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL" in users_ddl
     assert "CONSTRAINT pk_users PRIMARY KEY (id)" in users_ddl
     assert "CREATE UNIQUE INDEX ux_users_email_lower ON users (lower(email))" in users_ddl
+    assert "CREATE UNIQUE INDEX ux_users_single_admin ON users ((true))" in users_ddl
 
     channels_ddl = _compile_table_ddl("channels")
     assert "status TEXT DEFAULT 'draft' NOT NULL" in channels_ddl
@@ -590,7 +604,9 @@ def test_importing_models_creates_no_database_engine_or_connection() -> None:
             "with patch.object(sqlalchemy, 'create_engine', side_effect=AssertionError('unexpected engine')):",
             "    import app.models",
             "    from app.db import models",
-            "    assert [t.name for t in models.Base.metadata.sorted_tables] == ['users', 'channels', 'channel_settings', 'social_accounts']",
+            "    names = [t.name for t in models.Base.metadata.sorted_tables]",
+            "    assert set(names) == {'users', 'channels', 'channel_settings', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "    assert [n for n in names if n in ('users', 'channels', 'channel_settings', 'social_accounts')] == ['users', 'channels', 'channel_settings', 'social_accounts']",
             "print('OK')",
         ]
     )
@@ -621,8 +637,8 @@ def test_fastapi_startup_has_no_unintended_database_side_effects() -> None:
         assert app.state.db_manager.has_engine is False
 
 
-def test_alembic_env_discovers_all_four_models_offline() -> None:
-    """Alembic target_metadata exposes the four core tables in FK dependency order."""
+def test_alembic_env_discovers_all_registered_models_offline() -> None:
+    """Alembic target_metadata exposes all 10 core + auth tables in FK dependency order."""
     env = os.environ.copy()
     env.update(
         {
@@ -640,7 +656,9 @@ def test_alembic_env_discovers_all_four_models_offline() -> None:
             "from app.db.base import Base",
             "cfg = Config('alembic.ini')",
             "command.upgrade(cfg, 'head', sql=True)",
-            "assert [t.name for t in Base.metadata.sorted_tables] == ['users', 'channels', 'channel_settings', 'social_accounts']",
+            "names = [t.name for t in Base.metadata.sorted_tables]",
+            "assert set(names) == {'users', 'channels', 'channel_settings', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "assert [n for n in names if n in ('users', 'channels', 'channel_settings', 'social_accounts')] == ['users', 'channels', 'channel_settings', 'social_accounts']",
             "assert 'app.main' not in sys.modules",
             "print('ALEMBIC_OK')",
         ]

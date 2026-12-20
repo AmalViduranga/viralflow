@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.audit_log import AuditLog
     from app.models.channel_settings import ChannelSettings
     from app.models.social_account import SocialAccount
     from app.models.user import User
@@ -98,6 +99,11 @@ class Channel(Base):
     )
     social_accounts: Mapped[list[SocialAccount]] = relationship(
         "SocialAccount",
+        back_populates="channel",
+        passive_deletes="all",
+    )
+    audit_logs: Mapped[list[AuditLog]] = relationship(
+        "AuditLog",
         back_populates="channel",
         passive_deletes="all",
     )

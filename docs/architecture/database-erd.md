@@ -1,10 +1,10 @@
 # ViralFlow Database ER Diagrams
 
-> **Status:** Proposed ER architecture for review (VF-007). Entity names, keys, and relationships match [Database Design](database-design.md). See [ADR-0001: Database Architecture](../decisions/0001-database-architecture.md) for trade-offs and implementation sequence.
+> **Status:** Approved ER architecture (`22` total entities: `10` implemented, PostgreSQL 17 CI-verified, and applied to the Neon development database across `VF-008` (`c6706b1eb6ae`) and `VF-010`–`VF-016` (`41b22b63caf2`), plus `alembic_version`; `12` remaining domain entities planned). Entity names, keys, and relationships match [Database Design](database-design.md). See [Authentication Architecture](authentication-design.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
 
 ## Reading Conventions
 
-- **Entities:** All 17 tables share exact snake_case names with [Database Design](database-design.md). A `channel` is an editorial brand (initially **TwistLoop**); a `social_account` is a platform publishing destination (`youtube` or `facebook`).
+- **Entities:** All 22 tables (`4` core tables implemented in `VF-008`, `5` authentication tables + `audit_logs` implemented in `VF-010` and applied to Neon dev in `VF-016B`, and `12` remaining planned domain tables) share exact snake_case names with [Database Design](database-design.md). A `channel` is an editorial brand (initially **TwistLoop**); a `social_account` is a platform publishing destination (`youtube` or `facebook`).
 - **Cardinality:** `||` = exactly one, `|o` on the left or `o|` on the right = zero or one, `o{` = zero or many.
 - **Keys:** `PK` = primary key, `FK` = foreign key, `UK` = unique key or part of a composite unique key (including parent `(channel_id, id)` isolation pairs).
 - **Mermaid Type Note:** `text_array` represents PostgreSQL `text[]` for clean Mermaid parser compatibility.
@@ -302,9 +302,100 @@ erDiagram
 
 ---
 
+## 4. Authentication, Sessions, MFA, and Throttling (`VF-009` Proposed — Planned for `VF-010`)
+
+Shows the 5 newly proposed authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`) alongside `users` and the reused `audit_logs` table. `auth_rate_limits` intentionally has no foreign key to `users` so unknown-email throttling never leaks account existence.
+
+```mermaid
+erDiagram
+    users ||--o{ auth_sessions : "authenticates"
+    users ||--o{ auth_challenges : "verifies"
+    users ||--o{ auth_totp_credentials : "enrolls"
+    auth_challenges |o--o| auth_totp_credentials : "binds_enrollment"
+    users ||--o{ auth_recovery_codes : "backs_up"
+    users |o--o{ audit_logs : "records"
+
+    users {
+        uuid id PK
+        text email UK "unique lower(email) + single-admin index"
+        text password_hash
+        boolean is_active
+        timestamptz last_login_at
+    }
+
+    auth_sessions {
+        uuid id PK
+        uuid user_id FK
+        text token_digest UK "SHA-256 digest only"
+        text csrf_token
+        text device_label
+        text ip_prefix
+        timestamptz last_activity_at
+        timestamptz idle_expires_at
+        timestamptz absolute_expires_at
+        timestamptz revoked_at
+        text revoke_reason
+    }
+
+    auth_challenges {
+        uuid id PK,UK "parent UK(user_id, id)"
+        uuid user_id FK,UK
+        text token_digest UK "SHA-256 digest only"
+        text purpose
+        integer attempt_count
+        integer max_attempts
+        timestamptz expires_at
+        timestamptz consumed_at
+        timestamptz revoked_at
+    }
+
+    auth_totp_credentials {
+        uuid id PK
+        uuid user_id FK "partial UK active/pending"
+        uuid enrollment_challenge_id FK,UK "nullable composite FK for pending"
+        text secret_ciphertext "AEAD encrypted"
+        text key_version
+        text status
+        bigint last_used_step
+        timestamptz confirmed_at
+        timestamptz disabled_at
+    }
+
+    auth_recovery_codes {
+        uuid id PK
+        uuid user_id FK,UK
+        uuid batch_id
+        text code_digest UK "keyed digest only"
+        timestamptz used_at
+        timestamptz revoked_at
+    }
+
+    auth_rate_limits {
+        uuid id PK
+        text scope UK
+        text bucket_key UK "HMAC digest, no FK"
+        integer failure_count
+        timestamptz window_started_at
+        timestamptz blocked_until
+        timestamptz last_attempt_at
+    }
+
+    audit_logs {
+        uuid id PK
+        uuid actor_id FK "nullable"
+        uuid channel_id FK "nullable for auth events"
+        text action
+        text entity_type
+        uuid entity_id
+        timestamptz created_at
+    }
+```
+
+---
+
 ## Foreign-Key Traceability Summary
 
-The diagrams show 27 distinct parent-child pairs. Two pairs each represent two foreign keys, for 29 constraints. Each pair maps to declared foreign keys in [Database Design](database-design.md):
+The four diagrams show 32 distinct parent-child pairs (with `users → audit_logs` depicted in both Diagram 3 and Diagram 4). Two pairs each represent two foreign keys, for 34 declared foreign key constraints across all 22 tables. Each pair maps to declared foreign keys in [Database Design](database-design.md):
 
 | Diagram | Relationship | Declared Foreign Key |
 | --- | --- | --- |
@@ -335,3 +426,8 @@ The diagrams show 27 distinct parent-child pairs. Two pairs each represent two f
 | 3 | `jobs` → `api_usage` | `api_usage(job_id) → jobs(id)` |
 | 3 | `users` → `audit_logs` | `audit_logs(actor_id) → users(id)` |
 | 3 | `channels` → `audit_logs` | `audit_logs(channel_id) → channels(id)` |
+| 4 | `users` → `auth_sessions` | `auth_sessions(user_id) → users(id)` |
+| 4 | `users` → `auth_challenges` | `auth_challenges(user_id) → users(id)` |
+| 4 | `users` → `auth_totp_credentials` | `auth_totp_credentials(user_id) → users(id)` |
+| 4 | `auth_challenges` → `auth_totp_credentials` | `auth_totp_credentials(user_id, enrollment_challenge_id) → auth_challenges(user_id, id)` |
+| 4 | `users` → `auth_recovery_codes` | `auth_recovery_codes(user_id) → users(id)` |

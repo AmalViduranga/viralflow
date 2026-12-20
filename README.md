@@ -2,7 +2,7 @@
 
 AI-powered short-form video generation, trend discovery, automated publishing and analytics platform for YouTube Shorts and Facebook Reels.
 
-> **Project Status:** Early backend foundation phase. Monorepo scaffolding, FastAPI backend (`v0.1.0` with `GET /health` liveness, `GET /ready` database readiness, and environment-aware OpenAPI/Swagger docs), centralized Pydantic settings management, synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, Alembic migration framework (no permanent schema revisions yet), standard-library console logging, and offline automated tests are implemented; business ORM domain models, authentication, frontend dashboard, AI workflows, publishing integrations, and deployment pipelines are planned and not yet implemented.
+> **Project Status:** Database foundation (Milestone 01) and private administrator authentication backend (Milestone 02: `VF-009`–`VF-016`) are implemented on `feature/authentication-access-control`. The FastAPI backend (`v0.1.0`) includes 10 SQLAlchemy 2.x ORM tables (`4` core + `6` auth/audit) plus `alembic_version`, Alembic revisions `c6706b1eb6ae` and `41b22b63caf2` (applied with zero drift to the Neon development database), Argon2id password hashing, multi-device server-side sessions, RFC 6238 TOTP MFA with AES-256-GCM encryption and single-use recovery codes, CSRF/CORS/Origin/proxy protection, PostgreSQL progressive rate limiting, channel-ownership authorization dependencies, CLI admin commands, and GitHub Actions CI verifying offline `-W error` tests, disposable PostgreSQL 17 migrations & concurrency, and Linux ARM64 (`ubuntu-24.04-arm`) runtime compatibility. Interactive administrator bootstrap, the remaining 12 business domain tables, frontend React dashboard, AI worker pipeline, social publishing integrations, and AWS EC2 production deployment remain pending.
 
 ## Project Overview
 
@@ -61,11 +61,11 @@ flowchart LR
 
 ```text
 viralflow/
-├── .github/                  # PR template and future GitHub Actions workflows
+├── .github/                  # PR template and GitHub Actions CI (PostgreSQL 17 + Linux ARM64)
 │   ├── workflows/
 │   └── pull_request_template.md
 ├── frontend/                 # Planned React + TypeScript admin dashboard
-├── backend/                  # FastAPI backend (initialized with /health, /ready, config, DB layer, logging, and tests)
+├── backend/                  # FastAPI backend (10 ORM tables, Alembic migrations, /api/v1/auth + MFA/CSRF/rate-limit, CLI, CI verifiers, offline tests)
 ├── ai-worker/                # Planned background AI and FFmpeg media worker
 ├── infrastructure/           # Deployment, reverse proxy, IaC, and monitoring configs
 │   ├── docker/
@@ -109,20 +109,20 @@ Although ViralFlow will launch with a single editorial brand (**TwistLoop**), th
 
 ### Completed
 - Repository initialization and monorepo directory scaffolding
-- Root and component architectural documentation
-- Cross-platform Git configuration (`.gitignore`, `.gitattributes`, `.editorconfig`)
-- Pull request template for structured change reviews
-- Initial FastAPI backend setup (`v0.1.0`) with `GET /health` liveness endpoint, OpenAPI/Swagger docs, pinned dependencies, and `pytest` suite
-- Centralized backend environment configuration (`pydantic-settings`), `backend/.env.example`, production safeguards, and standard-library console logging
-- PostgreSQL database foundation with synchronous SQLAlchemy 2.x, Psycopg 3 (`psycopg[binary]`), lazy connection pooling, request-scoped sessions, `GET /ready` readiness endpoint, and offline database tests
-- Alembic migration framework (`alembic==1.20.1`) integrated with centralized settings, remote TLS validation, `Base.metadata`, and offline SQL generation tests (business models and initial schema revision planned)
+- Root, component, architecture, API, threat-model, ADR, and authentication operations documentation
+- Cross-platform Git configuration (`.gitignore`, `.gitattributes`, `.editorconfig`) and pull request template
+- FastAPI backend (`v0.1.0`) with `GET /health`, `GET /ready`, environment-aware OpenAPI/Swagger docs, centralized Pydantic v2 settings (`backend/.env.example`), production safeguards, and UTC console logging
+- PostgreSQL database foundation (`SQLAlchemy 2.x` + `Psycopg 3`), 10 ORM models (`users`, `channels`, `channel_settings`, `social_accounts`, `auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`, `audit_logs`), and Alembic revisions `c6706b1eb6ae` + `41b22b63caf2` (applied with zero drift to the Neon development database)
+- Complete private single-administrator authentication backend (`/api/v1/auth/*`): Argon2id hashing, multi-device sessions, TOTP MFA & AES-256-GCM encryption, recovery codes, pre-auth & session CSRF, CORS/Origin/trusted-proxy controls, PostgreSQL progressive rate limiting, channel-ownership authorization helpers, and interactive CLI management commands (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`)
+- Automated GitHub Actions CI verifying offline `-W error` `pytest` suites, disposable PostgreSQL 17 migrations & multi-connection concurrency, and Linux ARM64 (`ubuntu-24.04-arm`, Python 3.13) runtime compatibility
 
 ### Planned (Not Yet Implemented)
-- Backend ORM domain models, initial schema migration revisions, authentication, and business APIs
+- Interactive administrator bootstrap on the development environment (operational step)
+- Remaining 12 domain ORM models (`trends`..`api_usage`) and domain/channel CRUD APIs
 - Frontend React/TypeScript admin dashboard
 - AI worker, provider abstractions, and FFmpeg rendering pipeline
 - YouTube Shorts and Facebook Reels publishing & analytics integrations
-- Docker Compose stacks, Caddy configuration, GitHub Actions CI/CD, and Terraform modules
+- Docker Compose stacks, Caddy configuration, AWS EC2 production deployment, and Terraform modules
 
 ## Branching Strategy
 

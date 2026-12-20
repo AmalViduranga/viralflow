@@ -6,6 +6,12 @@ before Alembic autogeneration or metadata inspection runs.
 
 from app.db.base import Base
 from app.models import (
+    AuditLog,
+    AuthChallenge,
+    AuthRateLimit,
+    AuthRecoveryCode,
+    AuthSession,
+    AuthTotpCredential,
     Channel,
     ChannelSettings,
     SocialAccount,
@@ -13,6 +19,12 @@ from app.models import (
 )
 
 __all__ = [
+    "AuditLog",
+    "AuthChallenge",
+    "AuthRateLimit",
+    "AuthRecoveryCode",
+    "AuthSession",
+    "AuthTotpCredential",
     "Base",
     "Channel",
     "ChannelSettings",
