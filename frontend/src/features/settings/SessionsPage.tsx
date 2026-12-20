@@ -10,29 +10,32 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui";
+import { useAuth } from "@/hooks/useAuth";
 
 export function SessionsPage() {
+  const { session } = useAuth();
+
   return (
     <PageContainer
       title="Sessions"
       description="Review active desktop and mobile administrator sessions, revoke individual devices, or sign out everywhere."
-      actions={<Badge variant="warning">Auth pending</Badge>}
+      actions={<Badge variant="success">Active</Badge>}
     >
       <Card>
         <CardHeader>
           <div className="mb-1 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent-surface text-accent">
             <MonitorSmartphone className="h-5 w-5" aria-hidden="true" />
           </div>
-          <CardTitle>No active session loaded</CardTitle>
+          <CardTitle>Current device session</CardTitle>
           <CardDescription>
-            Multi-device session listing and remote device revocation will connect to{" "}
-            <code>/api/v1/auth/sessions</code> in VF-024.
+            Signed in from {session?.device_label ?? "this browser"}. Full multi-device session
+            management and remote revocation controls will appear here shortly.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <Alert variant="info" title="Independent desktop & mobile access">
-            Up to 10 concurrent sessions with 30-minute idle and 24-hour absolute server-enforced
-            lifetimes are supported by the backend.
+          <Alert variant="info" title="Multi-device access">
+            ViralFlow supports up to 10 simultaneous desktop and mobile sessions with automatic
+            inactivity expiration.
           </Alert>
         </CardContent>
       </Card>

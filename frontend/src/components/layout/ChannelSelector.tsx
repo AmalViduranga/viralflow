@@ -72,8 +72,7 @@ export function ChannelSelector() {
             <Badge variant="default">0 connected</Badge>
           </div>
           <p className="text-xs leading-relaxed text-foreground-secondary">
-            No channels are configured yet. Multi-channel management (starting with TwistLoop) will
-            connect after backend channel APIs are added.
+            No channels are configured yet. Connected channels will appear here once created.
           </p>
           <div className="mt-3 border-t border-border pt-2.5">
             <Link

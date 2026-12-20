@@ -15,10 +15,10 @@ export function AppRoutes() {
       {/* Standalone authentication route intentionally outside the admin shell */}
       <Route path={ROUTES.LOGIN} element={<LoginPage />} />
 
-      {/* Admin shell routes wrapped in future authentication guard integration boundary */}
+      {/* Admin shell routes protected by cookie-backed authentication guard */}
       <Route element={<AuthGuardBoundary />}>
+        <Route path={ROUTES.ROOT} element={<Navigate to={ROUTES.OVERVIEW} replace />} />
         <Route element={<AppShell />}>
-          <Route path={ROUTES.ROOT} element={<Navigate to={ROUTES.OVERVIEW} replace />} />
           <Route path={ROUTES.OVERVIEW} element={<OverviewPage />} />
           <Route path={ROUTES.CHANNELS} element={<ChannelsPage />} />
           <Route path={ROUTES.SESSIONS} element={<SessionsPage />} />

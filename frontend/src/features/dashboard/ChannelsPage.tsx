@@ -15,7 +15,7 @@ export function ChannelsPage() {
   return (
     <PageContainer
       title="Channels"
-      description="Multi-channel editorial management launching with TwistLoop and extensible to additional independent channels."
+      description="Manage independent editorial brands and publishing destinations across YouTube Shorts and Facebook Reels."
       actions={<Badge variant="default">0 channels</Badge>}
     >
       <Card>
@@ -25,14 +25,14 @@ export function ChannelsPage() {
           </div>
           <CardTitle>No channels configured yet</CardTitle>
           <CardDescription>
-            Channel CRUD APIs and connected platform destinations (YouTube Shorts and Facebook
-            Reels) are scheduled for upcoming backend and frontend milestones.
+            Channel creation and connected platform destinations will become available once channel
+            management is enabled.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <Alert variant="info" title="Multi-channel isolation ready">
-            Every future channel view will scope assets, schedules, and analytics by authenticated
-            administrator ownership via the backend API.
+          <Alert variant="info" title="Multi-channel workspace ready">
+            Each channel maintains isolated schedules, media assets, and publishing settings under
+            your administrator account.
           </Alert>
         </CardContent>
       </Card>

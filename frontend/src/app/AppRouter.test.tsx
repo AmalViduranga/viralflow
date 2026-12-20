@@ -1,19 +1,82 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppRoutes } from "@/app/AppRouter";
+import { createAppQueryClient } from "@/app/queryClient";
 import { ROUTES } from "@/app/routes";
 import { ThemeProvider } from "@/app/ThemeProvider";
+import { AuthProvider } from "@/features/auth/AuthProvider";
 import { SIDEBAR_STORAGE_KEY } from "@/lib/sidebar";
+import { ApiError } from "@/services/apiError";
+import type { AuthApiClient } from "@/services/authApi";
 
-function renderAtRoute(initialPath: string) {
+function createTestAuthApi(authenticated: boolean): AuthApiClient {
+  return {
+    getCsrf: vi.fn(async () => ({ csrf_token: "synthetic-csrf" })),
+    getMe: vi.fn(async () => {
+      if (!authenticated) {
+        throw new ApiError({
+          status: 401,
+          code: "unauthenticated",
+          message: "Authentication is required.",
+        });
+      }
+      return {
+        id: "00000000-0000-0000-0000-000000000001",
+        email: "admin@example.invalid",
+        is_active: true,
+        mfa_enabled: true,
+        remaining_recovery_codes: 10,
+        last_login_at: "2026-12-20T10:00:00Z",
+      };
+    }),
+    getCurrentSession: vi.fn(async () => {
+      if (!authenticated) {
+        throw new ApiError({
+          status: 401,
+          code: "unauthenticated",
+          message: "Authentication is required.",
+        });
+      }
+      return {
+        id: "00000000-0000-0000-0000-000000000010",
+        device_label: "Chrome on Windows",
+        ip_prefix: "203.0.113.0/24",
+        created_at: "2026-12-20T10:00:00Z",
+        last_activity_at: "2026-12-20T10:10:00Z",
+        idle_expires_at: "2026-12-20T10:40:00Z",
+        absolute_expires_at: "2026-12-21T10:00:00Z",
+      };
+    }),
+    listSessions: vi.fn(async () => ({ sessions: [] })),
+    login: vi.fn(),
+    startMfaEnrollment: vi.fn(),
+    confirmMfaEnrollment: vi.fn(),
+    verifyMfaCode: vi.fn(),
+    redeemMfaRecoveryCode: vi.fn(),
+    logout: vi.fn(async () => undefined),
+    logoutAll: vi.fn(async () => undefined),
+    revokeSession: vi.fn(async () => undefined),
+    changePassword: vi.fn(),
+    regenerateRecoveryCodes: vi.fn(),
+    invalidateCsrf: vi.fn(),
+  };
+}
+
+function renderAtRoute(initialPath: string, authenticated = true) {
+  const queryClient = createAppQueryClient();
   return render(
     <ThemeProvider>
-      <MemoryRouter initialEntries={[initialPath]}>
-        <AppRoutes />
-      </MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider api={createTestAuthApi(authenticated)}>
+          <MemoryRouter initialEntries={[initialPath]}>
+            <AppRoutes />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
     </ThemeProvider>,
   );
 }
@@ -23,9 +86,11 @@ describe("Application routing, responsive shell, and accessible navigation", () 
     window.localStorage.clear();
   });
 
-  it("renders all admin routes with active aria-current navigation indicators", async () => {
+  it("renders all admin routes with active aria-current navigation indicators when authenticated", async () => {
     const user = userEvent.setup();
-    renderAtRoute(ROUTES.OVERVIEW);
+    renderAtRoute(ROUTES.OVERVIEW, true);
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Overview" })).toBeInTheDocument();
 
     const mainNav = screen.getByRole("navigation", { name: "Main navigation" });
     expect(within(mainNav).getByRole("link", { name: "Overview" })).toHaveAttribute(
@@ -55,10 +120,10 @@ describe("Application routing, responsive shell, and accessible navigation", () 
     );
   });
 
-  it("renders /login outside the admin shell and renders NotFoundPage for unknown routes", () => {
-    const { unmount } = renderAtRoute(ROUTES.LOGIN);
+  it("renders /login outside the admin shell when unauthenticated and NotFoundPage for unknown routes", async () => {
+    const { unmount } = renderAtRoute(ROUTES.LOGIN, false);
     expect(
-      screen.getByRole("heading", { level: 1, name: "Sign in to ViralFlow" }),
+      await screen.findByRole("heading", { level: 1, name: "Sign in to ViralFlow" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("complementary", { name: "Primary sidebar" }),
@@ -66,7 +131,7 @@ describe("Application routing, responsive shell, and accessible navigation", () 
     expect(screen.queryByRole("navigation", { name: "Mobile navigation" })).not.toBeInTheDocument();
     unmount();
 
-    renderAtRoute("/does-not-exist");
+    renderAtRoute("/does-not-exist", false);
     expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Back to overview" })).toHaveAttribute(
       "href",
@@ -76,9 +141,9 @@ describe("Application routing, responsive shell, and accessible navigation", () 
 
   it("collapses and expands the desktop sidebar and persists non-sensitive preference", async () => {
     const user = userEvent.setup();
-    renderAtRoute(ROUTES.OVERVIEW);
+    renderAtRoute(ROUTES.OVERVIEW, true);
 
-    const sidebar = screen.getByRole("complementary", { name: "Primary sidebar" });
+    const sidebar = await screen.findByRole("complementary", { name: "Primary sidebar" });
     expect(sidebar).toHaveAttribute("data-collapsed", "false");
 
     const collapseBtn = screen.getByRole("button", { name: "Collapse sidebar" });
@@ -98,20 +163,18 @@ describe("Application routing, responsive shell, and accessible navigation", () 
 
   it("opens mobile More menu dialog, closes on Escape restoring focus, and navigates to Settings", async () => {
     const user = userEvent.setup();
-    renderAtRoute(ROUTES.OVERVIEW);
+    renderAtRoute(ROUTES.OVERVIEW, true);
 
-    const moreButton = screen.getByRole("button", { name: "More navigation options" });
+    const moreButton = await screen.findByRole("button", { name: "More navigation options" });
     await user.click(moreButton);
 
     const dialog = screen.getByRole("dialog", { name: "More destinations" });
     expect(dialog).toBeInTheDocument();
 
-    // Pressing Escape closes the dialog and restores focus to the trigger button.
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "More destinations" })).not.toBeInTheDocument();
     expect(moreButton).toHaveFocus();
 
-    // Reopen and navigate to Settings via secondary navigation.
     await user.click(moreButton);
     const secondaryNav = screen.getByRole("navigation", { name: "Secondary navigation" });
     await user.click(within(secondaryNav).getByRole("link", { name: "Settings" }));
@@ -121,9 +184,9 @@ describe("Application routing, responsive shell, and accessible navigation", () 
 
   it("handles keyboard Escape and focus restoration for ChannelSelector and AccountMenu", async () => {
     const user = userEvent.setup();
-    renderAtRoute(ROUTES.OVERVIEW);
+    renderAtRoute(ROUTES.OVERVIEW, true);
 
-    const channelBtn = screen.getByRole("button", { name: /No channels/i });
+    const channelBtn = await screen.findByRole("button", { name: /No channels/i });
     await user.click(channelBtn);
     expect(screen.getByRole("menu", { name: "Channel selector" })).toBeInTheDocument();
     await user.keyboard("{Escape}");

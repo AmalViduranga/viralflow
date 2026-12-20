@@ -1,4 +1,4 @@
-import { Activity, ShieldCheck, Tv } from "lucide-react";
+import { ShieldCheck, Tv } from "lucide-react";
 import { Link } from "react-router";
 
 import { ROUTES } from "@/app/routes";
@@ -12,32 +12,31 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui";
-import { getFrontendConfig } from "@/lib/env";
+import { useAuth } from "@/hooks/useAuth";
 
 export function OverviewPage() {
-  const { apiBaseUrl } = getFrontendConfig();
+  const { user, session } = useAuth();
 
   return (
     <PageContainer
       title="Overview"
-      description="Private ViralFlow operations workspace. Live backend health and authenticated channel workflows will populate this dashboard in upcoming Milestone 03 tasks."
-      actions={<Badge variant="accent">Shell Ready</Badge>}
+      description="Monitor your editorial channels, publishing readiness, and active workspace status."
+      actions={<Badge variant="success">Protected Session</Badge>}
     >
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle>Channels &amp; Publishing Queue</CardTitle>
-              <Badge variant="default">Empty state</Badge>
+              <Badge variant="default">Empty</Badge>
             </div>
             <CardDescription>
-              No channels or scheduled videos are loaded in the frontend shell yet.
+              No channels or scheduled short-form videos are connected yet.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <Alert variant="info" title="Backend integration pending">
-              Live system health checks arrive in VF-023 after cookie authentication
-              (VF-020–VF-022). No mock analytics or simulated channel counts are displayed.
+            <Alert variant="info" title="Workspace ready for channel setup">
+              Channel workflows and live system health metrics will appear here once connected.
             </Alert>
             <div className="flex flex-wrap gap-3 pt-1">
               <Link
@@ -61,24 +60,30 @@ export function OverviewPage() {
         <Card>
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
-              <CardTitle>Workspace Configuration</CardTitle>
-              <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
+              <CardTitle>Account Status</CardTitle>
+              <ShieldCheck className="h-4 w-4 text-accent" aria-hidden="true" />
             </div>
-            <CardDescription>Read-only runtime client settings.</CardDescription>
+            <CardDescription>Current authenticated administrator session.</CardDescription>
           </CardHeader>
           <CardContent>
             <dl className="space-y-3 text-xs">
               <div className="flex items-center justify-between gap-2 border-b border-border pb-2.5">
-                <dt className="text-foreground-muted">API Base Path</dt>
-                <dd className="font-mono font-medium text-foreground">{apiBaseUrl}</dd>
+                <dt className="text-foreground-muted">Administrator</dt>
+                <dd className="truncate font-medium text-foreground">
+                  {user?.email ?? "Signed in"}
+                </dd>
               </div>
               <div className="flex items-center justify-between gap-2 border-b border-border pb-2.5">
-                <dt className="text-foreground-muted">Auth State</dt>
-                <dd className="font-medium text-foreground-secondary">Pending VF-020</dd>
+                <dt className="text-foreground-muted">Two-Factor Auth</dt>
+                <dd className="font-medium text-foreground">
+                  {user?.mfa_enabled ? "Enabled" : "Required"}
+                </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-foreground-muted">Credential Storage</dt>
-                <dd className="font-medium text-foreground">HttpOnly cookies</dd>
+                <dt className="text-foreground-muted">Current Device</dt>
+                <dd className="truncate font-medium text-foreground">
+                  {session?.device_label ?? "Current browser"}
+                </dd>
               </div>
             </dl>
           </CardContent>
