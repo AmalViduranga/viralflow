@@ -520,4 +520,117 @@ describe("Login, MFA enrollment, TOTP verification, and recovery interfaces", ()
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
   });
+
+  it("ignores delayed MFA enrollment provisioning responses after challenge expiration or cancellation", async () => {
+    vi.useFakeTimers();
+
+    let resolveEnrollment!: (response: MfaEnrollResponse) => void;
+    let capturedSignal: AbortSignal | undefined;
+
+    const api = createMockAuthApi({
+      login: vi.fn(async () => ({
+        status: "mfa_enrollment_required" as const,
+        challenge_expires_at: new Date(Date.now() + 2_000).toISOString(),
+      })),
+      startMfaEnrollment: vi.fn((signal?: AbortSignal) => {
+        capturedSignal = signal;
+        return new Promise<MfaEnrollResponse>((resolve) => {
+          resolveEnrollment = resolve;
+        });
+      }),
+    });
+
+    renderAuthApp({ initialPath: ROUTES.LOGIN, api });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.change(screen.getByLabelText("Email address"), {
+      target: { value: "admin@example.invalid" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "SyntheticPassphrase!" },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Set up two-factor authentication" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Preparing your authenticator setup locally…")).toBeInTheDocument();
+
+    // Advance past challenge expiration while startMfaEnrollment is still pending.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+
+    expect(screen.getByText("Verification challenge expired")).toBeInTheDocument();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Late resolution of the stale enrollment response must NEVER repopulate QR or manual key.
+    await act(async () => {
+      resolveEnrollment(SYNTHETIC_ENROLL_RESPONSE);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Verification challenge expired")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("img", { name: "Two-factor authenticator QR code generated locally" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reveal key" })).not.toBeInTheDocument();
+
+    // Also verify cancellation while a provisioning request is in flight aborts and ignores late resolution.
+    let resolveCanceledEnroll!: (response: MfaEnrollResponse) => void;
+    let canceledSignal: AbortSignal | undefined;
+    (api.login as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      status: "mfa_enrollment_required" as const,
+      challenge_expires_at: new Date(Date.now() + 300_000).toISOString(),
+    });
+    (api.startMfaEnrollment as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      (signal?: AbortSignal) => {
+        canceledSignal = signal;
+        return new Promise<MfaEnrollResponse>((resolve) => {
+          resolveCanceledEnroll = resolve;
+        });
+      },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to sign in" }));
+    fireEvent.change(screen.getByLabelText("Email address"), {
+      target: { value: "admin@example.invalid" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "SyntheticPassphrase!" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to sign in" }));
+    expect(canceledSignal?.aborted).toBe(true);
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Sign in to ViralFlow" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveCanceledEnroll(SYNTHETIC_ENROLL_RESPONSE);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Sign in to ViralFlow" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("img", { name: "Two-factor authenticator QR code generated locally" }),
+    ).not.toBeInTheDocument();
+  });
 });

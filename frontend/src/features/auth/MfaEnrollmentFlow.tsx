@@ -60,20 +60,32 @@ export function MfaEnrollmentFlow({
 
   const mountedRef = useRef(true);
   const hasInitiatedEnrollRef = useRef(false);
+  const enrollGenerationRef = useRef(0);
+  const enrollAbortRef = useRef<AbortController | null>(null);
+  const challengeInvalidRef = useRef(false);
   const submittingRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const ackCheckboxId = useId();
 
   const { remainingSeconds, isCoolingDown, startCountdown, resetCountdown } = useRetryCountdown();
 
+  const invalidatePendingProvisioning = useCallback(() => {
+    enrollGenerationRef.current += 1;
+    enrollAbortRef.current?.abort();
+    enrollAbortRef.current = null;
+  }, []);
+
   const handleChallengeExpired = useCallback(() => {
     if (!recoveryCodes) {
+      challengeInvalidRef.current = true;
+      invalidatePendingProvisioning();
       setProvisioning(null);
       setManualKeyVisible(false);
       setCode("");
+      setIsLoadingProvisioning(false);
       setChallengeInvalid(true);
     }
-  }, [recoveryCodes]);
+  }, [invalidatePendingProvisioning, recoveryCodes]);
 
   useChallengeExpiration(recoveryCodes ? null : challengeExpiresAt, handleChallengeExpired);
 
@@ -91,22 +103,45 @@ export function MfaEnrollmentFlow({
   }, []);
 
   const loadProvisioning = useCallback(async () => {
+    invalidatePendingProvisioning();
+    const requestGen = enrollGenerationRef.current;
+    const controller = new AbortController();
+    enrollAbortRef.current = controller;
+    challengeInvalidRef.current = false;
+
     setIsLoadingProvisioning(true);
     setProvisioningError(null);
     setChallengeInvalid(false);
 
     try {
-      const response = await api.startMfaEnrollment();
-      if (!mountedRef.current) return;
+      const response = await api.startMfaEnrollment(controller.signal);
+      if (
+        !mountedRef.current ||
+        requestGen !== enrollGenerationRef.current ||
+        challengeInvalidRef.current
+      ) {
+        return;
+      }
       setProvisioning(response);
       setManualKeyVisible(false);
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        requestGen !== enrollGenerationRef.current ||
+        challengeInvalidRef.current
+      ) {
+        return;
+      }
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
       if (isApiError(error)) {
         if (error.status === 401 && error.code === "invalid_challenge") {
+          challengeInvalidRef.current = true;
           setChallengeInvalid(true);
           setProvisioningError("Your sign-in challenge expired. Sign in again to set up 2FA.");
         } else if (error.status === 409 && error.code === "mfa_already_active") {
+          challengeInvalidRef.current = true;
           setChallengeInvalid(true);
           setProvisioningError(
             "Two-factor authentication is already active for this account. Return to sign in.",
@@ -123,11 +158,18 @@ export function MfaEnrollmentFlow({
         setProvisioningError("Unable to start two-factor setup right now.");
       }
     } finally {
-      if (mountedRef.current) {
+      if (enrollAbortRef.current === controller) {
+        enrollAbortRef.current = null;
+      }
+      if (
+        mountedRef.current &&
+        requestGen === enrollGenerationRef.current &&
+        !challengeInvalidRef.current
+      ) {
         setIsLoadingProvisioning(false);
       }
     }
-  }, [api, startCountdown]);
+  }, [api, invalidatePendingProvisioning, startCountdown]);
 
   useEffect(() => {
     if (hasInitiatedEnrollRef.current) {
@@ -160,6 +202,8 @@ export function MfaEnrollmentFlow({
   }
 
   function handleBackToSignIn() {
+    challengeInvalidRef.current = true;
+    invalidatePendingProvisioning();
     setProvisioning(null);
     setManualKeyVisible(false);
     setCode("");
@@ -376,6 +420,15 @@ export function MfaEnrollmentFlow({
           <Skeleton className="h-48 w-48 rounded-xl" />
         </div>
         <Skeleton className="h-11 w-full rounded-lg" />
+        <Button
+          type="button"
+          variant="ghost"
+          onClick={handleBackToSignIn}
+          className="w-full min-h-[44px]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Back to sign in</span>
+        </Button>
       </div>
     );
   }
