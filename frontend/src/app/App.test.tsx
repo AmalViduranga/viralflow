@@ -44,6 +44,18 @@ describe("App root shell", () => {
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (url === "/health") {
+        return new Response(
+          JSON.stringify({ status: "healthy", service: "viralflow-api", version: "0.1.0" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/ready") {
+        return new Response(JSON.stringify({ status: "ready", database: "connected" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response(null, { status: 404 });
     });
 

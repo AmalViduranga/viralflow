@@ -7,6 +7,11 @@ export const AUTH_QUERY_KEYS = {
   sessions: ["auth", "sessions"] as const,
 };
 
+export const HEALTH_QUERY_KEYS = {
+  all: ["system-health"] as const,
+  snapshot: ["system-health", "snapshot"] as const,
+};
+
 /**
  * Create a conservative TanStack Query client aligned with ViralFlow security rules:
  * - Never automatically retries failed mutations (prevents duplicate POST/DELETE replays).
