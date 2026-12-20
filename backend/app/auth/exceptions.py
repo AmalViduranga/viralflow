@@ -69,3 +69,40 @@ class AuthStorageUnavailableError(AuthenticationError):
 
     code = "auth_unavailable"
     default_message = "Authentication service is temporarily unavailable."
+
+
+class InvalidCredentialsError(AuthenticationError):
+    """Raised on failed email/password login or wrong current password."""
+
+    code = "invalid_credentials"
+    default_message = "Invalid email or password."
+
+
+class InvalidMfaCodeError(AuthenticationError):
+    """Raised when a TOTP or recovery code is invalid or replayed."""
+
+    code = "invalid_mfa_code"
+    default_message = "Invalid authentication code."
+
+
+class CsrfFailedError(AuthenticationError):
+    """Raised when CSRF or origin validation fails."""
+
+    code = "csrf_failed"
+    default_message = "CSRF verification failed."
+
+
+class RateLimitedError(AuthenticationError):
+    """Raised when rate limits or Argon2id concurrency limits reject a request."""
+
+    code = "rate_limited"
+    default_message = "Too many authentication requests. Try again later."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        retry_after_seconds: int = 30,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))

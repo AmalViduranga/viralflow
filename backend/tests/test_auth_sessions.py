@@ -1757,3 +1757,89 @@ def test_validate_session_revalidates_when_update_rowcount_is_unreliable() -> No
             now=_BASE_NOW + timedelta(minutes=5),
         )
     assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_revalidation_detects_in_place_orm_ownership_mutation() -> None:
+    """Immutable original session/user IDs catch ownership drift even when ORM mutates in-place."""
+    shared_row, admin = _make_mock_session_and_admin()
+    other_user_id = uuid.uuid4()
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (shared_row, admin.email, True)
+    touch_zero = MagicMock(rowcount=0)
+
+    def mutate_in_place_and_return(*_args: object, **_kwargs: object) -> MagicMock:
+        # Simulate SQLAlchemy populate_existing=True mutating the SAME ORM instance in-place.
+        shared_row.user_id = other_user_id
+        refreshed = MagicMock()
+        refreshed.one_or_none.return_value = (shared_row, admin.email, True)
+        return refreshed
+
+    call_idx = 0
+
+    def execute_side_effect(*args: object, **kwargs: object) -> MagicMock:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return first_select
+        if call_idx == 2:
+            return touch_zero
+        return mutate_in_place_and_return(*args, **kwargs)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = execute_side_effect
+
+    service = SessionService()
+    with pytest.raises(InvalidSessionError):
+        service.validate_session(
+            mock_db,
+            raw_token="A" * 43,
+            now=_BASE_NOW + timedelta(minutes=5),
+        )
+    assert mock_db.execute.call_count == 3
+
+
+def test_validate_session_revalidation_uses_fresh_time_after_waiting_and_preserves_explicit_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When now=None, revalidation re-checks expiry with a fresh clock; explicit clocks stay exact."""
+    initial_row, admin = _make_mock_session_and_admin(
+        last_activity_at=_BASE_NOW,
+        idle_expires_at=_BASE_NOW + timedelta(minutes=30),
+    )
+
+    # Wall-clock mode (now=None): initial check at +29m55s (valid), UPDATE waits 10s,
+    # revalidation reads fresh clock +30m05s -> expired!
+    clock_ticks = iter(
+        [
+            _BASE_NOW + timedelta(minutes=29, seconds=55),
+            _BASE_NOW + timedelta(minutes=30, seconds=5),
+        ]
+    )
+
+    def fake_resolve_now(explicit: datetime | None) -> datetime:
+        if explicit is not None:
+            return explicit
+        return next(clock_ticks)
+
+    first_select = MagicMock()
+    first_select.one_or_none.return_value = (initial_row, admin.email, True)
+    touch_zero = MagicMock(rowcount=0)
+    revalidation_select = MagicMock()
+    revalidation_select.one_or_none.return_value = (initial_row, admin.email, True)
+
+    mock_db = MagicMock(spec=Session)
+    mock_db.execute.side_effect = [first_select, touch_zero, revalidation_select]
+    monkeypatch.setattr("app.auth.sessions._resolve_now", fake_resolve_now)
+
+    service = SessionService()
+    with pytest.raises(SessionExpiredError):
+        service.validate_session(mock_db, raw_token="A" * 43, now=None)
+
+    # Explicit test clock mode: deterministic timestamp is preserved across revalidation.
+    explicit_t = _BASE_NOW + timedelta(minutes=29, seconds=55)
+    mock_db_explicit = MagicMock(spec=Session)
+    mock_db_explicit.execute.side_effect = [first_select, touch_zero, revalidation_select]
+    validated = service.validate_session(mock_db_explicit, raw_token="A" * 43, now=explicit_t)
+    assert validated.session.id == initial_row.id
+    assert validated.activity_extended is False

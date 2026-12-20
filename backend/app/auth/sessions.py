@@ -867,7 +867,8 @@ class SessionService:
         except TokenFormatError:
             raise InvalidSessionError() from None
 
-        current_time = _resolve_now(now)
+        explicit_now = _validate_explicit_now(now)
+        current_time = _resolve_now(explicit_now)
 
         (
             auth_session,
@@ -880,6 +881,10 @@ class SessionService:
             token_digest=token_digest,
             current_time=current_time,
         )
+        # Capture immutable identity values BEFORE any subsequent ORM refresh
+        # with populate_existing=True could mutate auth_session in-place.
+        original_session_id = auth_session.id
+        original_user_id = auth_session.user_id
         activity_extended = False
 
         should_extend = allow_idle_extension and not background_poll_opt_out
@@ -896,8 +901,8 @@ class SessionService:
                     touch_result = db.execute(
                         update(AuthSession)
                         .where(
-                            AuthSession.id == auth_session.id,
-                            AuthSession.user_id == auth_session.user_id,
+                            AuthSession.id == original_session_id,
+                            AuthSession.user_id == original_user_id,
                             AuthSession.revoked_at.is_(None),
                             AuthSession.idle_expires_at > current_time,
                             AuthSession.absolute_expires_at > current_time,
@@ -924,9 +929,10 @@ class SessionService:
                     idle_expires_at = bounded_idle
                     activity_extended = True
                 else:
-                    # Guarded UPDATE affected 0 rows (or unreliable rowcount): re-read
-                    # authoritative session & admin state once rather than trusting
-                    # potentially stale state from the initial SELECT.
+                    # Guarded UPDATE affected 0 rows (or unreliable rowcount): resolve a
+                    # fresh post-wait instant (preserving explicit test clocks) and re-read
+                    # authoritative session & admin state once rather than trusting stale state.
+                    revalidation_time = _resolve_now(explicit_now)
                     (
                         refreshed_session,
                         refreshed_email,
@@ -936,11 +942,11 @@ class SessionService:
                     ) = self._load_and_verify_session_state(
                         db,
                         token_digest=token_digest,
-                        current_time=current_time,
+                        current_time=revalidation_time,
                     )
                     if (
-                        refreshed_session.id != auth_session.id
-                        or refreshed_session.user_id != auth_session.user_id
+                        refreshed_session.id != original_session_id
+                        or refreshed_session.user_id != original_user_id
                         or refreshed_session.token_digest != token_digest
                     ):
                         raise InvalidSessionError()

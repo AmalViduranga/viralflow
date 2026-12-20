@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models from `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (verified on PostgreSQL 17 CI — **not yet applied to the Neon development database**), **Argon2id password hashing service, offline password/email validation, and secure CLI-only single-administrator bootstrap & password reset (`VF-011`/`VF-011.1`)**, **server-side multi-device session management foundation, opaque token utilities, and RFC 6265bis `__Host-` cookie helpers (`VF-012A`)**, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, HTTP authentication/session endpoints (`VF-012B`), TOTP MFA runtime/encryption (`VF-013`), CSRF/CORS/rate-limiting middleware (`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
+> **Status:** Backend foundation (`v0.1.0`) with FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **10 registered SQLAlchemy 2.x ORM models** (`4` core models from `VF-008`: `User`, `Channel`, `ChannelSettings`, `SocialAccount`; plus `6` authentication and audit models from `VF-010`: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`), Alembic migration framework (`alembic==1.20.1`) with initial revision `c6706b1eb6ae` (verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database) and additive revision `41b22b63caf2` (verified on PostgreSQL 17 CI — **not yet applied to the Neon development database**), **Argon2id password hashing service, offline password/email validation, and secure CLI-only single-administrator bootstrap & password reset (`VF-011`/`VF-011.1`)**, **server-side multi-device session management foundation, opaque token utilities, RFC 6265bis `__Host-` cookie helpers (`VF-012A`/`VF-012A.1`), and versioned `/api/v1/auth` HTTP session & credential endpoints (`VF-012B`, gated fail-closed on pending `VF-013`/`VF-014` seams)**, standard-library console logging, `GET /health` liveness and `GET /ready` readiness endpoints, environment-aware OpenAPI/Swagger docs, and offline automated `pytest` suites. The remaining 12 domain models, TOTP MFA runtime/encryption (`VF-013`), CSRF/CORS/rate-limiting middleware (`VF-014`), AI job coordination, production containerization/deployment, and social publishing are planned and are **not yet implemented**.
 
 ## Purpose
 
@@ -19,10 +19,11 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
   - Resource-bounded Argon2id password hashing service (`app/auth/passwords.py`) using `argon2-cffi==25.1.0` (`m=19456 KiB`, `t=2`, `p=1`, `hash_len=32`, `salt_len=16`), backed by a shared process-wide `Argon2ResourceGuard` enforcing both per-process concurrency (`ARGON2_MAX_CONCURRENCY`, default `2`) and the 256 MiB aggregate memory ceiling across hashing, historical-hash verification, and dummy verification, plus transparent rehash detection, PHC parameter validation, and `asyncio.to_thread` async helpers
   - Offline password policy and email normalization/validation (`app/auth/validation.py`) enforcing ViralFlow's 14–128 character policy with full Unicode and space support without silent trimming, arbitrary composition quotas, or external API calls
   - Atomic single-administrator bootstrap (`python -m app.cli.auth bootstrap-admin`) and CLI password reset (`python -m app.cli.auth reset-password`) in `app/auth/admin_service.py` and `app/cli/auth.py` with TTY-enforced `getpass` entry, rejection of CLI password arguments, single-admin constraint enforcement, multi-device session & open-challenge revocation, active MFA/recovery-code preservation, and sanitized audit logging
-- Server-side multi-device session management foundation (`VF-012A`):
+- Server-side multi-device session management & `/api/v1/auth` HTTP endpoints (`VF-012A`/`VF-012B`):
   - Cryptographically secure 256-bit opaque URL-safe token utilities and SHA-256 digest helpers (`app/auth/tokens.py`) with strict separation across full sessions, MFA challenges, and per-session synchronizer CSRF tokens
-  - RFC 6265bis `__Host-` HTTPS and local-HTTP development cookie helpers (`app/auth/cookies.py`) strictly isolating session and challenge cookies without registering HTTP routes
-  - PostgreSQL-backed multi-device `SessionService` (`app/auth/sessions.py`) and fail-closed domain exceptions (`app/auth/exceptions.py`) supporting MFA-gated full session creation, `FOR UPDATE` row locking and deterministic 10-session oldest eviction, 30-minute idle / 24-hour absolute lifetimes, atomic 60-second throttled activity extension, server-classified non-extending polling, single/all revocation, session rotation, and bounded 7-day post-expiry cleanup
+  - RFC 6265bis `__Host-` HTTPS and local-HTTP development cookie helpers (`app/auth/cookies.py`) strictly isolating session and challenge cookies
+  - PostgreSQL-backed multi-device `SessionService` (`app/auth/sessions.py`), login/profile/password-change services (`app/auth/login_service.py`), and fail-closed domain exceptions (`app/auth/exceptions.py`) supporting MFA-gated full session creation, `FOR UPDATE` row locking and deterministic 10-session oldest eviction, 30-minute idle / 24-hour absolute lifetimes, atomic 60-second throttled activity extension, server-classified non-extending polling, single/all revocation, session rotation, and bounded 7-day post-expiry cleanup
+  - Versioned `/api/v1/auth` FastAPI router (`app/api/routes/auth.py`) implementing `POST /login`, `POST /logout`, `POST /logout-all`, `POST /password/change`, `GET /me`, `GET /session`, `GET /sessions`, and `DELETE /sessions/{session_id}` with `Cache-Control: no-store` / `Pragma: no-cache`, commit-before-cookie ordering, global `422` input redaction (`app/main.py`), and fail-closed (`503 auth_unavailable`) default dependency seams for pending `VF-013` MFA and `VF-014` CSRF/rate-limiting enforcement
 - Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including:
   - Initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the Neon development PostgreSQL 17 database
   - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI (`feature/authentication-access-control`); **not yet applied to the Neon development database**
@@ -36,7 +37,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 ## Planned Functionality (Not Yet Implemented)
 
 - Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
-- HTTP authentication/session endpoints (`VF-012B`), TOTP MFA verification/encryption & CLI `reset-mfa`/`rotate-totp-key` (`VF-013`), CSRF/CORS/trusted-proxy/rate-limiting enforcement (`VF-014`), end-to-end auth security & live PostgreSQL 17 concurrency tests (`VF-015`), and owner-authorized Neon dev migration application (`VF-016`)
+- TOTP MFA verification/encryption & CLI `reset-mfa`/`rotate-totp-key`/`revoke-all-sessions` (`VF-013`), CSRF/CORS/trusted-proxy/rate-limiting enforcement (`VF-014`), end-to-end auth security & live PostgreSQL 17 concurrency tests (`VF-015`), and owner-authorized Neon dev migration application (`VF-016`)
 - PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
 - Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
 - Containerization (`Dockerfile` / Docker Compose), AWS EC2 deployment, and CI checks
@@ -62,6 +63,7 @@ backend/
 │   │   ├── admin_service.py  # Atomic single-admin bootstrap and CLI password reset transactions
 │   │   ├── cookies.py        # RFC 6265bis __Host- & local dev session/challenge cookie helpers
 │   │   ├── exceptions.py     # Controlled fail-closed authentication and session domain exceptions
+│   │   ├── login_service.py  # Password login challenge issuance, admin profile, and atomic password change
 │   │   ├── passwords.py      # Concurrency-bounded Argon2id hashing, verification, rehash, and dummy verify
 │   │   ├── sessions.py       # Multi-device session lifecycle, eviction, throttling, rotation, and cleanup
 │   │   ├── tokens.py         # 256-bit opaque token generation, SHA-256 digests, and constant-time checks
@@ -96,6 +98,7 @@ backend/
 │       ├── __init__.py
 │       └── routes/
 │           ├── __init__.py
+│           ├── auth.py       # /api/v1/auth endpoints (VF-012B; fail-closed on pending VF-013/VF-014 gates)
 │           └── health.py     # GET /health liveness and GET /ready database readiness routes
 ├── scripts/
 │   ├── __init__.py
@@ -103,6 +106,7 @@ backend/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py           # Pre-collection and per-test environment isolation
+│   ├── test_auth_api.py      # Offline /api/v1/auth HTTP endpoint, fail-closed gate, and redaction tests
 │   ├── test_auth_cli.py      # Offline bootstrap, password reset, rollback, and CLI security tests
 │   ├── test_auth_models.py   # Offline auth/audit ORM metadata, constraints, repr, and PG DDL tests
 │   ├── test_auth_sessions.py # Offline multi-device session lifecycle, throttling, rotation, and cleanup tests
@@ -388,8 +392,8 @@ ViralFlow's session infrastructure (`app/auth/tokens.py`, `app/auth/cookies.py`,
 
 ### Authentication Implementation Status
 
-- **Implemented (`VF-010`, `VF-011`, `VF-011.1`, `VF-012A`, `VF-012A.1`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, CLI `bootstrap-admin` / `reset-password`, opaque token utilities, RFC 6265bis cookie helpers, and multi-device `SessionService` (with zero-rowcount revalidation, authoritative admin freshness, and strict MFA-vs-rotation separation).
-- **Pending (`VF-012B`–`VF-016`):** FastAPI HTTP authentication/session endpoints (`VF-012B`), TOTP enrollment/verification/encryption and CLI `reset-mfa`/`rotate-totp-key`/`revoke-all-sessions` (`VF-013`), CSRF/CORS/trusted-proxy/rate-limiting enforcement (`VF-014`), end-to-end auth security tests and live PostgreSQL 17 multi-connection `FOR UPDATE` concurrency tests (`VF-015`), and owner-authorized Neon development migration application (`VF-016`).
+- **Implemented (`VF-010`, `VF-011`, `VF-011.1`, `VF-012A`, `VF-012A.1`, `VF-012B`):** Authentication/audit ORM models, additive Alembic revision `41b22b63caf2` (PostgreSQL 17 CI-verified; not yet applied to Neon), process-wide resource-bounded Argon2id password hashing service, offline password/email validation, CLI `bootstrap-admin` / `reset-password`, opaque token utilities, RFC 6265bis cookie helpers, multi-device `SessionService` (with immutable-ownership revalidation, fresh post-wait expiry checks, authoritative admin freshness, and strict MFA-vs-rotation separation), and `/api/v1/auth` HTTP endpoints (`POST /login`, `POST /logout`, `POST /logout-all`, `POST /password/change`, `GET /me`, `GET /session`, `GET /sessions`, `DELETE /sessions/{session_id}`) with commit-before-cookie ordering, `Cache-Control: no-store`, sanitized `422` validation errors, and fail-closed (`503 auth_unavailable`) default seams for pending `VF-013`/`VF-014` security dependencies.
+- **Pending (`VF-013`–`VF-016`):** TOTP enrollment/verification/encryption (`POST /mfa/enroll`, `/mfa/enroll/confirm`, `/mfa/verify`, `/mfa/recovery`, `/mfa/recovery-codes/regenerate`), runtime MFA session/reauth wiring, and CLI `reset-mfa`/`rotate-totp-key`/`revoke-all-sessions` (`VF-013`); `GET /csrf`, pre-auth & session CSRF, CORS/Origin, trusted-proxy IP extraction, and PostgreSQL rate-limiting enforcement (`VF-014`); end-to-end auth security tests and live PostgreSQL 17 multi-connection `FOR UPDATE` concurrency tests (`VF-015`); and owner-authorized Neon development migration application (`VF-016`).
 
 ## Logging Configuration
 
@@ -480,6 +484,14 @@ All default automated tests (`pytest`) run completely offline without contacting
 | --- | --- | --- |
 | `GET` | `/health` | Basic application liveness check (never queries the database; available in all environments) |
 | `GET` | `/ready` | Database readiness check executing `SELECT 1` (`200` when connected, `503` when not configured or unavailable) |
+| `POST` | `/api/v1/auth/login` | Primary credential check issuing a 5-minute MFA challenge cookie only (fail-closed `503` until `VF-014` gates are wired) |
+| `GET` | `/api/v1/auth/me` | Sanitized administrator profile and MFA/recovery summary (fail-closed `503` until `VF-013` MFA guard is wired) |
+| `GET` | `/api/v1/auth/session` | Non-extending current session metadata for expiry polling (fail-closed `503` until `VF-013` MFA guard is wired) |
+| `GET` | `/api/v1/auth/sessions` | Active multi-device sessions list (supports `X-ViralFlow-Background-Poll: 1`; fail-closed until `VF-013`) |
+| `DELETE` | `/api/v1/auth/sessions/{session_id}` | Remote or current device session revocation (fail-closed until `VF-013`/`VF-014`) |
+| `POST` | `/api/v1/auth/logout` | Revoke current device session only (fail-closed until `VF-013`/`VF-014`) |
+| `POST` | `/api/v1/auth/logout-all` | Revoke all active sessions and open MFA challenges (fail-closed until `VF-013`/`VF-014`) |
+| `POST` | `/api/v1/auth/password/change` | Atomic password change with session rotation and peer/challenge revocation (fail-closed until `VF-013`/`VF-014`) |
 | `GET` | `/docs` | Interactive Swagger UI documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/redoc` | ReDoc API documentation (enabled when `API_DOCS_ENABLED=true`) |
 | `GET` | `/openapi.json` | Generated OpenAPI 3.1 JSON schema (enabled when `API_DOCS_ENABLED=true`) |
