@@ -64,6 +64,20 @@ from app.auth.sessions import (
     SessionService,
 )
 from app.auth.totp import generate_totp_code, totp_time_step
+from app.channels.exceptions import (
+    ChannelSlugConflictError,
+    ChannelVersionConflictError,
+)
+from app.channels.schemas import (
+    ChannelLifecycleActionRequest,
+    CreateChannelRequest,
+    UpdateChannelRequest,
+)
+from app.channels.service import (
+    create_channel,
+    transition_channel_lifecycle,
+    update_channel,
+)
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
 from app.models.auth_rate_limit import AuthRateLimit, AuthRateLimitScope
@@ -1477,6 +1491,115 @@ def scenario_transaction_rollback_and_db_constraints(
         )
 
 
+def scenario_concurrent_channel_slug_and_version_conflicts(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify exactly-once concurrent slug creation and row-locked version conflicts on PG 17."""
+    now = datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    # 1. Two independent connections race to create the same normalized slug.
+    barrier_create = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_create(slug_variant: str) -> str:
+        with factory() as db:
+            barrier_create.wait()
+            try:
+                ch = create_channel(
+                    db,
+                    owner_id=owner_id,
+                    payload=CreateChannelRequest(
+                        display_name="TwistLoop Race",
+                        slug=slug_variant,
+                    ),
+                    now=now,
+                )
+                db.commit()
+                return f"created:{ch.id}"
+            except ChannelSlugConflictError:
+                db.rollback()
+                return "slug_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_create, "twistloop-race")
+        f2 = pool.submit(_race_create, "TwistLoop-Race")
+        outcomes_create = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    created_outcomes = [o for o in outcomes_create if o.startswith("created:")]
+    conflict_outcomes = [o for o in outcomes_create if o == "slug_conflict"]
+    _assert(
+        len(created_outcomes) == 1 and len(conflict_outcomes) == 1,
+        f"Expected exactly 1 created and 1 slug_conflict, got {outcomes_create!r}.",
+    )
+    created_channel_id = uuid.UUID(created_outcomes[0].split(":", 1)[1])
+
+    # 2. Two independent connections race update + activate with identical version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_update() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=created_channel_id,
+                    payload=UpdateChannelRequest(
+                        version=1,
+                        display_name="TwistLoop Updated",
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "updated"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    def _race_activate() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                transition_channel_lifecycle(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=created_channel_id,
+                    action="activate",
+                    payload=ChannelLifecycleActionRequest(version=1),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "activated"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fu = pool.submit(_race_update)
+        fa = pool.submit(_race_activate)
+        outcomes_ver = [
+            fu.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fa.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes_ver.count("version_conflict") == 1
+        and len([o for o in outcomes_ver if o in {"updated", "activated"}]) == 1,
+        f"Expected exactly 1 winner and 1 version_conflict, got {outcomes_ver!r}.",
+    )
+
+    with factory() as check_db:
+        ch_after = check_db.get(Channel, created_channel_id)
+        _assert(
+            ch_after is not None and ch_after.version == 2,
+            "Winner must advance version to 2.",
+        )
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     ("schema_and_migration_consistency", scenario_schema_and_migration_consistency),
     (
@@ -1522,6 +1645,10 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "transaction_rollback_and_db_constraints",
         scenario_transaction_rollback_and_db_constraints,
+    ),
+    (
+        "concurrent_channel_slug_and_version_conflicts",
+        scenario_concurrent_channel_slug_and_version_conflicts,
     ),
 )
 

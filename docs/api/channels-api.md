@@ -1,6 +1,8 @@
 # Channel Management REST API Contract (`/api/v1/channels`)
 
-> **Status:** Proposed API specification (**VF-027**, Milestone 04 — planned for backend implementation across `VF-029`–`VF-032`; no `/api/v1/channels` routes are implemented yet).
+> **Status:** Milestone 04 API specification (**VF-027**).
+> - **Implemented (`VF-029`):** Channel CRUD & lifecycle endpoints (`POST /api/v1/channels`, `GET /api/v1/channels`, `GET /api/v1/channels/{channel_id}`, `PATCH /api/v1/channels/{channel_id}`, and `POST .../activate|pause|resume|archive|reactivate`).
+> - **Planned (`VF-030`–`VF-032`):** Niche metadata catalog, `/settings`, `/schedule`, and `/destinations` endpoints.
 
 ## 1. Common Security, Ownership & Error Conventions
 
@@ -12,13 +14,12 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 - **Session Activity Policy (Owner-Approved for `VF-029`):** Successful interactive channel mutations refresh idle session activity (`require_authenticated_admin`) while preserving the 24-hour absolute session expiry; background polling endpoints remain strictly non-extending. Existing auth behavior is unchanged in `VF-028A`.
 - **Response Headers:** All authenticated channel responses return `Cache-Control: no-store`.
 - **Optimistic Concurrency:** `PATCH` / `PUT` / lifecycle endpoints accept an integer `version` field and fail with `409` (`version_conflict`) if another tab modified the resource concurrently.
-- **Error Envelope:** Matches the established backend contract:
+- **Error Envelope:** Matches the established FastAPI backend convention (`{"detail": {"code": "...", "message": "..."}}` for domain/auth errors and sanitized `{"detail": [...]}` without echoed raw inputs for Pydantic `422` validation errors, always paired with `Cache-Control: no-store`):
   ```json
   {
-    "error": {
+    "detail": {
       "code": "invalid_state_transition",
-      "message": "Channel cannot be paused while in draft status.",
-      "details": {}
+      "message": "Cannot pause channel while in 'draft' status."
     }
   }
   ```
@@ -30,15 +31,15 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 | Method | Path | Purpose | Planned Task |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/channels/metadata/niches` | List curated content niche catalog | `VF-030` |
-| `POST` | `/api/v1/channels` | Create channel (`draft`) + safe default settings atomically | `VF-029` |
-| `GET` | `/api/v1/channels` | List owner-scoped channels with filters & pagination | `VF-029` |
-| `GET` | `/api/v1/channels/{channel_id}` | Get full channel detail + settings + destination summary | `VF-029` |
-| `PATCH` | `/api/v1/channels/{channel_id}` | Update channel identity & branding metadata | `VF-029` |
-| `POST` | `/api/v1/channels/{channel_id}/activate` | Transition `draft` → `active` | `VF-029` |
-| `POST` | `/api/v1/channels/{channel_id}/pause` | Transition `active` → `paused` | `VF-029` |
-| `POST` | `/api/v1/channels/{channel_id}/resume` | Transition `paused` → `active` | `VF-029` |
-| `POST` | `/api/v1/channels/{channel_id}/archive` | Transition `draft`/`active`/`paused` → `archived` | `VF-029` |
-| `POST` | `/api/v1/channels/{channel_id}/reactivate` | Transition `archived` → `paused` (safe non-publishing state) | `VF-029` |
+| `POST` | `/api/v1/channels` | Create channel (`draft`) + safe default settings atomically | Implemented (`VF-029`) |
+| `GET` | `/api/v1/channels` | List owner-scoped channels with filters & pagination | Implemented (`VF-029`) |
+| `GET` | `/api/v1/channels/{channel_id}` | Get full channel detail + settings + destination summary | Implemented (`VF-029`) |
+| `PATCH` | `/api/v1/channels/{channel_id}` | Update channel identity & branding metadata | Implemented (`VF-029`) |
+| `POST` | `/api/v1/channels/{channel_id}/activate` | Transition `draft` → `active` | Implemented (`VF-029`) |
+| `POST` | `/api/v1/channels/{channel_id}/pause` | Transition `active` → `paused` | Implemented (`VF-029`) |
+| `POST` | `/api/v1/channels/{channel_id}/resume` | Transition `paused` → `active` | Implemented (`VF-029`) |
+| `POST` | `/api/v1/channels/{channel_id}/archive` | Transition `draft`/`active`/`paused` → `archived` | Implemented (`VF-029`) |
+| `POST` | `/api/v1/channels/{channel_id}/reactivate` | Transition `archived` → `paused` (safe non-publishing state) | Implemented (`VF-029`) |
 | `GET` | `/api/v1/channels/{channel_id}/settings` | Retrieve channel content, audience, media & automation settings | `VF-030` |
 | `PATCH` | `/api/v1/channels/{channel_id}/settings` | Update content, audience, media & automation settings | `VF-030` / `VF-031` |
 | `GET` | `/api/v1/channels/{channel_id}/schedule` | Retrieve weekly publishing slots, automation caps & UTC preview | `VF-031` |

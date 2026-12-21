@@ -1,0 +1,624 @@
+"""Transactional domain service for ViralFlow channel CRUD and lifecycle APIs.
+
+Design & consistency invariants:
+- Callers (FastAPI routes) own database transactions (commit/rollback) so
+  channel mutations, sanitized ``audit_logs`` writes, and successful session
+  activity refreshes commit atomically or roll back completely.
+- Every query and mutation scopes strictly by ``channels.owner_id == owner_id``;
+  missing or foreign channels raise ``ChannelNotFoundError`` (HTTP 404).
+- Mutations acquire row-level locks in consistent order (``channels`` first,
+  then ``channel_settings`` when required), revalidate ownership/state, and
+  enforce optimistic ``version`` checks (HTTP 409 ``version_conflict``).
+- Never performs permanent deletes, never auto-creates ``social_accounts``,
+  and never auto-enables publishing.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+import uuid
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload
+
+from app.channels.exceptions import (
+    ChannelArchivedError,
+    ChannelInvalidTransitionError,
+    ChannelNotFoundError,
+    ChannelSlugConflictError,
+    ChannelSlugImmutableError,
+    ChannelStorageUnavailableError,
+    ChannelValidationError,
+    ChannelVersionConflictError,
+)
+from app.channels.schemas import (
+    ChannelLifecycleActionRequest,
+    CreateChannelRequest,
+    UpdateChannelRequest,
+)
+from app.models.audit_log import AuditLog
+from app.models.channel import Channel, ChannelStatus
+from app.models.channel_settings import (
+    AutomationMode,
+    ChannelSettings,
+    normalize_niche_slug,
+)
+
+LifecycleAction = Literal["activate", "pause", "resume", "archive", "reactivate"]
+
+# Explicit allowed transition matrix:
+# action -> (allowed_source_statuses, target_status, audit_action)
+ALLOWED_LIFECYCLE_TRANSITIONS: dict[
+    LifecycleAction, tuple[frozenset[str], str, str]
+] = {
+    "activate": (
+        frozenset({ChannelStatus.DRAFT.value}),
+        ChannelStatus.ACTIVE.value,
+        "channel.activated",
+    ),
+    "pause": (
+        frozenset({ChannelStatus.ACTIVE.value}),
+        ChannelStatus.PAUSED.value,
+        "channel.paused",
+    ),
+    "resume": (
+        frozenset({ChannelStatus.PAUSED.value}),
+        ChannelStatus.ACTIVE.value,
+        "channel.resumed",
+    ),
+    "archive": (
+        frozenset(
+            {
+                ChannelStatus.DRAFT.value,
+                ChannelStatus.ACTIVE.value,
+                ChannelStatus.PAUSED.value,
+            }
+        ),
+        ChannelStatus.ARCHIVED.value,
+        "channel.archived",
+    ),
+    "reactivate": (
+        frozenset({ChannelStatus.ARCHIVED.value}),
+        ChannelStatus.PAUSED.value,
+        "channel.reactivated",
+    ),
+}
+
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 50
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelListResult:
+    """Paginated owner-scoped channel listing with status counts."""
+
+    items: list[Channel]
+    total: int
+    limit: int
+    offset: int
+    counts_by_status: dict[str, int]
+
+
+def _resolve_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("Timestamp must be timezone-aware UTC.")
+    return now.astimezone(UTC)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _is_slug_unique_violation(exc: IntegrityError) -> bool:
+    """Detect PostgreSQL (23505) or SQLite unique constraint violations on channel slug."""
+    orig = exc.orig
+    sqlstate = getattr(orig, "sqlstate", None)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
+    if sqlstate == "23505" and constraint_name in {
+        "uq_channels_slug",
+        "ux_channels_slug_lower",
+    }:
+        return True
+    err_text = str(orig).lower()
+    return (
+        "uq_channels_slug" in err_text
+        or "ux_channels_slug_lower" in err_text
+        or "unique constraint failed: channels.slug" in err_text
+    )
+
+
+def _load_channel_with_relations(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel | None:
+    return (
+        db.execute(
+            select(Channel)
+            .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+            .options(
+                selectinload(Channel.settings),
+                selectinload(Channel.social_accounts),
+            )
+        )
+        .scalar_one_or_none()
+    )
+
+
+def _lock_owned_channel(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel:
+    """Lock an owner-scoped channel row (consistent lock root for all mutations)."""
+    try:
+        channel = (
+            db.execute(
+                select(Channel)
+                .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+                .with_for_update()
+            )
+            .scalar_one_or_none()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    if channel is None:
+        raise ChannelNotFoundError()
+    return channel
+
+
+def _lock_channel_settings(
+    db: Session,
+    *,
+    channel_id: uuid.UUID,
+) -> ChannelSettings | None:
+    """Lock 1:1 channel_settings row strictly AFTER locking its parent channel."""
+    try:
+        return (
+            db.execute(
+                select(ChannelSettings)
+                .where(ChannelSettings.channel_id == channel_id)
+                .with_for_update()
+            )
+            .scalar_one_or_none()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+
+def create_channel(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    payload: CreateChannelRequest,
+    now: datetime | None = None,
+) -> Channel:
+    """Atomically create a draft channel, safe default settings, and audit record."""
+    current_time = _resolve_now(now)
+    normalized_slug = payload.slug  # already normalized by schema
+
+    try:
+        existing_id = db.execute(
+            select(Channel.id).where(func.lower(Channel.slug) == normalized_slug)
+        ).scalar_one_or_none()
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    if existing_id is not None:
+        raise ChannelSlugConflictError()
+
+    channel_id = uuid.uuid4()
+    branding_dict = (
+        payload.branding_config.to_storage_dict()
+        if payload.branding_config is not None
+        else {}
+    )
+    channel = Channel(
+        id=channel_id,
+        owner_id=owner_id,
+        slug=normalized_slug,
+        display_name=payload.display_name,
+        description=payload.description,
+        branding_config=branding_dict,
+        status=ChannelStatus.DRAFT.value,
+        activated_at=None,
+        paused_at=None,
+        archived_at=None,
+        version=1,
+        created_at=current_time,
+        updated_at=current_time,
+    )
+    settings = ChannelSettings(
+        channel_id=channel_id,
+        language=payload.language,
+        target_regions=list(payload.target_regions),
+        timezone=payload.timezone,
+        categories=list(payload.categories),
+        custom_niches=[
+            item.model_dump(exclude_none=True) for item in payload.custom_niches
+        ],
+        daily_target=2,
+        daily_generation_limit=3,
+        time_windows=[],
+        retention_hours=24,
+        min_duration_seconds=20,
+        target_duration_seconds=35,
+        max_duration_seconds=55,
+        automation_mode=AutomationMode.MANUAL.value,
+        auto_generate=False,
+        auto_publish=False,
+        require_manual_review=True,
+        schedule_optimization_enabled=False,
+        content_preferences={},
+        media_preferences={},
+        version=1,
+        created_at=current_time,
+        updated_at=current_time,
+    )
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel_id,
+        action="channel.created",
+        entity_type="channel",
+        entity_id=channel_id,
+        details={
+            "slug": normalized_slug,
+            "status": ChannelStatus.DRAFT.value,
+            "categories": list(payload.categories),
+            "custom_niche_count": len(payload.custom_niches),
+        },
+        created_at=current_time,
+    )
+
+    try:
+        with db.begin_nested():
+            db.add(channel)
+            db.flush()
+            db.add(settings)
+            db.add(audit)
+            db.flush()
+    except IntegrityError as exc:
+        if _is_slug_unique_violation(exc):
+            raise ChannelSlugConflictError() from None
+        raise ChannelStorageUnavailableError() from None
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    # Populate relationships cleanly without issuing N+1 queries.
+    loaded = _load_channel_with_relations(db, owner_id=owner_id, channel_id=channel_id)
+    if loaded is None:
+        raise ChannelStorageUnavailableError()
+    return loaded
+
+
+def list_channels(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    statuses: tuple[str, ...] | None = None,
+    include_archived: bool = False,
+    niche: str | None = None,
+    search: str | None = None,
+    limit: int = DEFAULT_LIST_LIMIT,
+    offset: int = 0,
+) -> ChannelListResult:
+    """List owner-scoped channels with bounded pagination, filtering, and status counts."""
+    bounded_limit = max(1, min(limit, MAX_LIST_LIMIT))
+    bounded_offset = max(0, offset)
+
+    normalized_niche: str | None = None
+    if niche is not None and niche.strip():
+        try:
+            normalized_niche = normalize_niche_slug(niche)
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    try:
+        # 1. Owner-scoped status counts across all channels (single lightweight grouped query).
+        count_rows = db.execute(
+            select(Channel.status, func.count(Channel.id))
+            .where(Channel.owner_id == owner_id)
+            .group_by(Channel.status)
+        ).all()
+        counts_by_status = {
+            ChannelStatus.DRAFT.value: 0,
+            ChannelStatus.ACTIVE.value: 0,
+            ChannelStatus.PAUSED.value: 0,
+            ChannelStatus.ARCHIVED.value: 0,
+        }
+        for st, cnt in count_rows:
+            if st in counts_by_status:
+                counts_by_status[st] = int(cnt)
+
+        # 2. Build filtered owner-scoped query.
+        base_stmt = select(Channel).where(Channel.owner_id == owner_id)
+        if statuses is not None:
+            base_stmt = base_stmt.where(Channel.status.in_(statuses))
+        elif not include_archived:
+            base_stmt = base_stmt.where(Channel.status != ChannelStatus.ARCHIVED.value)
+
+        if search is not None and search.strip():
+            pattern = f"%{_escape_like(search.strip())}%"
+            base_stmt = base_stmt.where(
+                or_(
+                    Channel.display_name.ilike(pattern, escape="\\"),
+                    Channel.slug.ilike(pattern, escape="\\"),
+                )
+            )
+
+        dialect_name = db.bind.dialect.name if db.bind is not None else "postgresql"
+        if normalized_niche is not None and dialect_name == "postgresql":
+            base_stmt = base_stmt.join(
+                ChannelSettings, ChannelSettings.channel_id == Channel.id
+            ).where(ChannelSettings.categories.any(normalized_niche))
+
+        if normalized_niche is not None and dialect_name != "postgresql":
+            # Portable SQLite fallback for offline tests where ARRAY.any() is unavailable.
+            all_rows = (
+                db.execute(
+                    base_stmt.options(
+                        selectinload(Channel.settings),
+                        selectinload(Channel.social_accounts),
+                    ).order_by(Channel.created_at.desc(), Channel.id.desc())
+                )
+                .scalars()
+                .all()
+            )
+            matched = [
+                ch
+                for ch in all_rows
+                if ch.settings is not None and normalized_niche in ch.settings.categories
+            ]
+            total = len(matched)
+            items = matched[bounded_offset : bounded_offset + bounded_limit]
+        else:
+            total = int(
+                db.execute(
+                    select(func.count()).select_from(base_stmt.subquery())
+                ).scalar_one()
+            )
+            items = list(
+                db.execute(
+                    base_stmt.options(
+                        selectinload(Channel.settings),
+                        selectinload(Channel.social_accounts),
+                    )
+                    .order_by(Channel.created_at.desc(), Channel.id.desc())
+                    .limit(bounded_limit)
+                    .offset(bounded_offset)
+                )
+                .scalars()
+                .all()
+            )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    return ChannelListResult(
+        items=items,
+        total=total,
+        limit=bounded_limit,
+        offset=bounded_offset,
+        counts_by_status=counts_by_status,
+    )
+
+
+def get_channel_detail(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel:
+    """Fetch a single owner-scoped channel with settings and destinations."""
+    try:
+        channel = _load_channel_with_relations(
+            db, owner_id=owner_id, channel_id=channel_id
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    if channel is None:
+        raise ChannelNotFoundError()
+    return channel
+
+
+def update_channel(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    payload: UpdateChannelRequest,
+    now: datetime | None = None,
+) -> Channel:
+    """Update editable channel identity/branding with row lock, version check, and audit."""
+    current_time = _resolve_now(now)
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        raise ChannelArchivedError()
+    if channel.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    changed_fields: list[str] = []
+
+    if "slug" in payload.model_fields_set and payload.slug is not None:
+        if payload.slug != channel.slug:
+            if (
+                channel.status != ChannelStatus.DRAFT.value
+                or channel.activated_at is not None
+            ):
+                raise ChannelSlugImmutableError()
+            try:
+                collision = db.execute(
+                    select(Channel.id).where(
+                        func.lower(Channel.slug) == payload.slug,
+                        Channel.id != channel.id,
+                    )
+                ).scalar_one_or_none()
+            except SQLAlchemyError:
+                raise ChannelStorageUnavailableError() from None
+            if collision is not None:
+                raise ChannelSlugConflictError()
+            channel.slug = payload.slug
+            changed_fields.append("slug")
+
+    if "display_name" in payload.model_fields_set and payload.display_name is not None:
+        if payload.display_name != channel.display_name:
+            channel.display_name = payload.display_name
+            changed_fields.append("display_name")
+
+    if "description" in payload.model_fields_set:
+        if payload.description != channel.description:
+            channel.description = payload.description
+            changed_fields.append("description")
+
+    if "branding_config" in payload.model_fields_set:
+        new_branding = (
+            payload.branding_config.to_storage_dict()
+            if payload.branding_config is not None
+            else {}
+        )
+        if new_branding != dict(channel.branding_config):
+            channel.branding_config = new_branding
+            changed_fields.append("branding_config")
+
+    channel.version += 1
+    channel.updated_at = current_time
+
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action="channel.updated",
+        entity_type="channel",
+        entity_id=channel.id,
+        details={
+            "changed_fields": changed_fields,
+            "version": channel.version,
+        },
+        created_at=current_time,
+    )
+
+    try:
+        with db.begin_nested():
+            db.add(audit)
+            db.flush()
+    except IntegrityError as exc:
+        if _is_slug_unique_violation(exc):
+            raise ChannelSlugConflictError() from None
+        raise ChannelStorageUnavailableError() from None
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    loaded = _load_channel_with_relations(db, owner_id=owner_id, channel_id=channel.id)
+    if loaded is None:
+        raise ChannelStorageUnavailableError()
+    return loaded
+
+
+def transition_channel_lifecycle(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    action: LifecycleAction,
+    payload: ChannelLifecycleActionRequest,
+    now: datetime | None = None,
+) -> Channel:
+    """Execute an explicit, locked, optimistic-versioned channel lifecycle transition."""
+    current_time = _resolve_now(now)
+    allowed_sources, target_status, audit_action = ALLOWED_LIFECYCLE_TRANSITIONS[action]
+
+    # Consistent lock ordering: channels row first, then channel_settings row.
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    previous_status = channel.status
+    if previous_status not in allowed_sources:
+        raise ChannelInvalidTransitionError(
+            f"Cannot {action} channel while in '{previous_status}' status."
+        )
+
+    settings = _lock_channel_settings(db, channel_id=channel.id)
+
+    if action == "activate":
+        if settings is None or not settings.categories or settings.daily_target < 1:
+            raise ChannelValidationError(
+                "Channel settings must include at least one niche and a positive daily target before activation."
+            )
+        channel.status = target_status
+        # Preserve original first-activation timestamp across future transitions.
+        if channel.activated_at is None:
+            channel.activated_at = current_time
+        channel.paused_at = None
+        channel.archived_at = None
+
+    elif action == "pause":
+        channel.status = target_status
+        channel.paused_at = current_time
+
+    elif action == "resume":
+        channel.status = target_status
+        channel.paused_at = None
+
+    elif action == "archive":
+        channel.status = target_status
+        channel.archived_at = current_time
+        # Atomically disable automation on archive so archived channels can never run.
+        if settings is not None:
+            settings.automation_mode = AutomationMode.MANUAL.value
+            settings.auto_generate = False
+            settings.auto_publish = False
+            settings.require_manual_review = True
+            settings.version += 1
+            settings.updated_at = current_time
+
+    elif action == "reactivate":
+        # Always return to paused (never directly active) and never enable publishing.
+        channel.status = target_status
+        channel.paused_at = current_time
+        channel.archived_at = None
+
+    channel.version += 1
+    channel.updated_at = current_time
+
+    audit_details: dict[str, object] = {
+        "from_status": previous_status,
+        "to_status": channel.status,
+        "version": channel.version,
+    }
+    if payload.reason is not None:
+        audit_details["reason"] = payload.reason
+
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action=audit_action,
+        entity_type="channel",
+        entity_id=channel.id,
+        details=audit_details,
+        created_at=current_time,
+    )
+
+    try:
+        db.add(audit)
+        db.flush()
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    loaded = _load_channel_with_relations(db, owner_id=owner_id, channel_id=channel.id)
+    if loaded is None:
+        raise ChannelStorageUnavailableError()
+    return loaded
