@@ -1,8 +1,8 @@
-import { LogIn, MoreHorizontal, X } from "lucide-react";
+import { MoreHorizontal, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
-import { Link, useLocation } from "react-router";
+import { useLocation } from "react-router";
 
-import { MOBILE_PRIMARY_NAV_ITEMS, MOBILE_SECONDARY_NAV_ITEMS, ROUTES } from "@/app/routes";
+import { MOBILE_PRIMARY_NAV_ITEMS, MOBILE_SECONDARY_NAV_ITEMS } from "@/app/routes";
 import { NavigationItem } from "@/components/layout/NavigationItem";
 import { Button } from "@/components/ui";
 import { cn } from "@/lib/cn";
@@ -83,14 +83,6 @@ export function MobileBottomNavigation() {
                   onNavigate={() => setMoreOpen(false)}
                 />
               ))}
-              <Link
-                to={ROUTES.LOGIN}
-                onClick={() => setMoreOpen(false)}
-                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium text-foreground-secondary transition-colors hover:bg-surface-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
-              >
-                <LogIn className="h-5 w-5 shrink-0" aria-hidden="true" />
-                <span>Sign-in screen preview</span>
-              </Link>
             </nav>
           </div>
         </div>

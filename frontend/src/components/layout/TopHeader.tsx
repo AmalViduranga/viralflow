@@ -11,7 +11,7 @@ export function TopHeader() {
   const routeTitle = getRouteTitle(pathname);
 
   return (
-    <header className="sticky top-0 z-30 flex h-[60px] shrink-0 items-center justify-between gap-2 border-b border-border bg-sidebar/95 px-3 backdrop-blur-sm sm:px-6 md:h-[68px]">
+    <header className="sticky top-0 z-30 flex min-h-[60px] shrink-0 items-center justify-between gap-2 border-b border-border bg-sidebar/95 px-3 pt-[env(safe-area-inset-top)] backdrop-blur-sm sm:px-6 md:min-h-[68px]">
       <div className="flex min-w-0 items-center gap-2.5">
         <div className="md:hidden">
           <Logo variant="wordmark" size="sm" />

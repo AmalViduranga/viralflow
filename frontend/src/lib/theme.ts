@@ -43,4 +43,9 @@ export function applyThemeToDocument(theme: Theme, doc: Document | undefined = d
   root.classList.add(theme);
   root.setAttribute("data-theme", theme);
   root.style.colorScheme = theme;
+
+  const themeMeta = doc.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute("content", theme === "light" ? "#F6F6FA" : "#0E0E13");
+  }
 }

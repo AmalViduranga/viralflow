@@ -94,7 +94,7 @@ export function LoginPage() {
       : "Administrator Access";
 
   return (
-    <div className="grid min-h-screen grid-cols-1 bg-background text-foreground lg:grid-cols-2">
+    <div className="grid min-h-[100dvh] grid-cols-1 bg-background text-foreground lg:grid-cols-2">
       <section
         aria-label="ViralFlow brand introduction"
         className="relative hidden flex-col justify-between overflow-hidden border-r border-border bg-gradient-to-br from-[#211635] via-[#17122B] to-[#0E0E13] p-12 text-[#F3F3FA] lg:flex"

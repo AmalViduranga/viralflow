@@ -10,6 +10,7 @@ import {
   CardTitle,
   ThemeToggle,
 } from "@/components/ui";
+import { InstallAppCard } from "@/features/pwa/InstallAppCard";
 import { PasswordChangeForm } from "@/features/settings/PasswordChangeForm";
 import { RecoveryCodeManager } from "@/features/settings/RecoveryCodeManager";
 import { useAuth } from "@/hooks/useAuth";
@@ -113,6 +114,8 @@ export function SettingsPage() {
           </CardContent>
         </Card>
       </div>
+
+      <InstallAppCard />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <PasswordChangeForm />
