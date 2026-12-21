@@ -21,6 +21,8 @@ export interface AuthContextValue {
   isBusy: boolean;
   retryAuthCheck: () => Promise<void>;
   revalidateSession: () => Promise<void>;
+  refreshAccountState: () => Promise<void>;
+  clearAuthenticatedSession: () => void;
   logout: () => Promise<void>;
   logoutAll: () => Promise<void>;
   setMfaChallengePending: (challenge: LoginChallengeResponse) => void;

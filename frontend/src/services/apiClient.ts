@@ -1,5 +1,5 @@
 import { getFrontendConfig } from "@/lib/env";
-import { ApiError, buildApiErrorFromResponse } from "@/services/apiError";
+import { ApiError, buildApiErrorFromResponse, isAuthFailureError } from "@/services/apiError";
 import { CsrfTokenManager, type CsrfScope } from "@/services/csrf";
 import type { CsrfTokenResponse } from "@/types/auth";
 
@@ -202,11 +202,12 @@ export class ApiClient {
           response.headers.get("Retry-After"),
         );
 
-        // Invalidate stale in-memory CSRF token on CSRF failure or auth expiry.
+        // Invalidate stale in-memory CSRF token on CSRF failure or session/auth expiry.
+        // Do not invalidate the active session CSRF token on invalid reauth credentials.
         // Never replay mutations automatically.
         if (
           (apiError.status === 403 && apiError.code === "csrf_failed") ||
-          apiError.status === 401
+          isAuthFailureError(apiError)
         ) {
           this.csrfManager.invalidate();
         }

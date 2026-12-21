@@ -424,6 +424,51 @@ export function AuthProvider({
     [transitionToUnauthenticated],
   );
 
+  const clearAuthenticatedSession = useCallback(() => {
+    transitionToUnauthenticated("unauthenticated", null);
+  }, [transitionToUnauthenticated]);
+
+  const refreshAccountState = useCallback(async () => {
+    if (statusRef.current !== "authenticated") {
+      return;
+    }
+
+    const version = transitionVersionRef.current;
+    try {
+      const [freshSession, freshProfile] = await Promise.all([
+        api.getCurrentSession({ backgroundPoll: true }),
+        api.getMe(),
+      ]);
+
+      if (version !== transitionVersionRef.current || !mountedRef.current) {
+        return;
+      }
+
+      queryClient.setQueryData(AUTH_QUERY_KEYS.session, freshSession);
+      queryClient.setQueryData(AUTH_QUERY_KEYS.me, freshProfile);
+      setState((prev) => {
+        if (prev.status !== "authenticated") {
+          return prev;
+        }
+        return {
+          ...prev,
+          user: freshProfile,
+          session: freshSession,
+          error: null,
+          isBackendDegraded: false,
+        };
+      });
+    } catch (rawError) {
+      if (version !== transitionVersionRef.current || !mountedRef.current) {
+        return;
+      }
+      const apiError = toSafeApiError(rawError);
+      if (isAuthFailureError(apiError)) {
+        transitionToUnauthenticated("session_expired", apiError);
+      }
+    }
+  }, [api, queryClient, transitionToUnauthenticated]);
+
   const performLogout = useCallback(
     async (scope: "current" | "all") => {
       if (mountedRef.current) {
@@ -472,6 +517,8 @@ export function AuthProvider({
       isBusy: state.isBusy,
       retryAuthCheck,
       revalidateSession,
+      refreshAccountState,
+      clearAuthenticatedSession,
       logout,
       logoutAll,
       setMfaChallengePending,
@@ -481,11 +528,13 @@ export function AuthProvider({
     }),
     [
       api,
+      clearAuthenticatedSession,
       completeAuthentication,
       clearMfaChallenge,
       handleUnauthorized,
       logout,
       logoutAll,
+      refreshAccountState,
       retryAuthCheck,
       revalidateSession,
       setMfaChallengePending,
