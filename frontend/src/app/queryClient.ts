@@ -12,6 +12,16 @@ export const HEALTH_QUERY_KEYS = {
   snapshot: ["system-health", "snapshot"] as const,
 };
 
+export const CHANNELS_QUERY_KEYS = {
+  all: ["channels"] as const,
+  niches: ["channels", "niches"] as const,
+  lists: () => ["channels", "list"] as const,
+  list: (params: Record<string, unknown>) => ["channels", "list", params] as const,
+  details: () => ["channels", "detail"] as const,
+  detail: (channelId: string) => ["channels", "detail", channelId] as const,
+  schedule: (channelId: string) => ["channels", "schedule", channelId] as const,
+};
+
 /**
  * Create a conservative TanStack Query client aligned with ViralFlow security rules:
  * - Never automatically retries failed mutations (prevents duplicate POST/DELETE replays).

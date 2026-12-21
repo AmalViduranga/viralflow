@@ -4,6 +4,7 @@ import { ROUTES } from "@/app/routes";
 import { AppShell, NotFoundPage } from "@/components/layout";
 import { AuthGuardBoundary } from "@/features/auth/AuthGuardBoundary";
 import { LoginPage } from "@/features/auth/LoginPage";
+import { ChannelDetailPage } from "@/features/channels/ChannelDetailPage";
 import { ChannelsPage } from "@/features/dashboard/ChannelsPage";
 import { OverviewPage } from "@/features/dashboard/OverviewPage";
 import { SessionsPage } from "@/features/settings/SessionsPage";
@@ -21,6 +22,7 @@ export function AppRoutes() {
         <Route element={<AppShell />}>
           <Route path={ROUTES.OVERVIEW} element={<OverviewPage />} />
           <Route path={ROUTES.CHANNELS} element={<ChannelsPage />} />
+          <Route path={ROUTES.CHANNEL_DETAIL} element={<ChannelDetailPage />} />
           <Route path={ROUTES.SESSIONS} element={<SessionsPage />} />
           <Route path={ROUTES.SETTINGS} element={<SettingsPage />} />
         </Route>

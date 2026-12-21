@@ -11,9 +11,14 @@ export const ROUTES = {
   LOGIN: "/login",
   OVERVIEW: "/overview",
   CHANNELS: "/channels",
+  CHANNEL_DETAIL: "/channels/:channelId",
   SESSIONS: "/sessions",
   SETTINGS: "/settings",
 } as const;
+
+export function channelDetailPath(channelId: string): string {
+  return `${ROUTES.CHANNELS}/${encodeURIComponent(channelId)}`;
+}
 
 export type AppRoutePath = (typeof ROUTES)[keyof typeof ROUTES];
 export type NavGroupId = "workspace" | "account";
@@ -93,6 +98,9 @@ export function getRouteTitle(pathname: string): string {
   const matched = NAV_ITEMS.find((item) => item.path === pathname);
   if (matched) {
     return matched.label;
+  }
+  if (pathname.startsWith(`${ROUTES.CHANNELS}/`)) {
+    return "Channel details";
   }
   if (pathname === ROUTES.LOGIN) {
     return "Sign in";
