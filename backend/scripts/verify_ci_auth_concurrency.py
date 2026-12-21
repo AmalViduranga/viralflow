@@ -68,21 +68,28 @@ from app.channels.exceptions import (
     ChannelArchivedError,
     ChannelSlugConflictError,
     ChannelVersionConflictError,
+    DestinationPlatformConflictError,
 )
 from app.channels.schemas import (
     ChannelLifecycleActionRequest,
     ContentPreferencesInput,
+    CreateChannelDestinationRequest,
     CreateChannelRequest,
+    DisconnectChannelDestinationRequest,
     ReplaceChannelScheduleRequest,
     ScheduleSlotInput,
+    UpdateChannelDestinationRequest,
     UpdateChannelRequest,
     UpdateChannelSettingsRequest,
 )
 from app.channels.service import (
     create_channel,
+    create_channel_destination,
+    disconnect_channel_destination,
     replace_channel_schedule,
     transition_channel_lifecycle,
     update_channel,
+    update_channel_destination,
     update_channel_settings,
 )
 from app.models.audit_log import AuditLog
@@ -93,6 +100,7 @@ from app.models.auth_session import AuthSession, AuthSessionRevokeReason
 from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import AutomationMode, ChannelSettings
+from app.models.social_account import SocialAccount, SocialAccountStatus
 from app.models.user import User
 from scripts.verify_ci_migrations import (
     EXPECTED_HEAD_APP_TABLES,
@@ -1962,6 +1970,166 @@ def scenario_concurrent_schedule_automation_and_archive_races(
             check_db.rollback()
 
 
+def scenario_concurrent_destination_creation_and_version_conflicts(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 exactly-once pending destination creation and destination version conflicts."""
+    now = datetime(2026, 12, 21, 19, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    with factory() as db:
+        ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Dest Race Channel",
+                slug="dest-race-channel",
+            ),
+            now=now,
+        )
+        ch_id = ch.id
+        db.commit()
+
+    # 1. Two independent connections race to register a pending YouTube destination on the same channel.
+    barrier_create = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_create_dest(label: str) -> str:
+        with factory() as db:
+            barrier_create.wait()
+            try:
+                acct = create_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=CreateChannelDestinationRequest(
+                        platform="youtube",
+                        display_name=label,
+                    ),
+                    now=now + timedelta(seconds=5),
+                )
+                db.commit()
+                return f"created:{acct.id}"
+            except DestinationPlatformConflictError:
+                db.rollback()
+                return "platform_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_create_dest, "YT Dest A")
+        f2 = pool.submit(_race_create_dest, "YT Dest B")
+        outcomes_create = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    created_list = [o for o in outcomes_create if o.startswith("created:")]
+    _assert(
+        len(created_list) == 1 and outcomes_create.count("platform_conflict") == 1,
+        f"Expected 1 created and 1 platform_conflict, got {outcomes_create!r}.",
+    )
+    dest_id = uuid.UUID(created_list[0].split(":", 1)[1])
+
+    # 2. Race update vs disconnect with identical version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_patch() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    destination_id=dest_id,
+                    payload=UpdateChannelDestinationRequest(
+                        version=1,
+                        display_name="YT Renamed",
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "updated"
+            except (ChannelVersionConflictError, Exception) as exc:
+                db.rollback()
+                return type(exc).__name__
+
+    def _race_disconnect() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                disconnect_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    destination_id=dest_id,
+                    payload=DisconnectChannelDestinationRequest(version=1),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "disconnected"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "ChannelVersionConflictError"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fp = pool.submit(_race_patch)
+        fd = pool.submit(_race_disconnect)
+        outcomes_ver = [
+            fp.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fd.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    winners = [o for o in outcomes_ver if o in {"updated", "disconnected"}]
+    losers = [
+        o
+        for o in outcomes_ver
+        if o in {"ChannelVersionConflictError", "ChannelInvalidTransitionError"}
+    ]
+    _assert(
+        len(winners) == 1 and len(losers) == 1,
+        f"Expected 1 winner and 1 conflict loser, got {outcomes_ver!r}.",
+    )
+
+    # 3. Ensure disconnected destination allows fresh replacement while preserving historical row.
+    with factory() as db:
+        acct_cur = db.get(SocialAccount, dest_id)
+        _assert(acct_cur is not None and acct_cur.version == 2, "Version must advance to 2.")
+        if acct_cur.status != SocialAccountStatus.DISCONNECTED.value:
+            disconnect_channel_destination(
+                db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                destination_id=dest_id,
+                payload=DisconnectChannelDestinationRequest(version=acct_cur.version),
+                now=now + timedelta(seconds=15),
+            )
+            db.commit()
+
+        replacement = create_channel_destination(
+            db,
+            owner_id=owner_id,
+            channel_id=ch_id,
+            payload=CreateChannelDestinationRequest(
+                platform="youtube",
+                display_name="YT Replacement",
+            ),
+            now=now + timedelta(seconds=20),
+        )
+        db.commit()
+        _assert(
+            replacement.id != dest_id
+            and replacement.status == SocialAccountStatus.PENDING.value,
+            "Replacement pending destination must preserve historical disconnected row.",
+        )
+        total_yt = db.execute(
+            select(func.count(SocialAccount.id)).where(
+                SocialAccount.channel_id == ch_id,
+                SocialAccount.platform == "youtube",
+            )
+        ).scalar_one()
+        _assert(int(total_yt) == 2, f"Expected 2 preserved rows (1 disconnected + 1 pending), got {total_yt}.")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     ("schema_and_migration_consistency", scenario_schema_and_migration_consistency),
     (
@@ -2019,6 +2187,10 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "concurrent_schedule_automation_and_archive_races",
         scenario_concurrent_schedule_automation_and_archive_races,
+    ),
+    (
+        "concurrent_destination_creation_and_version_conflicts",
+        scenario_concurrent_destination_creation_and_version_conflicts,
     ),
 )
 

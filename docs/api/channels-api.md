@@ -1,8 +1,8 @@
 # Channel Management REST API Contract (`/api/v1/channels`)
 
 > **Status:** Milestone 04 API specification (**VF-027**).
-> - **Implemented (`VF-029`–`VF-031`):** Channel CRUD & lifecycle endpoints (`POST /api/v1/channels`, `GET /api/v1/channels`, `GET /api/v1/channels/{channel_id}`, `PATCH /api/v1/channels/{channel_id}`, `POST .../activate|pause|resume|archive|reactivate`), curated niche catalog (`GET /api/v1/channels/metadata/niches`), full content/audience/media/automation/quota settings endpoints (`GET` / `PATCH /api/v1/channels/{channel_id}/settings`), and weekly publishing schedule endpoints (`GET` / `PUT /api/v1/channels/{channel_id}/schedule`).
-> - **Planned (`VF-032`):** Publishing destination foundation (`/destinations`) endpoints.
+> - **Implemented (`VF-029`–`VF-032`):** All 19 backend `/api/v1/channels` endpoints — channel CRUD & lifecycle (`VF-029`), curated niche catalog & content/audience/media settings (`VF-030`), automation controls, quotas & weekly schedule (`VF-031`), and pre-OAuth publishing destination management (`VF-032`).
+> - **Planned (Future Milestones):** Real YouTube Data API / Meta Graph API OAuth flows, AI generation worker, FFmpeg rendering, autonomous scheduling/publishing execution, and frontend channel workspace (`VF-033`–`VF-035`).
 
 ## 1. Common Security, Ownership & Error Conventions
 
@@ -44,10 +44,11 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 | `PATCH` | `/api/v1/channels/{channel_id}/settings` | Update content, audience, duration, media, automation & daily quota settings | Implemented (`VF-030`–`VF-031`) |
 | `GET` | `/api/v1/channels/{channel_id}/schedule` | Retrieve weekly publishing slots, automation caps, DST-safe UTC preview & readiness | Implemented (`VF-031`) |
 | `PUT` | `/api/v1/channels/{channel_id}/schedule` | Atomically replace weekly manual slots & schedule optimization settings | Implemented (`VF-031`) |
-| `GET` | `/api/v1/channels/{channel_id}/destinations` | List channel publishing destinations (redacted metadata only) | `VF-032` |
-| `POST` | `/api/v1/channels/{channel_id}/destinations` | Register a pre-OAuth publishing destination (`pending`) | `VF-032` |
-| `PATCH` | `/api/v1/channels/{channel_id}/destinations/{destination_id}` | Update destination display name, status (`disabled`), or `platform_config` | `VF-032` |
-| `POST` | `/api/v1/channels/{channel_id}/destinations/{destination_id}/disconnect` | Mark destination `disconnected` (preserving historical links) | `VF-032` |
+| `GET` | `/api/v1/channels/{channel_id}/destinations` | List channel publishing destinations (redacted metadata only) | Implemented (`VF-032`) |
+| `GET` | `/api/v1/channels/{channel_id}/destinations/{destination_id}` | Retrieve redacted metadata for a single channel-scoped destination | Implemented (`VF-032`) |
+| `POST` | `/api/v1/channels/{channel_id}/destinations` | Register a pre-OAuth publishing destination (`pending`) | Implemented (`VF-032`) |
+| `PATCH` | `/api/v1/channels/{channel_id}/destinations/{destination_id}` | Update non-sensitive destination metadata, status (`disabled`/`pending`), or `platform_config` | Implemented (`VF-032`) |
+| `POST` | `/api/v1/channels/{channel_id}/destinations/{destination_id}/disconnect` | Locally mark destination `disconnected` (preserving historical links; no provider call) | Implemented (`VF-032`) |
 
 > **No `DELETE /api/v1/channels/{channel_id}` endpoint exists.** Channels are archived to preserve historical data and referential integrity.
 
@@ -253,9 +254,13 @@ Supports partial updates with required `version`.
   }
   ```
 - **Validation & Invariants:**
-  - `platform` must be in enabled backend registry (`youtube`, `facebook`).
-  - Attempting to set `status: "active"` via HTTP API without an OAuth-verified server-side `credential_ref` is rejected (`422 oauth_connection_required`).
-  - Only one non-disconnected/non-revoked destination per `(channel_id, platform)` is permitted at a time (`409 destination_platform_exists`).
+  - `platform` must be in the extensible backend registry (`youtube` — YouTube Shorts, `facebook` — Facebook Reels).
+  - Platform-specific allowlisted `platform_config` (`extra="forbid"`):
+    - YouTube Shorts: `auto_publish`, `default_privacy` (`private`|`unlisted`|`public`), `daily_publish_limit` (`1–10`), `made_for_kids`, `notify_subscribers`, `allow_comments`, `default_category_id`.
+    - Facebook Reels: `auto_publish`, `default_privacy` (`private`|`public`), `daily_publish_limit` (`1–10`), `allow_comments`, `allow_remix`, `crosspost_to_feed`.
+  - Attempting to set `status: "active"` via HTTP API is rejected (`422 oauth_connection_required`).
+  - Only one non-disconnected/non-revoked destination per `(channel_id, platform)` is permitted at a time (`409 destination_platform_exists`), serialized under the parent `channels` row lock.
+  - `POST .../disconnect` marks `status = "disconnected"` locally (`provider_disconnect_performed: false`, `disconnect_scope: "local_configuration_only"`), sets `platform_config.auto_publish = false`, clears `token_expires_at`, preserves `external_account_id`/`last_verified_at`/historical rows, and writes a sanitized `channel.destination_disconnected` audit log without claiming provider-side revocation.
 
 ### `PATCH /api/v1/channels/{channel_id}/destinations/{destination_id}` & `POST .../disconnect`
 - `PATCH` updates `display_name`, `external_handle`, `platform_config` (`auto_publish`, `default_privacy`, `daily_publish_limit`), or toggles `disabled` state (requires `version`).

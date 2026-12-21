@@ -50,6 +50,7 @@ EXPECTED_SCENARIO_NAMES: tuple[str, ...] = (
     "concurrent_channel_slug_and_version_conflicts",
     "concurrent_channel_settings_and_archive_races",
     "concurrent_schedule_automation_and_archive_races",
+    "concurrent_destination_creation_and_version_conflicts",
 )
 
 

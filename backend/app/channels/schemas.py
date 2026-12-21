@@ -13,6 +13,13 @@ import zoneinfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from app.channels.platforms import (
+    DESTINATION_DAILY_PUBLISH_LIMIT_MAX,
+    DESTINATION_DAILY_PUBLISH_LIMIT_MIN,
+    get_platform_display_name,
+    normalize_and_resolve_platform,
+    validate_and_merge_platform_config,
+)
 from app.models.channel import Channel, ChannelStatus, normalize_channel_slug
 from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
 from app.models.channel_settings import (
@@ -969,6 +976,169 @@ class ReplaceChannelScheduleRequest(BaseModel):
         return self
 
 
+class CreateChannelDestinationRequest(BaseModel):
+    """Pre-OAuth request payload for ``POST /api/v1/channels/{channel_id}/destinations``.
+
+    Always creates a ``pending`` destination with zero credentials or external
+    account IDs. Rejects protected, secret, and OAuth fields via ``extra="forbid"``.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    platform: str = Field(min_length=2, max_length=32)
+    display_name: str = Field(min_length=2, max_length=100)
+    external_handle: str | None = Field(default=None, max_length=100)
+    daily_publish_limit: int | None = Field(
+        default=None,
+        ge=DESTINATION_DAILY_PUBLISH_LIMIT_MIN,
+        le=DESTINATION_DAILY_PUBLISH_LIMIT_MAX,
+    )
+    platform_config: dict[str, Any] | None = None
+
+    @field_validator("platform")
+    @classmethod
+    def _validate_platform(cls, value: str) -> str:
+        return normalize_and_resolve_platform(value).slug
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        return _clean_single_line(
+            value, field_name="display_name", min_len=2, max_len=100
+        )
+
+    @field_validator("external_handle")
+    @classmethod
+    def _validate_external_handle(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _clean_single_line(
+            stripped, field_name="external_handle", min_len=1, max_len=100
+        )
+
+    @field_validator("daily_publish_limit", mode="before")
+    @classmethod
+    def _validate_limit_int(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_int(value, field_name="daily_publish_limit")
+
+    @model_validator(mode="after")
+    def _validate_platform_config_payload(self) -> CreateChannelDestinationRequest:
+        if (
+            "daily_publish_limit" in self.model_fields_set
+            and self.daily_publish_limit is None
+        ):
+            raise ValueError("daily_publish_limit cannot be null.")
+        if (
+            "platform_config" in self.model_fields_set
+            and self.platform_config is None
+        ):
+            raise ValueError("platform_config cannot be null.")
+        stored_cfg, effective_limit = validate_and_merge_platform_config(
+            platform_slug=self.platform,
+            existing_config=None,
+            patch_config=self.platform_config,
+            top_level_daily_publish_limit=self.daily_publish_limit,
+        )
+        self.platform_config = stored_cfg
+        self.daily_publish_limit = effective_limit
+        return self
+
+
+class UpdateChannelDestinationRequest(BaseModel):
+    """Non-sensitive update payload for ``PATCH /api/v1/channels/{channel_id}/destinations/{destination_id}``.
+
+    Rejects credential references, OAuth tokens, external account IDs,
+    verification timestamps, and error codes via ``extra="forbid"``.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    version: int = Field(ge=1)
+    display_name: str | None = Field(default=None, min_length=2, max_length=100)
+    external_handle: str | None = Field(default=None, max_length=100)
+    daily_publish_limit: int | None = Field(
+        default=None,
+        ge=DESTINATION_DAILY_PUBLISH_LIMIT_MIN,
+        le=DESTINATION_DAILY_PUBLISH_LIMIT_MAX,
+    )
+    status: Literal["pending", "disabled", "active"] | None = None
+    platform_config: dict[str, Any] | None = None
+
+    @field_validator("version", "daily_publish_limit", mode="before")
+    @classmethod
+    def _validate_ints(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_int(value, field_name=str(info.field_name))
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_single_line(
+            value, field_name="display_name", min_len=2, max_len=100
+        )
+
+    @field_validator("external_handle")
+    @classmethod
+    def _validate_external_handle(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _clean_single_line(
+            stripped, field_name="external_handle", min_len=1, max_len=100
+        )
+
+    @model_validator(mode="after")
+    def _validate_non_empty_patch(self) -> UpdateChannelDestinationRequest:
+        editable = self.model_fields_set - {"version"}
+        if not editable:
+            raise ValueError(
+                "At least one editable destination field must be provided."
+            )
+        for non_nullable in (
+            "display_name",
+            "daily_publish_limit",
+            "status",
+            "platform_config",
+        ):
+            if non_nullable in self.model_fields_set and getattr(self, non_nullable) is None:
+                raise ValueError(f"{non_nullable} cannot be null.")
+        return self
+
+
+class DisconnectChannelDestinationRequest(BaseModel):
+    """Request payload for ``POST /api/v1/channels/{channel_id}/destinations/{destination_id}/disconnect``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    version: int = Field(ge=1)
+    reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_version_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="version")
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _clean_single_line(stripped, field_name="reason", min_len=1, max_len=200)
+
+
 # ---------------------------------------------------------------------------
 # Response DTOs (never expose credential_ref or internal secrets)
 # ---------------------------------------------------------------------------
@@ -1029,11 +1199,53 @@ class ExecutionReadinessResponse(BaseModel):
     automation_configured: bool
     auto_publish_configured: bool
     active_schedule_slots: int
+    configured_destinations: int
+    pending_authorization_destinations: int
     connected_destinations: int
+    publishing_eligible_destinations: int
+    oauth_integrations_available: bool = False
     worker_pipeline_operational: bool = False
     can_auto_generate_now: bool = False
     can_auto_publish_now: bool = False
     blocking_reasons: list[str]
+
+
+class ChannelDestinationResponse(BaseModel):
+    """Redacted destination detail response (never exposes ``credential_ref``)."""
+
+    id: uuid.UUID
+    channel_id: uuid.UUID
+    platform: str
+    platform_label: str
+    display_name: str
+    external_handle: str | None
+    external_account_id: str | None
+    status: str
+    oauth_connected: bool
+    publishing_eligible: bool
+    can_publish_now: bool = False
+    daily_publish_limit: int
+    token_expires_at: datetime | None
+    last_verified_at: datetime | None
+    last_error_code: str | None
+    platform_config: dict[str, Any]
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChannelDestinationListResponse(BaseModel):
+    """Channel-scoped list of publishing destinations."""
+
+    items: list[ChannelDestinationResponse]
+    total: int
+
+
+class DestinationDisconnectResponse(ChannelDestinationResponse):
+    """Response for local destination disconnection without claiming provider revocation."""
+
+    provider_disconnect_performed: bool = False
+    disconnect_scope: Literal["local_configuration_only"] = "local_configuration_only"
 
 
 class ChannelSettingsResponse(ChannelSettingsSummaryResponse):
@@ -1223,6 +1435,62 @@ def serialize_channel_settings(
     )
 
 
+def _is_verified_connected_destination(account: SocialAccount) -> bool:
+    """Return True strictly when a destination is active with verified server-side credentials."""
+    return bool(
+        account.status == SocialAccountStatus.ACTIVE.value
+        and account.credential_ref
+        and account.credential_ref.strip()
+        and account.external_account_id
+        and account.external_account_id.strip()
+    )
+
+
+def serialize_channel_destination(
+    account: SocialAccount,
+) -> ChannelDestinationResponse:
+    """Serialize ``SocialAccount`` to a redacted DTO (never exposing ``credential_ref``)."""
+    created_at = _as_utc(account.created_at)
+    updated_at = _as_utc(account.updated_at)
+    assert created_at is not None and updated_at is not None
+    oauth_connected = _is_verified_connected_destination(account)
+    cfg = dict(account.platform_config) if isinstance(account.platform_config, dict) else {}
+    publishing_eligible = bool(oauth_connected and cfg.get("auto_publish", False))
+    return ChannelDestinationResponse(
+        id=account.id,
+        channel_id=account.channel_id,
+        platform=account.platform,
+        platform_label=get_platform_display_name(account.platform),
+        display_name=account.display_name,
+        external_handle=account.external_handle,
+        external_account_id=account.external_account_id,
+        status=account.status,
+        oauth_connected=oauth_connected,
+        publishing_eligible=publishing_eligible,
+        can_publish_now=False,
+        daily_publish_limit=account.daily_publish_limit,
+        token_expires_at=_as_utc(account.token_expires_at),
+        last_verified_at=_as_utc(account.last_verified_at),
+        last_error_code=account.last_error_code,
+        platform_config=cfg,
+        version=account.version,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+def serialize_destination_disconnect(
+    account: SocialAccount,
+) -> DestinationDisconnectResponse:
+    """Serialize local disconnect result without claiming external provider revocation."""
+    base = serialize_channel_destination(account)
+    return DestinationDisconnectResponse(
+        **base.model_dump(),
+        provider_disconnect_performed=False,
+        disconnect_scope="local_configuration_only",
+    )
+
+
 def evaluate_execution_readiness(
     *,
     channel: Channel,
@@ -1239,16 +1507,25 @@ def evaluate_execution_readiness(
         and not settings.require_manual_review
     )
     active_schedule_slots = sum(1 for s in slots if s.enabled)
-    connected_destinations = sum(
+    configured_destinations = sum(
         1
         for a in social_accounts
-        if a.status == SocialAccountStatus.ACTIVE.value and bool(a.credential_ref)
+        if a.status
+        not in {
+            SocialAccountStatus.DISCONNECTED.value,
+            SocialAccountStatus.REVOKED.value,
+        }
     )
-    auto_publish_destinations = sum(
+    pending_authorization_destinations = sum(
+        1 for a in social_accounts if a.status == SocialAccountStatus.PENDING.value
+    )
+    connected_destinations = sum(
+        1 for a in social_accounts if _is_verified_connected_destination(a)
+    )
+    publishing_eligible_destinations = sum(
         1
         for a in social_accounts
-        if a.status == SocialAccountStatus.ACTIVE.value
-        and bool(a.credential_ref)
+        if _is_verified_connected_destination(a)
         and isinstance(a.platform_config, dict)
         and bool(a.platform_config.get("auto_publish", False))
     )
@@ -1264,10 +1541,17 @@ def evaluate_execution_readiness(
         blocking_reasons.append("auto_publish_disabled_or_manual_review_required")
     if active_schedule_slots == 0:
         blocking_reasons.append("no_enabled_schedule_slots")
-    if connected_destinations == 0:
+    if configured_destinations == 0:
+        blocking_reasons.append("no_configured_destinations")
         blocking_reasons.append("no_connected_destinations")
-    elif auto_publish_destinations == 0:
+    elif connected_destinations == 0:
+        if pending_authorization_destinations > 0:
+            blocking_reasons.append("destinations_pending_oauth_authorization")
+        blocking_reasons.append("no_connected_destinations")
+    elif publishing_eligible_destinations == 0:
         blocking_reasons.append("no_destination_auto_publish_enabled")
+    if connected_destinations == 0:
+        blocking_reasons.append("oauth_integrations_not_configured")
     # Milestone 04 is configuration-only; AI, scheduling, and publishing workers are not deployed.
     blocking_reasons.append("worker_pipeline_not_deployed")
 
@@ -1276,7 +1560,11 @@ def evaluate_execution_readiness(
         automation_configured=automation_configured,
         auto_publish_configured=auto_publish_configured,
         active_schedule_slots=active_schedule_slots,
+        configured_destinations=configured_destinations,
+        pending_authorization_destinations=pending_authorization_destinations,
         connected_destinations=connected_destinations,
+        publishing_eligible_destinations=publishing_eligible_destinations,
+        oauth_integrations_available=False,
         worker_pipeline_operational=False,
         can_auto_generate_now=False,
         can_auto_publish_now=False,
@@ -1513,10 +1801,7 @@ def serialize_channel_detail(channel: Channel) -> ChannelDetailResponse:
             display_name=acct.display_name,
             external_handle=acct.external_handle,
             status=acct.status,
-            oauth_connected=(
-                acct.status == SocialAccountStatus.ACTIVE.value
-                and bool(acct.credential_ref)
-            ),
+            oauth_connected=_is_verified_connected_destination(acct),
             daily_publish_limit=acct.daily_publish_limit,
             version=acct.version,
         )

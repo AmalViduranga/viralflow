@@ -1,6 +1,6 @@
-"""Versioned HTTP channel CRUD, lifecycle, settings & schedule endpoints (/api/v1/channels).
+"""Versioned HTTP channel CRUD, lifecycle, settings, schedule & destination endpoints (/api/v1/channels).
 
-Implements VF-029, VF-030 & VF-031 matching ``docs/api/channels-api.md``:
+Implements VF-029, VF-030, VF-031 & VF-032 matching ``docs/api/channels-api.md``:
 - ``GET   /api/v1/channels/metadata/niches``
 - ``POST  /api/v1/channels``
 - ``GET   /api/v1/channels``
@@ -15,6 +15,11 @@ Implements VF-029, VF-030 & VF-031 matching ``docs/api/channels-api.md``:
 - ``PATCH /api/v1/channels/{channel_id}/settings``
 - ``GET   /api/v1/channels/{channel_id}/schedule``
 - ``PUT   /api/v1/channels/{channel_id}/schedule``
+- ``GET   /api/v1/channels/{channel_id}/destinations``
+- ``GET   /api/v1/channels/{channel_id}/destinations/{destination_id}``
+- ``POST  /api/v1/channels/{channel_id}/destinations``
+- ``PATCH /api/v1/channels/{channel_id}/destinations/{destination_id}``
+- ``POST  /api/v1/channels/{channel_id}/destinations/{destination_id}/disconnect``
 
 Security & consistency controls:
 - Reuses existing MFA session authentication, Origin/Sec-Fetch-Site validation,
@@ -63,37 +68,50 @@ from app.auth.exceptions import AuthenticationError
 from app.auth.sessions import SessionService, ValidatedSession
 from app.channels.exceptions import ChannelError
 from app.channels.schemas import (
+    ChannelDestinationListResponse,
+    ChannelDestinationResponse,
     ChannelDetailResponse,
     ChannelLifecycleActionRequest,
     ChannelListResponse,
     ChannelScheduleResponse,
     ChannelSettingsResponse,
     ChannelStatusCountsResponse,
+    CreateChannelDestinationRequest,
     CreateChannelRequest,
+    DestinationDisconnectResponse,
+    DisconnectChannelDestinationRequest,
     NicheCatalogResponse,
     PaginationMetaResponse,
     ReplaceChannelScheduleRequest,
+    UpdateChannelDestinationRequest,
     UpdateChannelRequest,
     UpdateChannelSettingsRequest,
     build_niche_catalog_response,
     parse_status_filter,
+    serialize_channel_destination,
     serialize_channel_detail,
     serialize_channel_list_item,
     serialize_channel_schedule_response,
     serialize_channel_settings_response,
+    serialize_destination_disconnect,
 )
 from app.channels.service import (
     DEFAULT_LIST_LIMIT,
     LifecycleAction,
     MAX_LIST_LIMIT,
     create_channel,
+    create_channel_destination,
+    disconnect_channel_destination,
+    get_channel_destination,
     get_channel_detail,
     get_channel_schedule,
     get_channel_settings,
+    list_channel_destinations,
     list_channels,
     replace_channel_schedule,
     transition_channel_lifecycle,
     update_channel,
+    update_channel_destination,
     update_channel_settings,
 )
 
@@ -692,6 +710,186 @@ def replace_channel_schedule_endpoint(
         social_accounts=state.social_accounts,
         now=preview_now,
     )
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
+    _apply_no_store_headers(response)
+    return dto
+
+
+@router.get(
+    "/{channel_id}/destinations",
+    response_model=ChannelDestinationListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_channel_destinations_endpoint(
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    include_disconnected: Annotated[bool, Query()] = True,
+) -> ChannelDestinationListResponse:
+    """List channel-scoped publishing destinations with redacted metadata (VF-032)."""
+    try:
+        accounts = list_channel_destinations(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            include_disconnected=include_disconnected,
+        )
+    except ChannelError as exc:
+        _raise_for_channel_error(exc)
+
+    _apply_no_store_headers(response)
+    items = [serialize_channel_destination(acct) for acct in accounts]
+    return ChannelDestinationListResponse(items=items, total=len(items))
+
+
+@router.get(
+    "/{channel_id}/destinations/{destination_id}",
+    response_model=ChannelDestinationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_channel_destination_endpoint(
+    destination_id: uuid.UUID,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel)],
+    db: Annotated[Session, Depends(get_auth_db)],
+) -> ChannelDestinationResponse:
+    """Retrieve redacted metadata for a single channel-scoped publishing destination."""
+    try:
+        account = get_channel_destination(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            destination_id=destination_id,
+        )
+    except ChannelError as exc:
+        _raise_for_channel_error(exc)
+
+    _apply_no_store_headers(response)
+    return serialize_channel_destination(account)
+
+
+@router.post(
+    "/{channel_id}/destinations",
+    response_model=ChannelDestinationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_channel_destination_endpoint(
+    payload: CreateChannelDestinationRequest,
+    request: Request,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel_mutation)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> ChannelDestinationResponse:
+    """Register a pre-OAuth publishing destination strictly in ``pending`` status."""
+    now = clock()
+    try:
+        account = create_channel_destination(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            payload=payload,
+            now=now,
+        )
+    except ChannelError as exc:
+        db.rollback()
+        _raise_for_channel_error(exc)
+
+    dto = serialize_channel_destination(account)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
+    _apply_no_store_headers(response)
+    return dto
+
+
+@router.patch(
+    "/{channel_id}/destinations/{destination_id}",
+    response_model=ChannelDestinationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_channel_destination_endpoint(
+    destination_id: uuid.UUID,
+    payload: UpdateChannelDestinationRequest,
+    request: Request,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel_mutation)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> ChannelDestinationResponse:
+    """Update non-sensitive destination preferences or pre-OAuth disabled status."""
+    now = clock()
+    try:
+        account = update_channel_destination(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            destination_id=destination_id,
+            payload=payload,
+            now=now,
+        )
+    except ChannelError as exc:
+        db.rollback()
+        _raise_for_channel_error(exc)
+
+    dto = serialize_channel_destination(account)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
+    _apply_no_store_headers(response)
+    return dto
+
+
+@router.post(
+    "/{channel_id}/destinations/{destination_id}/disconnect",
+    response_model=DestinationDisconnectResponse,
+    status_code=status.HTTP_200_OK,
+)
+def disconnect_channel_destination_endpoint(
+    destination_id: uuid.UUID,
+    payload: DisconnectChannelDestinationRequest,
+    request: Request,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel_mutation)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> DestinationDisconnectResponse:
+    """Locally disconnect a destination while preserving historical identity and links."""
+    now = clock()
+    try:
+        account = disconnect_channel_destination(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            destination_id=destination_id,
+            payload=payload,
+            now=now,
+        )
+    except ChannelError as exc:
+        db.rollback()
+        _raise_for_channel_error(exc)
+
+    dto = serialize_destination_disconnect(account)
     _refresh_idle_and_commit(
         request, db, session_service, cookie_config, mfa_guard, now
     )

@@ -87,6 +87,30 @@ class DuplicateScheduleSlotError(ChannelError):
     default_message = "Duplicate schedule slot detected for the same weekday and local time."
 
 
+class DestinationNotFoundError(ChannelError):
+    """Raised when a destination does not exist or does not belong to the channel."""
+
+    status_code = 404
+    code = "destination_not_found"
+    default_message = "Publishing destination not found."
+
+
+class DestinationPlatformConflictError(ChannelError):
+    """Raised when a non-disconnected destination already exists for (channel, platform)."""
+
+    status_code = 409
+    code = "destination_platform_exists"
+    default_message = "An active or pending destination already exists for this platform on the channel."
+
+
+class OAuthConnectionRequiredError(ChannelError):
+    """Raised when a client attempts to activate a destination without verified server-side OAuth."""
+
+    status_code = 422
+    code = "oauth_connection_required"
+    default_message = "Active destination status requires an OAuth-verified platform connection."
+
+
 class ChannelStorageUnavailableError(ChannelError):
     """Raised when database storage is unavailable (fail closed, HTTP 503)."""
 
