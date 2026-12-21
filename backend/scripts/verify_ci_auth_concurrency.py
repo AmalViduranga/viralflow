@@ -65,18 +65,22 @@ from app.auth.sessions import (
 )
 from app.auth.totp import generate_totp_code, totp_time_step
 from app.channels.exceptions import (
+    ChannelArchivedError,
     ChannelSlugConflictError,
     ChannelVersionConflictError,
 )
 from app.channels.schemas import (
     ChannelLifecycleActionRequest,
+    ContentPreferencesInput,
     CreateChannelRequest,
     UpdateChannelRequest,
+    UpdateChannelSettingsRequest,
 )
 from app.channels.service import (
     create_channel,
     transition_channel_lifecycle,
     update_channel,
+    update_channel_settings,
 )
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
@@ -85,6 +89,7 @@ from app.models.auth_recovery_code import AuthRecoveryCode
 from app.models.auth_session import AuthSession, AuthSessionRevokeReason
 from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
 from app.models.channel import Channel, ChannelStatus
+from app.models.channel_settings import AutomationMode, ChannelSettings
 from app.models.user import User
 from scripts.verify_ci_migrations import (
     EXPECTED_HEAD_APP_TABLES,
@@ -1600,6 +1605,184 @@ def scenario_concurrent_channel_slug_and_version_conflicts(
         )
 
 
+def scenario_concurrent_channel_settings_and_archive_races(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 settings version conflicts, archive-vs-settings lock ordering, and draft->archive->reactivate->resume."""
+    now = datetime(2026, 12, 21, 17, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    # 1. Verify Draft -> Archive -> Reactivate -> Resume satisfies ck_channels_active_requires_activated_at on PG 17.
+    with factory() as db:
+        draft_ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Draft Resume Guard",
+                slug="draft-resume-guard",
+            ),
+            now=now,
+        )
+        draft_id = draft_ch.id
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="archive",
+            payload=ChannelLifecycleActionRequest(version=1),
+            now=now + timedelta(seconds=10),
+        )
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="reactivate",
+            payload=ChannelLifecycleActionRequest(version=2),
+            now=now + timedelta(seconds=20),
+        )
+        resumed = transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="resume",
+            payload=ChannelLifecycleActionRequest(version=3),
+            now=now + timedelta(seconds=30),
+        )
+        db.commit()
+        _assert(
+            resumed.status == ChannelStatus.ACTIVE.value
+            and resumed.activated_at is not None,
+            "Draft -> Archive -> Reactivate -> Resume must set activated_at cleanly.",
+        )
+
+    # 2. Two independent connections race PATCH /settings with identical version=1.
+    barrier_settings = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_settings(tz: str) -> str:
+        with factory() as db:
+            barrier_settings.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=draft_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=1,
+                        timezone=tz,
+                    ),
+                    now=now + timedelta(seconds=40),
+                )
+                db.commit()
+                return f"updated:{tz}"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_settings, "America/New_York")
+        f2 = pool.submit(_race_settings, "Asia/Colombo")
+        outcomes_s = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes_s.count("version_conflict") == 1
+        and len([o for o in outcomes_s if o.startswith("updated:")]) == 1,
+        f"Expected 1 settings winner and 1 version_conflict, got {outcomes_s!r}.",
+    )
+
+    # 3. Simulate enabled automation and race archive vs stale/concurrent settings update (zero deadlocks).
+    with factory() as db:
+        cs = db.get(ChannelSettings, draft_id)
+        _assert(cs is not None and cs.version == 2, "Settings version must be 2.")
+        cs.automation_mode = AutomationMode.FULL_AUTO.value
+        cs.auto_generate = True
+        cs.auto_publish = True
+        cs.require_manual_review = False
+        db.commit()
+
+    barrier_arch = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            transition_channel_lifecycle(
+                db,
+                owner_id=owner_id,
+                channel_id=draft_id,
+                action="archive",
+                payload=ChannelLifecycleActionRequest(version=4),
+                now=now + timedelta(seconds=50),
+            )
+            db.commit()
+            return "archived"
+
+    def _race_settings_vs_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=draft_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=2,
+                        content_preferences=ContentPreferencesInput(tone="suspenseful"),
+                    ),
+                    now=now + timedelta(seconds=50),
+                )
+                db.commit()
+                return "updated_before_archive"
+            except ChannelArchivedError:
+                db.rollback()
+                return "blocked_archived"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_race_archive)
+        fs = pool.submit(_race_settings_vs_archive)
+        arch_res = fa.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        set_res = fs.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(
+        arch_res == "archived"
+        and set_res in {"updated_before_archive", "blocked_archived"},
+        f"Unexpected archive-vs-settings race outcome: arch={arch_res!r}, set={set_res!r}.",
+    )
+
+    with factory() as check_db:
+        ch_final = check_db.get(Channel, draft_id)
+        cs_final = check_db.get(ChannelSettings, draft_id)
+        _assert(
+            ch_final is not None
+            and ch_final.status == ChannelStatus.ARCHIVED.value
+            and cs_final is not None
+            and cs_final.automation_mode == AutomationMode.MANUAL.value
+            and cs_final.auto_generate is False
+            and cs_final.auto_publish is False
+            and cs_final.require_manual_review is True
+            and cs_final.version >= 3,
+            "Archive must always leave channel archived with automation disabled and bumped settings version.",
+        )
+
+        # Post-archive stale settings update must ALWAYS fail ChannelArchivedError.
+        try:
+            update_channel_settings(
+                check_db,
+                owner_id=owner_id,
+                channel_id=draft_id,
+                payload=UpdateChannelSettingsRequest(
+                    version=2,
+                    timezone="UTC",
+                ),
+                now=now + timedelta(seconds=60),
+            )
+            raise AssertionError("Archived channel settings update must fail.")
+        except ChannelArchivedError:
+            check_db.rollback()
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     ("schema_and_migration_consistency", scenario_schema_and_migration_consistency),
     (
@@ -1649,6 +1832,10 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "concurrent_channel_slug_and_version_conflicts",
         scenario_concurrent_channel_slug_and_version_conflicts,
+    ),
+    (
+        "concurrent_channel_settings_and_archive_races",
+        scenario_concurrent_channel_settings_and_archive_races,
     ),
 )
 

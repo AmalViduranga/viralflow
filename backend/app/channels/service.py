@@ -37,13 +37,19 @@ from app.channels.exceptions import (
 from app.channels.schemas import (
     ChannelLifecycleActionRequest,
     CreateChannelRequest,
+    SHORTS_MAX_DURATION_SECONDS,
+    SHORTS_MIN_DURATION_SECONDS,
     UpdateChannelRequest,
+    UpdateChannelSettingsRequest,
+    merge_content_preferences,
+    merge_media_preferences,
 )
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import (
     AutomationMode,
     ChannelSettings,
+    normalize_and_validate_channel_niches,
     normalize_niche_slug,
 )
 
@@ -525,6 +531,225 @@ def update_channel(
     return loaded
 
 
+def get_channel_settings(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> ChannelSettings:
+    """Fetch owner-scoped settings for a single channel (404 if missing or foreign)."""
+    try:
+        settings = (
+            db.execute(
+                select(ChannelSettings)
+                .join(Channel, Channel.id == ChannelSettings.channel_id)
+                .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+            )
+            .scalar_one_or_none()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    if settings is None:
+        raise ChannelNotFoundError()
+    return settings
+
+
+def update_channel_settings(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    payload: UpdateChannelSettingsRequest,
+    now: datetime | None = None,
+) -> ChannelSettings:
+    """Update owner-scoped content, audience, and media settings atomically (VF-030).
+
+    Enforces:
+    - Consistent lock ordering: ``channels`` row first, then ``channel_settings``.
+    - Archived channels cannot be edited (409 ``channel_archived``).
+    - Optimistic settings concurrency check (409 ``version_conflict``).
+    - Preservation of unrelated settings and all VF-031 scheduling/automation fields.
+    - Sanitized ``channel.settings_updated`` audit logging in the same transaction.
+    """
+    current_time = _resolve_now(now)
+    fields_set = payload.model_fields_set
+
+    # Consistent lock ordering: channels first, then channel_settings.
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        raise ChannelArchivedError()
+
+    settings = _lock_channel_settings(db, channel_id=channel.id)
+    if settings is None:
+        raise ChannelStorageUnavailableError()
+
+    if settings.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    # Validate merged categories + custom_niches together so partial updates cannot
+    # leave dangling category slugs after removing a custom niche.
+    eff_categories = (
+        list(payload.categories)
+        if "categories" in fields_set and payload.categories is not None
+        else list(settings.categories)
+    )
+    eff_custom_niches = (
+        [item.model_dump(exclude_none=True) for item in payload.custom_niches]
+        if "custom_niches" in fields_set and payload.custom_niches is not None
+        else [dict(item) for item in settings.custom_niches]
+    )
+    if "categories" in fields_set or "custom_niches" in fields_set:
+        try:
+            norm_categories, norm_custom_niches = normalize_and_validate_channel_niches(
+                eff_categories, eff_custom_niches
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+    else:
+        norm_categories = eff_categories
+        norm_custom_niches = eff_custom_niches
+
+    # Validate effective Shorts/Reels duration ordering across partial updates.
+    eff_min = (
+        payload.min_duration_seconds
+        if "min_duration_seconds" in fields_set
+        and payload.min_duration_seconds is not None
+        else settings.min_duration_seconds
+    )
+    eff_target = (
+        payload.target_duration_seconds
+        if "target_duration_seconds" in fields_set
+        and payload.target_duration_seconds is not None
+        else settings.target_duration_seconds
+    )
+    eff_max = (
+        payload.max_duration_seconds
+        if "max_duration_seconds" in fields_set
+        and payload.max_duration_seconds is not None
+        else settings.max_duration_seconds
+    )
+    if (
+        "min_duration_seconds" in fields_set
+        or "target_duration_seconds" in fields_set
+        or "max_duration_seconds" in fields_set
+    ):
+        if not (
+            SHORTS_MIN_DURATION_SECONDS
+            <= eff_min
+            <= eff_target
+            <= eff_max
+            <= SHORTS_MAX_DURATION_SECONDS
+        ):
+            raise ChannelValidationError(
+                f"Duration bounds must satisfy {SHORTS_MIN_DURATION_SECONDS} <= "
+                f"min_duration_seconds <= target_duration_seconds <= "
+                f"max_duration_seconds <= {SHORTS_MAX_DURATION_SECONDS}."
+            )
+
+    # Validate and merge versioned JSONB preference dictionaries while preserving
+    # unrelated keys already stored on the channel.
+    new_content_prefs = dict(settings.content_preferences)
+    if "content_preferences" in fields_set and payload.content_preferences is not None:
+        try:
+            new_content_prefs = merge_content_preferences(
+                new_content_prefs, payload.content_preferences
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    new_media_prefs = dict(settings.media_preferences)
+    if "media_preferences" in fields_set and payload.media_preferences is not None:
+        try:
+            new_media_prefs = merge_media_preferences(
+                new_media_prefs, payload.media_preferences
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    changed_fields: list[str] = []
+
+    if "language" in fields_set and payload.language is not None:
+        if payload.language != settings.language:
+            settings.language = payload.language
+            changed_fields.append("language")
+
+    if "target_regions" in fields_set and payload.target_regions is not None:
+        if list(payload.target_regions) != list(settings.target_regions):
+            settings.target_regions = list(payload.target_regions)
+            changed_fields.append("target_regions")
+
+    if "timezone" in fields_set and payload.timezone is not None:
+        if payload.timezone != settings.timezone:
+            settings.timezone = payload.timezone
+            changed_fields.append("timezone")
+
+    if "categories" in fields_set and norm_categories != list(settings.categories):
+        settings.categories = list(norm_categories)
+        changed_fields.append("categories")
+
+    if "custom_niches" in fields_set and norm_custom_niches != list(
+        settings.custom_niches
+    ):
+        settings.custom_niches = list(norm_custom_niches)
+        changed_fields.append("custom_niches")
+
+    if "min_duration_seconds" in fields_set and eff_min != settings.min_duration_seconds:
+        settings.min_duration_seconds = eff_min
+        changed_fields.append("min_duration_seconds")
+
+    if (
+        "target_duration_seconds" in fields_set
+        and eff_target != settings.target_duration_seconds
+    ):
+        settings.target_duration_seconds = eff_target
+        changed_fields.append("target_duration_seconds")
+
+    if "max_duration_seconds" in fields_set and eff_max != settings.max_duration_seconds:
+        settings.max_duration_seconds = eff_max
+        changed_fields.append("max_duration_seconds")
+
+    if "content_preferences" in fields_set and new_content_prefs != dict(
+        settings.content_preferences
+    ):
+        settings.content_preferences = new_content_prefs
+        changed_fields.append("content_preferences")
+
+    if "media_preferences" in fields_set and new_media_prefs != dict(
+        settings.media_preferences
+    ):
+        settings.media_preferences = new_media_prefs
+        changed_fields.append("media_preferences")
+
+    settings.version += 1
+    settings.updated_at = current_time
+
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action="channel.settings_updated",
+        entity_type="channel_settings",
+        entity_id=channel.id,
+        details={
+            "changed_fields": changed_fields,
+            "version": settings.version,
+            "automation_mode": settings.automation_mode,
+            "auto_publish": settings.auto_publish,
+        },
+        created_at=current_time,
+    )
+
+    try:
+        db.add(audit)
+        db.flush()
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    return settings
+
+
 def transition_channel_lifecycle(
     db: Session,
     *,
@@ -569,20 +794,37 @@ def transition_channel_lifecycle(
         channel.paused_at = current_time
 
     elif action == "resume":
+        if settings is None or not settings.categories or settings.daily_target < 1:
+            raise ChannelValidationError(
+                "Channel settings must include at least one niche and a positive daily target before activation."
+            )
         channel.status = target_status
+        # Set first activation timestamp if channel transitioned draft -> archive
+        # -> reactivate -> resume without an earlier activation, while preserving
+        # any existing first-activation timestamp.
+        if channel.activated_at is None:
+            channel.activated_at = current_time
         channel.paused_at = None
 
     elif action == "archive":
         channel.status = target_status
         channel.archived_at = current_time
-        # Atomically disable automation on archive so archived channels can never run.
+        # Atomically disable automation on archive so archived channels can never run,
+        # incrementing settings.version whenever automation settings actually change.
         if settings is not None:
-            settings.automation_mode = AutomationMode.MANUAL.value
-            settings.auto_generate = False
-            settings.auto_publish = False
-            settings.require_manual_review = True
-            settings.version += 1
-            settings.updated_at = current_time
+            automation_changed = (
+                settings.automation_mode != AutomationMode.MANUAL.value
+                or settings.auto_generate
+                or settings.auto_publish
+                or not settings.require_manual_review
+            )
+            if automation_changed:
+                settings.automation_mode = AutomationMode.MANUAL.value
+                settings.auto_generate = False
+                settings.auto_publish = False
+                settings.require_manual_review = True
+                settings.version += 1
+                settings.updated_at = current_time
 
     elif action == "reactivate":
         # Always return to paused (never directly active) and never enable publishing.
@@ -622,3 +864,222 @@ def transition_channel_lifecycle(
     if loaded is None:
         raise ChannelStorageUnavailableError()
     return loaded
+
+
+def get_channel_settings(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> ChannelSettings:
+    """Fetch owner-scoped settings for a single channel (404 if missing or foreign)."""
+    try:
+        settings = (
+            db.execute(
+                select(ChannelSettings)
+                .join(Channel, Channel.id == ChannelSettings.channel_id)
+                .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+            )
+            .scalar_one_or_none()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    if settings is None:
+        raise ChannelNotFoundError()
+    return settings
+
+
+def update_channel_settings(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    payload: UpdateChannelSettingsRequest,
+    now: datetime | None = None,
+) -> ChannelSettings:
+    """Update owner-scoped content, audience, and media settings atomically (VF-030).
+
+    Enforces:
+    - Consistent lock ordering: ``channels`` row first, then ``channel_settings``.
+    - Archived channels cannot be edited (409 ``channel_archived``).
+    - Optimistic settings concurrency check (409 ``version_conflict``).
+    - Preservation of unrelated settings and all VF-031 scheduling/automation fields.
+    - Sanitized ``channel.settings_updated`` audit logging in the same transaction.
+    """
+    current_time = _resolve_now(now)
+    fields_set = payload.model_fields_set
+
+    # Consistent lock ordering: channels first, then channel_settings.
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        raise ChannelArchivedError()
+
+    settings = _lock_channel_settings(db, channel_id=channel.id)
+    if settings is None:
+        raise ChannelStorageUnavailableError()
+
+    if settings.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    # Validate merged categories + custom_niches together so partial updates cannot
+    # leave dangling category slugs after removing a custom niche.
+    eff_categories = (
+        list(payload.categories)
+        if "categories" in fields_set and payload.categories is not None
+        else list(settings.categories)
+    )
+    eff_custom_niches = (
+        [item.model_dump(exclude_none=True) for item in payload.custom_niches]
+        if "custom_niches" in fields_set and payload.custom_niches is not None
+        else [dict(item) for item in settings.custom_niches]
+    )
+    if "categories" in fields_set or "custom_niches" in fields_set:
+        try:
+            norm_categories, norm_custom_niches = normalize_and_validate_channel_niches(
+                eff_categories, eff_custom_niches
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+    else:
+        norm_categories = eff_categories
+        norm_custom_niches = eff_custom_niches
+
+    # Validate effective Shorts/Reels duration ordering across partial updates.
+    eff_min = (
+        payload.min_duration_seconds
+        if "min_duration_seconds" in fields_set
+        and payload.min_duration_seconds is not None
+        else settings.min_duration_seconds
+    )
+    eff_target = (
+        payload.target_duration_seconds
+        if "target_duration_seconds" in fields_set
+        and payload.target_duration_seconds is not None
+        else settings.target_duration_seconds
+    )
+    eff_max = (
+        payload.max_duration_seconds
+        if "max_duration_seconds" in fields_set
+        and payload.max_duration_seconds is not None
+        else settings.max_duration_seconds
+    )
+    if (
+        "min_duration_seconds" in fields_set
+        or "target_duration_seconds" in fields_set
+        or "max_duration_seconds" in fields_set
+    ):
+        if not (
+            SHORTS_MIN_DURATION_SECONDS
+            <= eff_min
+            <= eff_target
+            <= eff_max
+            <= SHORTS_MAX_DURATION_SECONDS
+        ):
+            raise ChannelValidationError(
+                f"Duration bounds must satisfy {SHORTS_MIN_DURATION_SECONDS} <= "
+                f"min_duration_seconds <= target_duration_seconds <= "
+                f"max_duration_seconds <= {SHORTS_MAX_DURATION_SECONDS}."
+            )
+
+    # Validate and merge versioned JSONB preference dictionaries while preserving
+    # unrelated keys already stored on the channel.
+    new_content_prefs = dict(settings.content_preferences)
+    if "content_preferences" in fields_set and payload.content_preferences is not None:
+        try:
+            new_content_prefs = merge_content_preferences(
+                new_content_prefs, payload.content_preferences
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    new_media_prefs = dict(settings.media_preferences)
+    if "media_preferences" in fields_set and payload.media_preferences is not None:
+        try:
+            new_media_prefs = merge_media_preferences(
+                new_media_prefs, payload.media_preferences
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    changed_fields: list[str] = []
+
+    if "language" in fields_set and payload.language is not None:
+        if payload.language != settings.language:
+            settings.language = payload.language
+            changed_fields.append("language")
+
+    if "target_regions" in fields_set and payload.target_regions is not None:
+        if list(payload.target_regions) != list(settings.target_regions):
+            settings.target_regions = list(payload.target_regions)
+            changed_fields.append("target_regions")
+
+    if "timezone" in fields_set and payload.timezone is not None:
+        if payload.timezone != settings.timezone:
+            settings.timezone = payload.timezone
+            changed_fields.append("timezone")
+
+    if "categories" in fields_set and norm_categories != list(settings.categories):
+        settings.categories = list(norm_categories)
+        changed_fields.append("categories")
+
+    if "custom_niches" in fields_set and norm_custom_niches != list(
+        settings.custom_niches
+    ):
+        settings.custom_niches = list(norm_custom_niches)
+        changed_fields.append("custom_niches")
+
+    if "min_duration_seconds" in fields_set and eff_min != settings.min_duration_seconds:
+        settings.min_duration_seconds = eff_min
+        changed_fields.append("min_duration_seconds")
+
+    if (
+        "target_duration_seconds" in fields_set
+        and eff_target != settings.target_duration_seconds
+    ):
+        settings.target_duration_seconds = eff_target
+        changed_fields.append("target_duration_seconds")
+
+    if "max_duration_seconds" in fields_set and eff_max != settings.max_duration_seconds:
+        settings.max_duration_seconds = eff_max
+        changed_fields.append("max_duration_seconds")
+
+    if "content_preferences" in fields_set and new_content_prefs != dict(
+        settings.content_preferences
+    ):
+        settings.content_preferences = new_content_prefs
+        changed_fields.append("content_preferences")
+
+    if "media_preferences" in fields_set and new_media_prefs != dict(
+        settings.media_preferences
+    ):
+        settings.media_preferences = new_media_prefs
+        changed_fields.append("media_preferences")
+
+    settings.version += 1
+    settings.updated_at = current_time
+
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action="channel.settings_updated",
+        entity_type="channel_settings",
+        entity_id=channel.id,
+        details={
+            "changed_fields": changed_fields,
+            "version": settings.version,
+            "automation_mode": settings.automation_mode,
+            "auto_publish": settings.auto_publish,
+        },
+        created_at=current_time,
+    )
+
+    try:
+        db.add(audit)
+        db.flush()
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    return settings

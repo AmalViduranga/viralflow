@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
+import math
 import re
-from typing import Any
+from typing import Any, Literal
 import uuid
 import zoneinfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.models.channel import Channel, ChannelStatus, normalize_channel_slug
 from app.models.channel_settings import (
     ChannelSettings,
+    MAX_CHANNEL_NICHES,
+    MAX_CUSTOM_NICHES,
+    PREDEFINED_NICHES,
     normalize_and_validate_channel_niches,
 )
 from app.models.social_account import SocialAccount, SocialAccountStatus
@@ -24,6 +29,149 @@ _ISO_REGION_RE = re.compile(r"^[A-Z]{2}$")
 _VALID_TIMEZONES: frozenset[str] = frozenset(zoneinfo.available_timezones())
 
 DEFAULT_INITIAL_CATEGORIES: tuple[str, ...] = ("comedy_memes",)
+
+SHORTS_MIN_DURATION_SECONDS = 15
+SHORTS_MAX_DURATION_SECONDS = 60
+MAX_TOPIC_PREFERENCES = 20
+MAX_EXCLUDED_TOPICS = 30
+TOPIC_ITEM_MIN_LENGTH = 2
+TOPIC_ITEM_MAX_LENGTH = 60
+CTA_TEMPLATE_MAX_LENGTH = 140
+MAX_PREFERENCES_JSON_BYTES = 4096
+
+ContentStyle = Literal[
+    "fast_paced",
+    "storytelling",
+    "documentary",
+    "meme_punchline",
+    "explainer",
+    "commentary",
+]
+ContentTone = Literal[
+    "humorous",
+    "suspenseful",
+    "informative",
+    "conversational",
+    "dramatic",
+    "energetic",
+]
+HookStyle = Literal[
+    "curiosity_question",
+    "bold_statement",
+    "shock_twist",
+    "visual_cold_open",
+    "listicle_countdown",
+]
+AudienceAgeGroup = Literal[
+    "general",
+    "teens_and_adults",
+    "adults_18_plus",
+]
+ContentSafetyLevel = Literal["strict", "standard"]
+AspectRatio = Literal["9:16"]
+TtsVoiceProfile = Literal[
+    "energetic_neutral",
+    "calm_narrator",
+    "dramatic_storyteller",
+    "conversational_warm",
+    "deadpan_comedy",
+]
+NarrationStyle = Literal["single_narrator", "fast_cuts", "dialogue_beats"]
+MusicMood = Literal["none", "upbeat", "suspense", "ambient", "dramatic", "comedic"]
+SubtitleStyle = Literal["bold_centered", "minimal_lower", "karaoke_highlight"]
+VisualStyle = Literal[
+    "kinetic_typography",
+    "illustrated_cards",
+    "hybrid_stock",
+    "minimal_motion",
+]
+WatermarkPosition = Literal["top_left", "top_right", "bottom_left", "bottom_right"]
+
+PREDEFINED_NICHE_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "slug": "comedy_memes",
+        "label": "Comedy & Memes",
+        "description": "Fast-paced original observational humor, relatable skits, and clean meme formats.",
+    },
+    {
+        "slug": "mystery_horror",
+        "label": "Mystery & Horror",
+        "description": "Suspenseful unexplained mysteries, eerie storytelling, and urban legend twists.",
+    },
+    {
+        "slug": "trending_topics",
+        "label": "Trending Topics",
+        "description": "Timely explainers, verified viral stories, and concise cultural commentary.",
+    },
+)
+
+
+def _reject_bool_int(value: Any, *, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, not a boolean.")
+    return value
+
+
+def _reject_bool_float(value: Any, *, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a number, not a boolean.")
+    if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+        raise ValueError(f"{field_name} must be a finite number.")
+    return value
+
+
+def _normalize_topic_list(
+    values: list[str],
+    *,
+    field_name: str,
+    max_items: int,
+) -> list[str]:
+    if len(values) > max_items:
+        raise ValueError(f"{field_name} may contain at most {max_items} entries.")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        cleaned = _clean_single_line(
+            raw,
+            field_name=field_name,
+            min_len=TOPIC_ITEM_MIN_LENGTH,
+            max_len=TOPIC_ITEM_MAX_LENGTH,
+        ).lower()
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
+
+
+def _normalize_language_tag(value: str) -> str:
+    cleaned = value.strip()
+    if not _BCP47_RE.fullmatch(cleaned):
+        raise ValueError("language must be a valid BCP-47 language tag (e.g. 'en').")
+    return cleaned
+
+
+def _normalize_target_regions(values: list[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        code = raw.strip().upper()
+        if not _ISO_REGION_RE.fullmatch(code):
+            raise ValueError(
+                "target_regions entries must be 2-letter ISO 3166-1 alpha-2 country codes."
+            )
+        if code not in seen:
+            seen.add(code)
+            normalized.append(code)
+    if not normalized:
+        raise ValueError("At least one target region is required.")
+    return normalized
+
+
+def _normalize_timezone_name(value: str) -> str:
+    cleaned = value.strip()
+    if cleaned not in _VALID_TIMEZONES:
+        raise ValueError("timezone must be a valid IANA timezone identifier.")
+    return cleaned
 
 
 def _clean_single_line(
@@ -277,6 +425,301 @@ class ChannelLifecycleActionRequest(BaseModel):
         return _clean_single_line(stripped, field_name="reason", min_len=1, max_len=200)
 
 
+class ContentPreferencesInput(BaseModel):
+    """Provider-independent, schema-versioned editorial & audience preferences."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    schema_version: Literal[1] = 1
+    style: ContentStyle | None = None
+    tone: ContentTone | None = None
+    topic_preferences: list[str] | None = Field(
+        default=None, max_length=MAX_TOPIC_PREFERENCES
+    )
+    excluded_topics: list[str] | None = Field(
+        default=None, max_length=MAX_EXCLUDED_TOPICS
+    )
+    hook_style: HookStyle | None = None
+    cta_template: str | None = Field(default=None, max_length=CTA_TEMPLATE_MAX_LENGTH)
+    audience_age_group: AudienceAgeGroup | None = None
+    require_originality_check: bool | None = None
+    ai_disclosure_required: bool | None = None
+    content_safety_level: ContentSafetyLevel | None = None
+
+    @field_validator("topic_preferences")
+    @classmethod
+    def _validate_topic_preferences(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _normalize_topic_list(
+            value, field_name="topic_preferences", max_items=MAX_TOPIC_PREFERENCES
+        )
+
+    @field_validator("excluded_topics")
+    @classmethod
+    def _validate_excluded_topics(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _normalize_topic_list(
+            value, field_name="excluded_topics", max_items=MAX_EXCLUDED_TOPICS
+        )
+
+    @field_validator("cta_template")
+    @classmethod
+    def _validate_cta_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _clean_single_line(
+            stripped,
+            field_name="cta_template",
+            min_len=1,
+            max_len=CTA_TEMPLATE_MAX_LENGTH,
+        )
+
+    @model_validator(mode="after")
+    def _validate_disjoint_topics(self) -> ContentPreferencesInput:
+        if self.topic_preferences and self.excluded_topics:
+            overlap = sorted(set(self.topic_preferences) & set(self.excluded_topics))
+            if overlap:
+                raise ValueError(
+                    "Topics cannot appear in both topic_preferences and excluded_topics."
+                )
+        return self
+
+
+class MediaPreferencesInput(BaseModel):
+    """Provider-independent, schema-versioned voice, subtitle, music & visual preferences."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    schema_version: Literal[1] = 1
+    aspect_ratio: AspectRatio | None = None
+    tts_voice_profile: TtsVoiceProfile | None = None
+    tts_speaking_rate: float | None = Field(default=None, ge=0.75, le=1.35)
+    narration_style: NarrationStyle | None = None
+    music_mood: MusicMood | None = None
+    music_volume_db: int | None = Field(default=None, ge=-30, le=-10)
+    subtitles_enabled: bool | None = None
+    subtitle_style: SubtitleStyle | None = None
+    subtitle_highlight_keywords: bool | None = None
+    visual_style: VisualStyle | None = None
+    watermark_enabled: bool | None = None
+    watermark_position: WatermarkPosition | None = None
+
+    @field_validator("tts_speaking_rate", mode="before")
+    @classmethod
+    def _check_speaking_rate_type(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_float(value, field_name="tts_speaking_rate")
+
+    @field_validator("tts_speaking_rate")
+    @classmethod
+    def _round_speaking_rate(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return round(float(value), 2)
+
+    @field_validator("music_volume_db", mode="before")
+    @classmethod
+    def _check_music_volume_type(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_int(value, field_name="music_volume_db")
+
+
+def _enforce_json_size_limit(payload: dict[str, Any], *, field_name: str) -> None:
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_PREFERENCES_JSON_BYTES:
+        raise ValueError(
+            f"{field_name} exceeds maximum serialized size of {MAX_PREFERENCES_JSON_BYTES} bytes."
+        )
+
+
+def merge_content_preferences(
+    existing: dict[str, Any],
+    patch: ContentPreferencesInput,
+) -> dict[str, Any]:
+    """Merge partial ``content_preferences`` updates while preserving unrelated keys."""
+    merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    merged["schema_version"] = 1
+    patch_data = patch.model_dump()
+    for field_name in patch.model_fields_set:
+        if field_name == "schema_version":
+            continue
+        value = patch_data[field_name]
+        if value is None:
+            merged.pop(field_name, None)
+        else:
+            merged[field_name] = value
+
+    try:
+        validated = ContentPreferencesInput.model_validate(merged)
+    except ValidationError as exc:
+        first_msg = exc.errors()[0].get("msg", "Invalid content_preferences.")
+        raise ValueError(first_msg) from None
+
+    stored = validated.model_dump(exclude_none=True)
+    stored["schema_version"] = 1
+    _enforce_json_size_limit(stored, field_name="content_preferences")
+    return stored
+
+
+def merge_media_preferences(
+    existing: dict[str, Any],
+    patch: MediaPreferencesInput,
+) -> dict[str, Any]:
+    """Merge partial ``media_preferences`` updates while preserving unrelated keys."""
+    merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    merged["schema_version"] = 1
+    patch_data = patch.model_dump()
+    for field_name in patch.model_fields_set:
+        if field_name == "schema_version":
+            continue
+        value = patch_data[field_name]
+        if value is None:
+            merged.pop(field_name, None)
+        else:
+            merged[field_name] = value
+
+    try:
+        validated = MediaPreferencesInput.model_validate(merged)
+    except ValidationError as exc:
+        first_msg = exc.errors()[0].get("msg", "Invalid media_preferences.")
+        raise ValueError(first_msg) from None
+
+    stored = validated.model_dump(exclude_none=True)
+    stored["schema_version"] = 1
+    _enforce_json_size_limit(stored, field_name="media_preferences")
+    return stored
+
+
+class UpdateChannelSettingsRequest(BaseModel):
+    """Strict partial-update payload for ``PATCH /api/v1/channels/{channel_id}/settings`` (VF-030).
+
+    Accepts audience, content niche/editorial preferences, duration bounds, and
+    provider-independent media preferences only. Rejects unknown, protected,
+    provider-specific, and VF-031 scheduling/automation fields via ``extra="forbid"``.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    version: int = Field(ge=1)
+    language: str | None = Field(default=None, min_length=2, max_length=16)
+    target_regions: list[str] | None = Field(default=None, min_length=1, max_length=20)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    categories: list[str] | None = Field(
+        default=None, min_length=1, max_length=MAX_CHANNEL_NICHES
+    )
+    custom_niches: list[CustomNicheInput] | None = Field(
+        default=None, max_length=MAX_CUSTOM_NICHES
+    )
+    min_duration_seconds: int | None = Field(
+        default=None, ge=SHORTS_MIN_DURATION_SECONDS, le=SHORTS_MAX_DURATION_SECONDS
+    )
+    target_duration_seconds: int | None = Field(
+        default=None, ge=SHORTS_MIN_DURATION_SECONDS, le=SHORTS_MAX_DURATION_SECONDS
+    )
+    max_duration_seconds: int | None = Field(
+        default=None, ge=SHORTS_MIN_DURATION_SECONDS, le=SHORTS_MAX_DURATION_SECONDS
+    )
+    content_preferences: ContentPreferencesInput | None = None
+    media_preferences: MediaPreferencesInput | None = None
+
+    @field_validator(
+        "version",
+        "min_duration_seconds",
+        "target_duration_seconds",
+        "max_duration_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _check_int_not_bool(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_int(value, field_name=str(info.field_name))
+
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_language_tag(value)
+
+    @field_validator("target_regions")
+    @classmethod
+    def _validate_target_regions(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        return _normalize_target_regions(values)
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_timezone_name(value)
+
+    @model_validator(mode="after")
+    def _validate_partial_settings_constraints(self) -> UpdateChannelSettingsRequest:
+        editable = self.model_fields_set - {"version"}
+        if not editable:
+            raise ValueError("At least one editable channel setting field must be provided.")
+
+        for non_nullable in (
+            "language",
+            "target_regions",
+            "timezone",
+            "categories",
+            "custom_niches",
+            "min_duration_seconds",
+            "target_duration_seconds",
+            "max_duration_seconds",
+            "content_preferences",
+            "media_preferences",
+        ):
+            if non_nullable in self.model_fields_set and getattr(self, non_nullable) is None:
+                raise ValueError(f"{non_nullable} cannot be null.")
+
+        if (
+            self.min_duration_seconds is not None
+            and self.target_duration_seconds is not None
+            and self.min_duration_seconds > self.target_duration_seconds
+        ):
+            raise ValueError(
+                "min_duration_seconds must be less than or equal to target_duration_seconds."
+            )
+        if (
+            self.target_duration_seconds is not None
+            and self.max_duration_seconds is not None
+            and self.target_duration_seconds > self.max_duration_seconds
+        ):
+            raise ValueError(
+                "target_duration_seconds must be less than or equal to max_duration_seconds."
+            )
+        if (
+            self.min_duration_seconds is not None
+            and self.max_duration_seconds is not None
+            and self.min_duration_seconds > self.max_duration_seconds
+        ):
+            raise ValueError(
+                "min_duration_seconds must be less than or equal to max_duration_seconds."
+            )
+
+        if self.categories is not None and self.custom_niches is not None:
+            norm_cats, norm_custom = normalize_and_validate_channel_niches(
+                self.categories,
+                [item.model_dump() for item in self.custom_niches],
+            )
+            self.categories = norm_cats
+            self.custom_niches = [CustomNicheInput(**item) for item in norm_custom]
+
+        return self
+
+
 # ---------------------------------------------------------------------------
 # Response DTOs (never expose credential_ref or internal secrets)
 # ---------------------------------------------------------------------------
@@ -328,6 +771,30 @@ class ChannelSettingsSummaryResponse(BaseModel):
     version: int
     created_at: datetime
     updated_at: datetime
+
+
+class ChannelSettingsResponse(ChannelSettingsSummaryResponse):
+    """Response payload for ``GET`` and ``PATCH /api/v1/channels/{channel_id}/settings``."""
+
+    channel_id: uuid.UUID
+
+
+class NicheMetadataItemResponse(BaseModel):
+    """Curated predefined content niche metadata entry."""
+
+    slug: str
+    label: str
+    description: str
+    predefined: bool = True
+
+
+class NicheCatalogResponse(BaseModel):
+    """Response payload for ``GET /api/v1/channels/metadata/niches``."""
+
+    niches: list[NicheMetadataItemResponse]
+    custom_niches_supported: bool = True
+    max_channel_niches: int
+    max_custom_niches: int
 
 
 class ChannelListItemResponse(BaseModel):
@@ -450,6 +917,37 @@ def serialize_channel_settings(
         version=settings.version,
         created_at=created_at,
         updated_at=updated_at,
+    )
+
+
+def serialize_channel_settings_response(
+    settings: ChannelSettings,
+) -> ChannelSettingsResponse:
+    """Serialize ``ChannelSettings`` ORM row with ``channel_id`` for settings routes."""
+    summary = serialize_channel_settings(settings)
+    return ChannelSettingsResponse(
+        channel_id=settings.channel_id,
+        **summary.model_dump(),
+    )
+
+
+def build_niche_catalog_response() -> NicheCatalogResponse:
+    """Return the versioned predefined content niche metadata catalog."""
+    catalog_slugs = {item["slug"] for item in PREDEFINED_NICHE_CATALOG}
+    assert catalog_slugs == PREDEFINED_NICHES
+    return NicheCatalogResponse(
+        niches=[
+            NicheMetadataItemResponse(
+                slug=item["slug"],
+                label=item["label"],
+                description=item["description"],
+                predefined=True,
+            )
+            for item in PREDEFINED_NICHE_CATALOG
+        ],
+        custom_niches_supported=True,
+        max_channel_niches=MAX_CHANNEL_NICHES,
+        max_custom_niches=MAX_CUSTOM_NICHES,
     )
 
 

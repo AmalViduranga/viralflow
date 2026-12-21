@@ -1,6 +1,7 @@
-"""Versioned HTTP channel CRUD & lifecycle endpoints (/api/v1/channels).
+"""Versioned HTTP channel CRUD, lifecycle & settings endpoints (/api/v1/channels).
 
-Implements VF-029 matching ``docs/api/channels-api.md``:
+Implements VF-029 & VF-030 matching ``docs/api/channels-api.md``:
+- ``GET   /api/v1/channels/metadata/niches``
 - ``POST  /api/v1/channels``
 - ``GET   /api/v1/channels``
 - ``GET   /api/v1/channels/{channel_id}``
@@ -10,6 +11,8 @@ Implements VF-029 matching ``docs/api/channels-api.md``:
 - ``POST  /api/v1/channels/{channel_id}/resume``
 - ``POST  /api/v1/channels/{channel_id}/archive``
 - ``POST  /api/v1/channels/{channel_id}/reactivate``
+- ``GET   /api/v1/channels/{channel_id}/settings``
+- ``PATCH /api/v1/channels/{channel_id}/settings``
 
 Security & consistency controls:
 - Reuses existing MFA session authentication, Origin/Sec-Fetch-Site validation,
@@ -42,6 +45,7 @@ from app.api.routes.auth import (
     get_auth_clock,
     get_auth_db,
     get_cookie_config,
+    get_mfa_session_guard,
     get_session_service,
     require_authenticated_admin,
     require_authenticated_admin_non_extending,
@@ -60,13 +64,18 @@ from app.channels.schemas import (
     ChannelDetailResponse,
     ChannelLifecycleActionRequest,
     ChannelListResponse,
+    ChannelSettingsResponse,
     ChannelStatusCountsResponse,
     CreateChannelRequest,
+    NicheCatalogResponse,
     PaginationMetaResponse,
     UpdateChannelRequest,
+    UpdateChannelSettingsRequest,
+    build_niche_catalog_response,
     parse_status_filter,
     serialize_channel_detail,
     serialize_channel_list_item,
+    serialize_channel_settings_response,
 )
 from app.channels.service import (
     DEFAULT_LIST_LIMIT,
@@ -74,9 +83,11 @@ from app.channels.service import (
     MAX_LIST_LIMIT,
     create_channel,
     get_channel_detail,
+    get_channel_settings,
     list_channels,
     transition_channel_lifecycle,
     update_channel,
+    update_channel_settings,
 )
 
 CHANNELS_ROUTER_PREFIX = "/api/v1/channels"
@@ -110,12 +121,13 @@ def _refresh_idle_and_commit(
     db: Session,
     session_service: SessionService,
     cookie_config: AuthCookieConfig,
+    mfa_guard: Callable[[Session, ValidatedSession], None],
     now: datetime | None,
 ) -> None:
-    """Refresh session idle activity atomically on successful mutation and commit."""
+    """Revalidate session + MFA, refresh idle activity atomically, and commit."""
     raw_token = read_session_cookie(request, cookie_config)
     try:
-        session_service.validate_session(
+        refreshed = session_service.validate_session(
             db,
             raw_token=raw_token,
             allow_idle_extension=True,
@@ -127,6 +139,12 @@ def _refresh_idle_and_commit(
         _raise_for_auth_exception(exc)
 
     try:
+        mfa_guard(db, refreshed)
+    except Exception:
+        db.rollback()
+        raise
+
+    try:
         db.commit()
     except SQLAlchemyError:
         db.rollback()
@@ -135,6 +153,20 @@ def _refresh_idle_and_commit(
             code="service_unavailable",
             message="Channel service is temporarily unavailable.",
         ) from None
+
+
+@router.get(
+    "/metadata/niches",
+    response_model=NicheCatalogResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_niche_metadata_endpoint(
+    response: Response,
+    _validated: Annotated[ValidatedSession, Depends(require_authenticated_admin)],
+) -> NicheCatalogResponse:
+    """Return the curated predefined content niche catalog and custom niche limits."""
+    _apply_no_store_headers(response)
+    return build_niche_catalog_response()
 
 
 @router.post(
@@ -153,6 +185,10 @@ def create_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Create a new draft editorial channel with safe default settings."""
@@ -169,7 +205,9 @@ def create_channel_endpoint(
         _raise_for_channel_error(exc)
 
     detail = serialize_channel_detail(channel)
-    _refresh_idle_and_commit(request, db, session_service, cookie_config, now)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
     _apply_no_store_headers(response)
     return detail
 
@@ -266,6 +304,10 @@ def update_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Update editable channel details (slug editable only before first activation)."""
@@ -283,7 +325,9 @@ def update_channel_endpoint(
         _raise_for_channel_error(exc)
 
     detail = serialize_channel_detail(channel)
-    _refresh_idle_and_commit(request, db, session_service, cookie_config, now)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
     _apply_no_store_headers(response)
     return detail
 
@@ -298,6 +342,7 @@ def _execute_lifecycle_action(
     db: Session,
     session_service: SessionService,
     cookie_config: AuthCookieConfig,
+    mfa_guard: Callable[[Session, ValidatedSession], None],
     clock: Callable[[], datetime | None],
 ) -> ChannelDetailResponse:
     now = clock()
@@ -315,7 +360,9 @@ def _execute_lifecycle_action(
         _raise_for_channel_error(exc)
 
     detail = serialize_channel_detail(channel)
-    _refresh_idle_and_commit(request, db, session_service, cookie_config, now)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
     _apply_no_store_headers(response)
     return detail
 
@@ -333,6 +380,10 @@ def activate_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Transition a draft channel to active status."""
@@ -345,6 +396,7 @@ def activate_channel_endpoint(
         db=db,
         session_service=session_service,
         cookie_config=cookie_config,
+        mfa_guard=mfa_guard,
         clock=clock,
     )
 
@@ -362,6 +414,10 @@ def pause_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Transition an active channel to paused status."""
@@ -374,6 +430,7 @@ def pause_channel_endpoint(
         db=db,
         session_service=session_service,
         cookie_config=cookie_config,
+        mfa_guard=mfa_guard,
         clock=clock,
     )
 
@@ -391,6 +448,10 @@ def resume_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Transition a paused channel back to active status."""
@@ -403,6 +464,7 @@ def resume_channel_endpoint(
         db=db,
         session_service=session_service,
         cookie_config=cookie_config,
+        mfa_guard=mfa_guard,
         clock=clock,
     )
 
@@ -420,6 +482,10 @@ def archive_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Archive a draft, active, or paused channel and disable automation atomically."""
@@ -432,6 +498,7 @@ def archive_channel_endpoint(
         db=db,
         session_service=session_service,
         cookie_config=cookie_config,
+        mfa_guard=mfa_guard,
         clock=clock,
     )
 
@@ -449,6 +516,10 @@ def reactivate_channel_endpoint(
     db: Annotated[Session, Depends(get_auth_db)],
     session_service: Annotated[SessionService, Depends(get_session_service)],
     cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelDetailResponse:
     """Reactivate an archived channel safely into paused status (never directly active)."""
@@ -461,5 +532,71 @@ def reactivate_channel_endpoint(
         db=db,
         session_service=session_service,
         cookie_config=cookie_config,
+        mfa_guard=mfa_guard,
         clock=clock,
     )
+
+
+@router.get(
+    "/{channel_id}/settings",
+    response_model=ChannelSettingsResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_channel_settings_endpoint(
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel)],
+    db: Annotated[Session, Depends(get_auth_db)],
+) -> ChannelSettingsResponse:
+    """Retrieve owner-scoped content, audience, media, and automation settings."""
+    try:
+        settings = get_channel_settings(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+        )
+    except ChannelError as exc:
+        _raise_for_channel_error(exc)
+
+    _apply_no_store_headers(response)
+    return serialize_channel_settings_response(settings)
+
+
+@router.patch(
+    "/{channel_id}/settings",
+    response_model=ChannelSettingsResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_channel_settings_endpoint(
+    payload: UpdateChannelSettingsRequest,
+    request: Request,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel_mutation)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> ChannelSettingsResponse:
+    """Update owner-scoped content, audience, duration, and media preferences (VF-030)."""
+    now = clock()
+    try:
+        settings = update_channel_settings(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            payload=payload,
+            now=now,
+        )
+    except ChannelError as exc:
+        db.rollback()
+        _raise_for_channel_error(exc)
+
+    dto = serialize_channel_settings_response(settings)
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
+    _apply_no_store_headers(response)
+    return dto

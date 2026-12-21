@@ -1,8 +1,8 @@
 # Channel Management REST API Contract (`/api/v1/channels`)
 
 > **Status:** Milestone 04 API specification (**VF-027**).
-> - **Implemented (`VF-029`):** Channel CRUD & lifecycle endpoints (`POST /api/v1/channels`, `GET /api/v1/channels`, `GET /api/v1/channels/{channel_id}`, `PATCH /api/v1/channels/{channel_id}`, and `POST .../activate|pause|resume|archive|reactivate`).
-> - **Planned (`VF-030`–`VF-032`):** Niche metadata catalog, `/settings`, `/schedule`, and `/destinations` endpoints.
+> - **Implemented (`VF-029` & `VF-030`):** Channel CRUD & lifecycle endpoints (`POST /api/v1/channels`, `GET /api/v1/channels`, `GET /api/v1/channels/{channel_id}`, `PATCH /api/v1/channels/{channel_id}`, and `POST .../activate|pause|resume|archive|reactivate`), curated niche catalog (`GET /api/v1/channels/metadata/niches`), and content/audience/media settings endpoints (`GET` / `PATCH /api/v1/channels/{channel_id}/settings` for `VF-030` fields).
+> - **Planned (`VF-031`–`VF-032`):** Automation/quota controls on `/settings`, `/schedule`, and `/destinations` endpoints.
 
 ## 1. Common Security, Ownership & Error Conventions
 
@@ -30,7 +30,7 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 
 | Method | Path | Purpose | Planned Task |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/channels/metadata/niches` | List curated content niche catalog | `VF-030` |
+| `GET` | `/api/v1/channels/metadata/niches` | List curated content niche catalog | Implemented (`VF-030`) |
 | `POST` | `/api/v1/channels` | Create channel (`draft`) + safe default settings atomically | Implemented (`VF-029`) |
 | `GET` | `/api/v1/channels` | List owner-scoped channels with filters & pagination | Implemented (`VF-029`) |
 | `GET` | `/api/v1/channels/{channel_id}` | Get full channel detail + settings + destination summary | Implemented (`VF-029`) |
@@ -40,8 +40,8 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 | `POST` | `/api/v1/channels/{channel_id}/resume` | Transition `paused` → `active` | Implemented (`VF-029`) |
 | `POST` | `/api/v1/channels/{channel_id}/archive` | Transition `draft`/`active`/`paused` → `archived` | Implemented (`VF-029`) |
 | `POST` | `/api/v1/channels/{channel_id}/reactivate` | Transition `archived` → `paused` (safe non-publishing state) | Implemented (`VF-029`) |
-| `GET` | `/api/v1/channels/{channel_id}/settings` | Retrieve channel content, audience, media & automation settings | `VF-030` |
-| `PATCH` | `/api/v1/channels/{channel_id}/settings` | Update content, audience, media & automation settings | `VF-030` / `VF-031` |
+| `GET` | `/api/v1/channels/{channel_id}/settings` | Retrieve channel content, audience, media & automation settings | Implemented (`VF-030`) |
+| `PATCH` | `/api/v1/channels/{channel_id}/settings` | Update content, audience, duration & media settings (`VF-030`; automation/quota controls pending `VF-031`) | Implemented (`VF-030`) / `VF-031` |
 | `GET` | `/api/v1/channels/{channel_id}/schedule` | Retrieve weekly publishing slots, automation caps & UTC preview | `VF-031` |
 | `PUT` | `/api/v1/channels/{channel_id}/schedule` | Atomically replace weekly slots & schedule optimization settings | `VF-031` |
 | `GET` | `/api/v1/channels/{channel_id}/destinations` | List channel publishing destinations (redacted metadata only) | `VF-032` |
@@ -182,9 +182,9 @@ Supports partial updates with required `version`.
 
 **Key Validation Rules:**
 - `15 <= min_duration_seconds <= target_duration_seconds <= max_duration_seconds <= 60`
-- `1 <= daily_target <= 10` and `daily_target <= daily_generation_limit <= 15`
-- `auto_publish: true` is rejected with `422 validation_error` if `automation_mode == "manual"` or `require_manual_review == true` (forces explicit, consistent operator intent).
-- Unknown top-level keys rejected (`extra="forbid"`).
+- `VF-030` accepts audience (`language`, `target_regions`, `timezone`), niches (`categories`, `custom_niches`), Shorts/Reels duration bounds (`min_duration_seconds`, `target_duration_seconds`, `max_duration_seconds`), and schema-versioned `content_preferences` / `media_preferences` (merging partial nested preference updates while preserving unrelated stored keys). Scheduling and automation fields (`daily_target`, `daily_generation_limit`, `retention_hours`, `automation_mode`, `auto_generate`, `auto_publish`, `require_manual_review`, `schedule_optimization_enabled`) remain protected and rejected (`422`) until `VF-031`.
+- Planned for `VF-031`: `1 <= daily_target <= 10`, `daily_target <= daily_generation_limit <= 15`, and rejecting `auto_publish: true` if `automation_mode == "manual"` or `require_manual_review == true`.
+- Unknown top-level and nested keys rejected (`extra="forbid"`). Archived channels return `409 channel_archived`; stale `version` values return `409 version_conflict`.
 
 ### `GET /api/v1/channels/{channel_id}/schedule` & `PUT /api/v1/channels/{channel_id}/schedule`
 - **`PUT` Request Body (atomic slot replacement under channel row lock):**
