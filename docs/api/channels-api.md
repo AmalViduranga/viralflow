@@ -1,0 +1,263 @@
+# Channel Management REST API Contract (`/api/v1/channels`)
+
+> **Status:** Proposed API specification (**VF-027**, Milestone 04 — planned for backend implementation across `VF-029`–`VF-032`; no `/api/v1/channels` routes are implemented yet).
+
+## 1. Common Security, Ownership & Error Conventions
+
+All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and security controls (`docs/api/authentication-api.md`):
+
+- **Authentication:** Requires an active administrator session cookie (`__Host-vf_session`) with active MFA enrollment (`require_authenticated_admin`). Unauthenticated or expired requests return `401` (`unauthenticated` / `session_expired`).
+- **CSRF & Origin Protection:** Every mutating endpoint (`POST`, `PATCH`, `PUT`, `DELETE`) requires valid `Origin` / `Referer` / `Sec-Fetch-Site` headers and a matching session-bound `X-CSRF-Token` (`verify_session_csrf`). Failures return `403` (`csrf_failed` / `origin_not_allowed`).
+- **Strict Owner Isolation:** Every query and mutation scopes strictly by `channels.owner_id == current_user.id`. Any missing or non-owned `channel_id` (or mismatched nested `destination_id`) returns `404` (`channel_not_found` / `destination_not_found`) to prevent cross-channel existence enumeration.
+- **Session Activity Note (`VF-029`):** Interactive channel mutations extend administrator session idle time (using `require_authenticated_admin`, not the non-extending poll dependency).
+- **Response Headers:** All authenticated channel responses return `Cache-Control: no-store`.
+- **Optimistic Concurrency:** `PATCH` / `PUT` / lifecycle endpoints accept an integer `version` field and fail with `409` (`version_conflict`) if another tab modified the resource concurrently.
+- **Error Envelope:** Matches the established backend contract:
+  ```json
+  {
+    "error": {
+      "code": "invalid_state_transition",
+      "message": "Channel cannot be paused while in draft status.",
+      "details": {}
+    }
+  }
+  ```
+
+---
+
+## 2. Endpoint Summary
+
+| Method | Path | Purpose | Planned Task |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/channels/metadata/niches` | List curated content niche catalog | `VF-030` |
+| `POST` | `/api/v1/channels` | Create channel (`draft`) + safe default settings atomically | `VF-029` |
+| `GET` | `/api/v1/channels` | List owner-scoped channels with filters & pagination | `VF-029` |
+| `GET` | `/api/v1/channels/{channel_id}` | Get full channel detail + settings + destination summary | `VF-029` |
+| `PATCH` | `/api/v1/channels/{channel_id}` | Update channel identity & branding metadata | `VF-029` |
+| `POST` | `/api/v1/channels/{channel_id}/activate` | Transition `draft` → `active` | `VF-029` |
+| `POST` | `/api/v1/channels/{channel_id}/pause` | Transition `active` → `paused` | `VF-029` |
+| `POST` | `/api/v1/channels/{channel_id}/resume` | Transition `paused` → `active` | `VF-029` |
+| `POST` | `/api/v1/channels/{channel_id}/archive` | Transition `draft`/`active`/`paused` → `archived` | `VF-029` |
+| `POST` | `/api/v1/channels/{channel_id}/reactivate` | Transition `archived` → `paused` (safe non-publishing state) | `VF-029` |
+| `GET` | `/api/v1/channels/{channel_id}/settings` | Retrieve channel content, audience, media & automation settings | `VF-030` |
+| `PATCH` | `/api/v1/channels/{channel_id}/settings` | Update content, audience, media & automation settings | `VF-030` / `VF-031` |
+| `GET` | `/api/v1/channels/{channel_id}/schedule` | Retrieve weekly publishing slots, automation caps & UTC preview | `VF-031` |
+| `PUT` | `/api/v1/channels/{channel_id}/schedule` | Atomically replace weekly slots & schedule optimization settings | `VF-031` |
+| `GET` | `/api/v1/channels/{channel_id}/destinations` | List channel publishing destinations (redacted metadata only) | `VF-032` |
+| `POST` | `/api/v1/channels/{channel_id}/destinations` | Register a pre-OAuth publishing destination (`pending`) | `VF-032` |
+| `PATCH` | `/api/v1/channels/{channel_id}/destinations/{destination_id}` | Update destination display name, status (`disabled`), or `platform_config` | `VF-032` |
+| `POST` | `/api/v1/channels/{channel_id}/destinations/{destination_id}/disconnect` | Mark destination `disconnected` (preserving historical links) | `VF-032` |
+
+> **No `DELETE /api/v1/channels/{channel_id}` endpoint exists.** Channels are archived to preserve historical data and referential integrity.
+
+---
+
+## 3. Channel CRUD & Lifecycle Contracts (`VF-029`)
+
+### `POST /api/v1/channels`
+Creates a channel in `draft` status with safe non-publishing defaults (`automation_mode: "manual"`, `auto_generate: false`, `auto_publish: false`, `require_manual_review: true`, `daily_target: 2`, `daily_generation_limit: 3`).
+
+- **Request Body:**
+  ```json
+  {
+    "display_name": "TwistLoop",
+    "slug": "twistloop",
+    "description": "Fast-paced original comedy and trending vertical shorts.",
+    "categories": ["comedy_memes", "trending_topics"],
+    "language": "en",
+    "target_regions": ["US", "GB"],
+    "timezone": "America/New_York",
+    "branding_config": {
+      "tagline": "Quick twists in under a minute.",
+      "accent_color": "#7443EE",
+      "watermark_text": "@twistloop"
+    }
+  }
+  ```
+- **Response (`201 Created`):** Returns `ChannelDetail` (`id`, `slug`, `display_name`, `description`, `status: "draft"`, `branding_config`, `version: 1`, `paused_at: null`, `archived_at: null`, `created_at`, `updated_at`, `settings`, `destinations: []`).
+- **Errors:** `409 slug_already_exists`, `422 validation_error` (invalid slug, empty/unknown niches, invalid IANA timezone or ISO region code).
+
+### `GET /api/v1/channels`
+- **Query Params:**
+  - `status`: optional comma-separated subset of `draft,active,paused,archived` (default excludes `archived` only if `include_archived=false`; explicit `include_archived` defaults to `false`).
+  - `niche`: optional niche slug filter (e.g., `comedy_memes`).
+  - `search`: optional case-insensitive substring match on `display_name` or `slug` (max 80 chars).
+  - `limit`: `1–50` (default `20`), `offset`: `>= 0` (default `0`).
+- **Response (`200 OK`):**
+  ```json
+  {
+    "items": [
+      {
+        "id": "uuid",
+        "slug": "twistloop",
+        "display_name": "TwistLoop",
+        "description": "Fast-paced original comedy and trending vertical shorts.",
+        "status": "draft",
+        "version": 1,
+        "categories": ["comedy_memes", "trending_topics"],
+        "language": "en",
+        "target_regions": ["US", "GB"],
+        "timezone": "America/New_York",
+        "daily_target": 2,
+        "automation_mode": "manual",
+        "auto_publish": false,
+        "destination_summary": {
+          "total": 2,
+          "active": 0,
+          "pending": 2,
+          "platforms": ["youtube", "facebook"]
+        },
+        "updated_at": "2026-12-21T10:00:00Z"
+      }
+    ],
+    "pagination": { "total": 1, "limit": 20, "offset": 0 },
+    "counts_by_status": { "draft": 1, "active": 0, "paused": 0, "archived": 0 }
+  }
+  ```
+
+### `PATCH /api/v1/channels/{channel_id}`
+Updates `display_name`, `description`, or `branding_config` (all optional; `version` required). `slug` is editable only while `status == "draft"` (rejected with `409 slug_immutable_after_activation` once activated). Archived channels must be reactivated before editing (`409 channel_archived`).
+
+### Lifecycle Endpoints (`activate`, `pause`, `resume`, `archive`, `reactivate`)
+- **Request Body:** `{ "version": 1, "reason": "Optional concise operator note (max 200 chars)" }`
+- **Response (`200 OK`):** Updated `ChannelDetail` with incremented `version` and updated `status`, `paused_at`, `archived_at`.
+- **Errors:** `404 channel_not_found`, `409 invalid_state_transition`, `409 version_conflict`, `422 validation_error` (e.g., `activate` when settings fail completeness checks).
+
+---
+
+## 4. Content, Audience & Automation Settings (`VF-030` & `VF-031`)
+
+### `GET /api/v1/channels/{channel_id}/settings` & `PATCH /api/v1/channels/{channel_id}/settings`
+Supports partial updates with required `version`.
+
+```json
+{
+  "version": 1,
+  "language": "en",
+  "target_regions": ["US", "CA"],
+  "timezone": "America/New_York",
+  "categories": ["comedy_memes", "mystery_horror"],
+  "daily_target": 2,
+  "daily_generation_limit": 3,
+  "retention_hours": 24,
+  "min_duration_seconds": 20,
+  "target_duration_seconds": 35,
+  "max_duration_seconds": 55,
+  "automation_mode": "semi_auto",
+  "auto_generate": true,
+  "auto_publish": false,
+  "require_manual_review": true,
+  "schedule_optimization_enabled": false,
+  "content_preferences": {
+    "schema_version": 1,
+    "style": "fast_paced",
+    "tone": "humorous",
+    "excluded_topics": ["politics", "medical_claims"],
+    "hook_style": "curiosity_question",
+    "cta_template": "Follow for the next twist.",
+    "require_originality_check": true,
+    "ai_disclosure_required": true
+  },
+  "media_preferences": {
+    "schema_version": 1,
+    "aspect_ratio": "9:16",
+    "tts_voice_profile": "energetic_neutral",
+    "tts_speaking_rate": 1.05,
+    "music_mood": "upbeat",
+    "music_volume_db": -18,
+    "subtitles_enabled": true,
+    "subtitle_style": "bold_centered",
+    "visual_style": "kinetic_typography"
+  }
+}
+```
+
+**Key Validation Rules:**
+- `15 <= min_duration_seconds <= target_duration_seconds <= max_duration_seconds <= 60`
+- `1 <= daily_target <= 10` and `daily_target <= daily_generation_limit <= 15`
+- `auto_publish: true` is rejected with `422 validation_error` if `automation_mode == "manual"` or `require_manual_review == true` (forces explicit, consistent operator intent).
+- Unknown top-level keys rejected (`extra="forbid"`).
+
+### `GET /api/v1/channels/{channel_id}/schedule` & `PUT /api/v1/channels/{channel_id}/schedule`
+- **`PUT` Request Body (atomic slot replacement under channel row lock):**
+  ```json
+  {
+    "version": 2,
+    "schedule_optimization_enabled": false,
+    "slots": [
+      { "day_of_week": 0, "slot_time_local": "12:00", "enabled": true },
+      { "day_of_week": 0, "slot_time_local": "18:30", "enabled": true },
+      { "day_of_week": 2, "slot_time_local": "12:00", "enabled": true }
+    ]
+  }
+  ```
+- **Response (`200 OK`):** Returns saved `slots`, `timezone`, `daily_target`, `schedule_optimization_enabled`, `version`, and `next_scheduled_utc` (next up to 7 computed UTC ISO-8601 instants for UI verification without executing any background job).
+- **Validation:** `day_of_week` in `0..6` (`0=Monday..6=Sunday`), `slot_time_local` strict `HH:MM` (`00:00–23:59`), max `10` slots per day and `70` total slots per channel, duplicate `(day_of_week, slot_time_local)` pairs rejected with `422 duplicate_schedule_slot`.
+
+---
+
+## 5. Publishing Destinations Foundation (`VF-032`)
+
+> **Security Boundary:** `credential_ref` is **never** accepted in requests or returned in responses. Milestone 04 endpoints create destinations strictly in `pending` status (no OAuth token exchange).
+
+### `POST /api/v1/channels/{channel_id}/destinations`
+- **Request Body:**
+  ```json
+  {
+    "platform": "youtube",
+    "display_name": "TwistLoop YouTube Shorts",
+    "external_handle": "@twistloop",
+    "platform_config": {
+      "schema_version": 1,
+      "auto_publish": false,
+      "default_privacy": "private",
+      "daily_publish_limit": 2
+    }
+  }
+  ```
+- **Response (`201 Created`):**
+  ```json
+  {
+    "id": "uuid",
+    "channel_id": "uuid",
+    "platform": "youtube",
+    "display_name": "TwistLoop YouTube Shorts",
+    "external_handle": "@twistloop",
+    "external_account_id": null,
+    "status": "pending",
+    "oauth_connected": false,
+    "token_expires_at": null,
+    "last_verified_at": null,
+    "last_error_code": null,
+    "platform_config": {
+      "schema_version": 1,
+      "auto_publish": false,
+      "default_privacy": "private",
+      "daily_publish_limit": 2
+    },
+    "version": 1,
+    "created_at": "2026-12-21T10:05:00Z",
+    "updated_at": "2026-12-21T10:05:00Z"
+  }
+  ```
+- **Validation & Invariants:**
+  - `platform` must be in enabled backend registry (`youtube`, `facebook`).
+  - Attempting to set `status: "active"` via HTTP API without an OAuth-verified server-side `credential_ref` is rejected (`422 oauth_connection_required`).
+  - Only one non-disconnected/non-revoked destination per `(channel_id, platform)` is permitted at a time (`409 destination_platform_exists`).
+
+### `PATCH /api/v1/channels/{channel_id}/destinations/{destination_id}` & `POST .../disconnect`
+- `PATCH` updates `display_name`, `external_handle`, `platform_config` (`auto_publish`, `default_privacy`, `daily_publish_limit`), or toggles `disabled` state (requires `version`).
+- `POST .../disconnect` transitions a destination to `disconnected`, sets `platform_config.auto_publish = false`, clears `token_expires_at`, and writes an `audit_logs` entry without deleting historical publication references.
+
+---
+
+## 6. Sanitized Audit Event Catalog
+
+| Action | Entity Type | Key `details` Fields (Sanitized Only) |
+| --- | --- | --- |
+| `channel.created` | `channel` | `slug`, `status`, `categories` |
+| `channel.updated` | `channel` | `changed_fields` |
+| `channel.activated` / `paused` / `resumed` / `archived` / `reactivated` | `channel` | `from_status`, `to_status`, `reason` |
+| `channel.settings_updated` | `channel_settings` | `changed_fields`, `automation_mode`, `auto_publish` |
+| `channel.schedule_updated` | `channel_schedule` | `slot_count`, `schedule_optimization_enabled` |
+| `channel.destination_added` / `updated` / `disconnected` | `social_account` | `platform`, `status`, `changed_fields` |
