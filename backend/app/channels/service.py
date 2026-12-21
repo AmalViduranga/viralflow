@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.channels.exceptions import (
     ChannelArchivedError,
+    ChannelError,
     ChannelInvalidTransitionError,
     ChannelNotFoundError,
     ChannelSlugConflictError,

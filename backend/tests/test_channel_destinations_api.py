@@ -29,12 +29,22 @@ from unittest.mock import patch
 import uuid
 
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.channels.exceptions import (
+    ChannelNotFoundError,
+    ChannelStorageUnavailableError,
+    DestinationNotFoundError,
+)
 from app.channels.platforms import PLATFORM_REGISTRY
 from app.channels.schemas import project_upcoming_schedule_slots
+from app.channels.service import (
+    get_channel_destination,
+    list_channel_destinations,
+)
 from app.models.audit_log import AuditLog
 from app.models.auth_session import AuthSession
 from app.models.channel import Channel, ChannelStatus
@@ -691,3 +701,63 @@ def test_destination_security_validation_isolation_archive_rollback_and_dst_regr
         max_results=1,
     )
     assert mid_fall[0].scheduled_utc == datetime(2026, 11, 8, 6, 30, 0, tzinfo=UTC)
+
+
+def test_destination_service_exception_propagation_and_storage_error_sanitization(
+    env: tuple[sessionmaker[Session], Session, TestClient, _MutableClock, User],
+) -> None:
+    """Regression test for list_channel_destinations & get_channel_destination error handlers."""
+    factory, _db, client, clock, admin = env
+    _sid, cookies, csrf_headers = _create_authenticated_session(factory, client, clock)
+    ch = _create_draft_channel(
+        client, cookies, csrf_headers, display_name="Err Handler Brand", slug="err-handler-brand"
+    )
+    owned_ch_id = uuid.UUID(ch["id"])
+    missing_ch_id = uuid.uuid4()
+    missing_dest_id = uuid.uuid4()
+
+    with factory() as db:
+        # 1. Missing/foreign channel propagates ChannelNotFoundError directly (via except ChannelError).
+        with pytest.raises(ChannelNotFoundError):
+            list_channel_destinations(db, owner_id=admin.id, channel_id=missing_ch_id)
+
+        with pytest.raises(ChannelNotFoundError):
+            get_channel_destination(
+                db,
+                owner_id=admin.id,
+                channel_id=missing_ch_id,
+                destination_id=missing_dest_id,
+            )
+
+        # 2. Owned channel + missing destination propagates DestinationNotFoundError.
+        with pytest.raises(DestinationNotFoundError):
+            get_channel_destination(
+                db,
+                owner_id=admin.id,
+                channel_id=owned_ch_id,
+                destination_id=missing_dest_id,
+            )
+
+        # 3. Underlying SQLAlchemyError translates to sanitized ChannelStorageUnavailableError.
+        raw_db_secret = "psycopg://sensitive-internal-host/secret_table_detail"
+        with patch.object(
+            db,
+            "execute",
+            side_effect=OperationalError("SELECT 1", {}, Exception(raw_db_secret)),
+        ):
+            with pytest.raises(ChannelStorageUnavailableError) as exc_list:
+                list_channel_destinations(db, owner_id=admin.id, channel_id=owned_ch_id)
+            assert raw_db_secret not in exc_list.value.message
+            assert exc_list.value.status_code == 503
+            assert exc_list.value.code == "service_unavailable"
+
+            with pytest.raises(ChannelStorageUnavailableError) as exc_get:
+                get_channel_destination(
+                    db,
+                    owner_id=admin.id,
+                    channel_id=owned_ch_id,
+                    destination_id=missing_dest_id,
+                )
+            assert raw_db_secret not in exc_get.value.message
+            assert exc_get.value.status_code == 503
+            assert exc_get.value.code == "service_unavailable"
