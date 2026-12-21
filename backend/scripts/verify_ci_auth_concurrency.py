@@ -12,8 +12,8 @@ Safety & isolation guarantees:
   (``threading.Barrier``, ``threading.Event``, and ``pg_stat_activity`` lock
   waiter inspection), bounded timeouts, and explicit assertions—never flaky
   blind sleeps.
-- Leaves all 10 application tables cleanly truncated on exit while preserving
-  ``alembic_version`` at head.
+- Leaves all registered application tables cleanly truncated on exit while
+  preserving ``alembic_version`` at head.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ def _assert(condition: bool, message: str) -> None:
 
 
 def _truncate_app_tables(engine: Engine) -> None:
-    """Reset all 10 application tables while preserving alembic_version."""
+    """Reset all registered head application tables while preserving alembic_version."""
     with engine.begin() as conn:
         conn.execute(text(_TRUNCATE_TABLES_SQL))
 
@@ -1558,7 +1558,10 @@ def main() -> int:
             )
         _verify_all_app_tables_empty(engine)
         cleanup_authorized = True
-        print("OK: Verified migrated disposable PostgreSQL 17 CI target (all 10 tables empty).")
+        print(
+            "OK: Verified migrated disposable PostgreSQL 17 CI target "
+            f"(all {len(EXPECTED_HEAD_APP_TABLES)} tables empty)."
+        )
 
         total = len(SCENARIOS)
         _assert(total > 0, "Scenario registry must not be empty.")

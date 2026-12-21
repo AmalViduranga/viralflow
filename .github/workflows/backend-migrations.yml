@@ -5,6 +5,7 @@ on:
     branches:
       - feature/database-foundation
       - feature/authentication-access-control
+      - feature/channel-management
     paths:
       - "backend/alembic.ini"
       - "backend/alembic/**"

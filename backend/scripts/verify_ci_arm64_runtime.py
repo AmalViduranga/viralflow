@@ -46,8 +46,9 @@ from app.auth.totp import (
 )
 from app.core.config import Settings
 from app.db.base import Base
-import app.db.models  # noqa: F401 — ensure all 10 ORM models are registered
+import app.db.models  # noqa: F401 — ensure all ORM models are registered
 from app.main import create_app
+from scripts.verify_ci_migrations import EXPECTED_HEAD_APP_TABLES
 
 EXPECTED_ARM64_MACHINES: frozenset[str] = frozenset({"aarch64", "arm64"})
 
@@ -156,12 +157,15 @@ def verify_runtime_components() -> dict[str, str]:
     if replayed is not None:
         raise Arm64VerificationError("TOTP replay rejection failed.")
 
-    # 5. SQLAlchemy 2.x PostgreSQL DDL compilation across all 10 ORM tables + Psycopg 3 driver.
-    table_count = len(Base.metadata.tables)
-    if table_count != 10:
+    # 5. SQLAlchemy 2.x PostgreSQL DDL compilation across all registered ORM tables + Psycopg 3 driver.
+    registered_tables = set(Base.metadata.tables.keys())
+    expected_tables = set(EXPECTED_HEAD_APP_TABLES)
+    if registered_tables != expected_tables:
         raise Arm64VerificationError(
-            f"Expected 10 registered ORM tables, found {table_count}."
+            f"Registered ORM tables mismatch: expected {sorted(expected_tables)}, "
+            f"found {sorted(registered_tables)}."
         )
+    table_count = len(registered_tables)
     pg_dialect = postgresql.dialect()
     for table in Base.metadata.sorted_tables:
         ddl = str(CreateTable(table).compile(dialect=pg_dialect))

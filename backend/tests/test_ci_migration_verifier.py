@@ -330,8 +330,8 @@ def test_running_verifier_script_locally_fails_closed_without_skip() -> None:
     assert "GITHUB_ACTIONS" in result.stderr
 
 
-def test_verify_head_schema_specs_match_complete_ten_table_counts() -> None:
-    """Head schema specification matches Base.metadata across all 10 tables, 96 cols, 62 constraints."""
+def test_verify_head_schema_specs_match_complete_head_table_counts() -> None:
+    """Head schema specification matches Base.metadata across all 11 tables, 129 cols, 84 constraints."""
     from sqlalchemy import (
         CheckConstraint,
         ForeignKeyConstraint,
@@ -342,11 +342,11 @@ def test_verify_head_schema_specs_match_complete_ten_table_counts() -> None:
     from app.db.models import Base
 
     assert set(EXPECTED_HEAD_APP_TABLES) == set(Base.metadata.tables.keys())
-    assert len(EXPECTED_HEAD_APP_TABLES) == 10
-    assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 96
-    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 62
-    assert len(EXPECTED_HEAD_BACKING_INDEXES) == 18
-    assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 21
+    assert len(EXPECTED_HEAD_APP_TABLES) == 11
+    assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 129
+    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 84
+    assert len(EXPECTED_HEAD_BACKING_INDEXES) == 19
+    assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 24
 
     # Cross-check every column name, constraint name, and explicit index name against Base.metadata.
     for table_name in EXPECTED_HEAD_APP_TABLES:
@@ -591,10 +591,11 @@ def test_verify_head_runtime_constraints_isolates_negative_cases_without_index_c
                     "ON auth_totp_credentials (user_id) WHERE status = 'active'"
                 )
             )
-            # Minimal empty sibling tables so final 10-table 0-row check runs cleanly.
+            # Minimal empty sibling tables so final head 0-row check runs cleanly.
             for tbl in (
                 "channels",
                 "channel_settings",
+                "channel_schedule_slots",
                 "social_accounts",
                 "auth_sessions",
                 "auth_recovery_codes",

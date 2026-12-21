@@ -9,7 +9,7 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 - **Authentication:** Requires an active administrator session cookie (`__Host-vf_session`) with active MFA enrollment (`require_authenticated_admin`). Unauthenticated or expired requests return `401` (`unauthenticated` / `session_expired`).
 - **CSRF & Origin Protection:** Every mutating endpoint (`POST`, `PATCH`, `PUT`, `DELETE`) requires valid `Origin` / `Referer` / `Sec-Fetch-Site` headers and a matching session-bound `X-CSRF-Token` (`verify_session_csrf`). Failures return `403` (`csrf_failed` / `origin_not_allowed`).
 - **Strict Owner Isolation:** Every query and mutation scopes strictly by `channels.owner_id == current_user.id`. Any missing or non-owned `channel_id` (or mismatched nested `destination_id`) returns `404` (`channel_not_found` / `destination_not_found`) to prevent cross-channel existence enumeration.
-- **Session Activity Note (`VF-029`):** Interactive channel mutations extend administrator session idle time (using `require_authenticated_admin`, not the non-extending poll dependency).
+- **Session Activity Policy (Owner-Approved for `VF-029`):** Successful interactive channel mutations refresh idle session activity (`require_authenticated_admin`) while preserving the 24-hour absolute session expiry; background polling endpoints remain strictly non-extending. Existing auth behavior is unchanged in `VF-028A`.
 - **Response Headers:** All authenticated channel responses return `Cache-Control: no-store`.
 - **Optimistic Concurrency:** `PATCH` / `PUT` / lifecycle endpoints accept an integer `version` field and fail with `409` (`version_conflict`) if another tab modified the resource concurrently.
 - **Error Envelope:** Matches the established backend contract:
@@ -116,7 +116,7 @@ Creates a channel in `draft` status with safe non-publishing defaults (`automati
   ```
 
 ### `PATCH /api/v1/channels/{channel_id}`
-Updates `display_name`, `description`, or `branding_config` (all optional; `version` required). `slug` is editable only while `status == "draft"` (rejected with `409 slug_immutable_after_activation` once activated). Archived channels must be reactivated before editing (`409 channel_archived`).
+Updates `display_name`, `description`, or `branding_config` (all optional; `version` required). `display_name` remains editable across non-archived states. `slug` is editable **only** while `status == "draft"` and `activated_at IS NULL`; once activated (including `paused` and `archived`), `slug` is permanently immutable (`409 slug_immutable_after_activation`). Archived channels must be reactivated before editing (`409 channel_archived`).
 
 ### Lifecycle Endpoints (`activate`, `pause`, `resume`, `archive`, `reactivate`)
 - **Request Body:** `{ "version": 1, "reason": "Optional concise operator note (max 200 chars)" }`
@@ -136,7 +136,14 @@ Supports partial updates with required `version`.
   "language": "en",
   "target_regions": ["US", "CA"],
   "timezone": "America/New_York",
-  "categories": ["comedy_memes", "mystery_horror"],
+  "categories": ["comedy_memes", "mystery_horror", "deep_sea_mysteries"],
+  "custom_niches": [
+    {
+      "slug": "deep_sea_mysteries",
+      "label": "Deep Sea Mysteries",
+      "description": "Unexplained oceanic phenomena and verified marine science facts."
+    }
+  ],
   "daily_target": 2,
   "daily_generation_limit": 3,
   "retention_hours": 24,

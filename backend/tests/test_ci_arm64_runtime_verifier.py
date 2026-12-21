@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from scripts import verify_ci_arm64_runtime as arm64_verifier
+from scripts.verify_ci_migrations import EXPECTED_HEAD_APP_TABLES
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
@@ -65,7 +66,7 @@ def test_verify_runtime_components_succeeds_offline() -> None:
         "psycopg",
     }
     assert "200" in results["fastapi"]
-    assert "10 PG tables compiled" in results["sqlalchemy"]
+    assert f"{len(EXPECTED_HEAD_APP_TABLES)} PG tables compiled" in results["sqlalchemy"]
     assert "pq_impl=" in results["psycopg"]
 
 

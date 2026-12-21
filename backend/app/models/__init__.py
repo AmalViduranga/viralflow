@@ -1,4 +1,4 @@
-"""Core and authentication SQLAlchemy 2.x ORM models for ViralFlow."""
+"""Core, authentication, and channel SQLAlchemy 2.x ORM models for ViralFlow."""
 
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
@@ -10,8 +10,16 @@ from app.models.auth_totp_credential import (
     TotpAlgorithm,
     TotpCredentialStatus,
 )
-from app.models.channel import Channel, ChannelStatus
-from app.models.channel_settings import ChannelSettings
+from app.models.channel import Channel, ChannelStatus, normalize_channel_slug
+from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
+from app.models.channel_settings import (
+    PREDEFINED_NICHES,
+    AutomationMode,
+    ChannelSettings,
+    normalize_and_validate_channel_niches,
+    normalize_and_validate_custom_niches,
+    normalize_niche_slug,
+)
 from app.models.social_account import (
     SocialAccount,
     SocialAccountStatus,
@@ -29,13 +37,21 @@ __all__ = [
     "AuthSession",
     "AuthSessionRevokeReason",
     "AuthTotpCredential",
+    "AutomationMode",
     "Channel",
+    "ChannelScheduleSlot",
     "ChannelSettings",
     "ChannelStatus",
+    "PREDEFINED_NICHES",
+    "ScheduleSlotSource",
     "SocialAccount",
     "SocialAccountStatus",
     "SocialPlatform",
     "TotpAlgorithm",
     "TotpCredentialStatus",
     "User",
+    "normalize_and_validate_channel_niches",
+    "normalize_and_validate_custom_niches",
+    "normalize_channel_slug",
+    "normalize_niche_slug",
 ]

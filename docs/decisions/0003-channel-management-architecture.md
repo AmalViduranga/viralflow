@@ -1,6 +1,6 @@
 # ADR-0003: Multi-Channel Domain, Configuration & Publishing Destination Architecture
 
-- **Status:** Proposed (**VF-027** — designed for Milestone 04; no runtime code or schema migrations implemented yet)
+- **Status:** Accepted (**VF-027** design approved by owner; database foundation implemented in **VF-028A**; APIs and UI planned for `VF-029`–`VF-036`)
 - **Date:** 2026-12-21
 - **Related Documents:** [Channel Management Architecture](../architecture/channel-management-design.md), [Channels API Contract](../api/channels-api.md), [Database Design](../architecture/database-design.md), [ADR-0001: Database Architecture](0001-database-architecture.md), [ADR-0002: Authentication Architecture](0002-authentication-architecture.md)
 
@@ -45,8 +45,8 @@ Inspection of the Milestone 01 schema revealed four structural gaps to address c
 - **Performance:** Indexed owner/status queries, bounded pagination (`<= 50`), and normalized schedule slots keep PostgreSQL queries lightweight on 2 vCPU / 2 GiB ARM64 EC2 and avoid waking Neon Free compute unnecessarily.
 - **Cost:** **$0/month** additional infrastructure, zero external services, and zero paid APIs introduced in Milestone 04.
 
-## Open Decisions / Confirmations for Owner Review
+## Owner-Approved Decisions (Finalized Before `VF-028A`)
 
-1. **Slug Immutability After Activation:** Proposed design allows editing `slug` while `draft` and freezes it once `active` to preserve stable future media paths and audit references. Confirm if post-activation slug renames are ever desired.
-2. **Initial Niche Catalog Extensibility:** Initial curated niches are `comedy_memes`, `mystery_horror`, and `trending_topics`. Confirm whether custom free-text niches should stay disabled (curated catalog only) to keep AI prompt templates reliable.
-3. **Interactive Mutation Session Extension (`VF-029`):** Proposed design switches `require_owned_channel_mutation` from `require_authenticated_admin_non_extending` to `require_authenticated_admin` so active channel editing keeps the administrator's 30-minute idle session alive (matching `POST /auth/password/change` behavior). Confirm this preference before `VF-029`.
+1. **Slug Immutability After First Activation (Approved):** `channels.slug` is editable only during `draft` status (prior to first activation, tracked via `activated_at`) and becomes strictly immutable after first activation, including in `paused` and `archived` states. `display_name` remains editable.
+2. **Predefined + Custom Multi-Niche Support (Approved):** Channels support multiple niches combining initial predefined slugs (`comedy_memes`, `mystery_horror`, `trending_topics`) and channel-owned custom niches (`channel_settings.custom_niches` `JSONB` array, normalized/deduplicated/length-bounded without source-code changes). Custom niche text is treated strictly as untrusted data by future AI integrations.
+3. **Interactive Mutation Session Refresh (Approved for `VF-029`):** Successful interactive channel mutations will refresh idle session activity while preserving the 24-hour absolute expiry; background polling requests remain non-extending. Existing authentication behavior is not modified in `VF-028A`.

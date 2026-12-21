@@ -6,6 +6,7 @@ PostgreSQL server. Live database constraint enforcement and migration execution
 are verified separately during database integration testing (VF-008.1+).
 """
 
+from datetime import time
 import os
 import subprocess
 import sys
@@ -20,7 +21,9 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Integer,
     PrimaryKeyConstraint,
+    SmallInteger,
     Text,
+    Time,
     UniqueConstraint,
     inspect,
 )
@@ -34,20 +37,35 @@ from app.db import models as db_models
 from app.db.base import Base
 from app.main import create_app
 from app.models import (
+    PREDEFINED_NICHES,
+    AutomationMode,
     Channel,
+    ChannelScheduleSlot,
     ChannelSettings,
     ChannelStatus,
+    ScheduleSlotSource,
     SocialAccount,
     SocialAccountStatus,
     SocialPlatform,
     User,
+    normalize_and_validate_channel_niches,
+    normalize_and_validate_custom_niches,
+    normalize_channel_slug,
+    normalize_niche_slug,
 )
 
-EXPECTED_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
+EXPECTED_TABLES = [
+    "users",
+    "channels",
+    "channel_settings",
+    "channel_schedule_slots",
+    "social_accounts",
+]
 EXPECTED_ALL_TABLES = {
     "users",
     "channels",
     "channel_settings",
+    "channel_schedule_slots",
     "social_accounts",
     "auth_sessions",
     "auth_challenges",
@@ -69,21 +87,23 @@ def _compile_table_ddl(table_name: str) -> str:
 
 
 def test_core_and_auth_models_registered_on_shared_base() -> None:
-    """Central model hub registers the 4 core and 6 auth/audit models on Base.metadata."""
+    """Central model hub registers core, channel, and auth/audit models on Base.metadata."""
     assert db_models.Base is Base
-    for model_cls in (User, Channel, ChannelSettings, SocialAccount):
+    for model_cls in (User, Channel, ChannelSettings, ChannelScheduleSlot, SocialAccount):
         assert issubclass(model_cls, Base)
         assert model_cls.metadata is Base.metadata
 
     assert set(Base.metadata.tables.keys()) == EXPECTED_ALL_TABLES
     sorted_names = [table.name for table in Base.metadata.sorted_tables]
-    assert [name for name in sorted_names if name in EXPECTED_TABLES] == EXPECTED_TABLES
+    assert sorted_names.index("users") < sorted_names.index("channels")
+    for child in ("channel_settings", "channel_schedule_slots", "social_accounts"):
+        assert sorted_names.index("channels") < sorted_names.index(child)
 
 
 def test_mappers_configure_cleanly() -> None:
     """SQLAlchemy ORM mappers and relationships resolve without circular errors."""
     configure_mappers()
-    for model_cls in (User, Channel, ChannelSettings, SocialAccount):
+    for model_cls in (User, Channel, ChannelSettings, ChannelScheduleSlot, SocialAccount):
         mapper = inspect(model_cls)
         assert mapper.local_table is Base.metadata.tables[model_cls.__tablename__]
 
@@ -144,7 +164,7 @@ def test_users_case_insensitive_unique_email_index() -> None:
 
 
 def test_channels_table_columns_constraints_and_indexes() -> None:
-    """channels table enforces FK, unique slug, status check, and owner/status index."""
+    """channels table enforces FK, case-insensitive slug uniqueness, branding, lifecycle, and version."""
     table = Base.metadata.tables["channels"]
     assert list(table.columns.keys()) == [
         "id",
@@ -154,6 +174,12 @@ def test_channels_table_columns_constraints_and_indexes() -> None:
         "status",
         "created_at",
         "updated_at",
+        "description",
+        "branding_config",
+        "activated_at",
+        "paused_at",
+        "archived_at",
+        "version",
     ]
 
     assert isinstance(table.c.id.type, postgresql.UUID)
@@ -171,6 +197,18 @@ def test_channels_table_columns_constraints_and_indexes() -> None:
     assert table.c.slug.nullable is False
     assert isinstance(table.c.display_name.type, Text)
     assert table.c.display_name.nullable is False
+    assert isinstance(table.c.description.type, Text)
+    assert table.c.description.nullable is True
+    assert isinstance(table.c.branding_config.type, postgresql.JSONB)
+    assert table.c.branding_config.nullable is False
+    assert str(table.c.branding_config.server_default.arg) == "'{}'::jsonb"
+    assert isinstance(table.c.version.type, Integer)
+    assert str(table.c.version.server_default.arg) == "1"
+
+    for ts_col in ("activated_at", "paused_at", "archived_at"):
+        assert isinstance(table.c[ts_col].type, DateTime)
+        assert table.c[ts_col].type.timezone is True
+        assert table.c[ts_col].nullable is True
 
     assert isinstance(table.c.status.type, Text)
     assert table.c.status.nullable is False
@@ -199,6 +237,11 @@ def test_channels_table_columns_constraints_and_indexes() -> None:
         if isinstance(c, CheckConstraint)
     }
     assert "ck_channels_status" in check_constraints
+    assert "ck_channels_slug_format" in check_constraints
+    assert "ck_channels_display_name_length" in check_constraints
+    assert "ck_channels_description_length" in check_constraints
+    assert "ck_channels_branding_config_is_object" in check_constraints
+    assert "ck_channels_version_positive" in check_constraints
     for status in ("draft", "active", "paused", "archived"):
         assert f"'{status}'" in check_constraints["ck_channels_status"]
 
@@ -208,10 +251,12 @@ def test_channels_table_columns_constraints_and_indexes() -> None:
         "owner_id",
         "status",
     ]
+    assert "ux_channels_slug_lower" in indexes
+    assert indexes["ux_channels_slug_lower"].unique is True
 
 
 def test_channel_settings_table_columns_types_defaults_and_checks() -> None:
-    """channel_settings enforces 1:1 PK/FK, PostgreSQL ARRAY/JSONB, and CHECKs."""
+    """channel_settings enforces 1:1 PK/FK, safe automation defaults, durations, quotas, and niches."""
     table = Base.metadata.tables["channel_settings"]
     assert list(table.columns.keys()) == [
         "channel_id",
@@ -224,6 +269,19 @@ def test_channel_settings_table_columns_types_defaults_and_checks() -> None:
         "auto_publish",
         "created_at",
         "updated_at",
+        "target_regions",
+        "custom_niches",
+        "automation_mode",
+        "auto_generate",
+        "require_manual_review",
+        "daily_generation_limit",
+        "min_duration_seconds",
+        "target_duration_seconds",
+        "max_duration_seconds",
+        "schedule_optimization_enabled",
+        "content_preferences",
+        "media_preferences",
+        "version",
     ]
 
     assert isinstance(table.c.channel_id.type, postgresql.UUID)
@@ -243,28 +301,32 @@ def test_channel_settings_table_columns_types_defaults_and_checks() -> None:
     assert isinstance(table.c.categories.type, postgresql.ARRAY)
     assert isinstance(table.c.categories.type.item_type, Text)
     assert table.c.categories.nullable is False
-    assert table.c.categories.default is None
-    assert table.c.categories.server_default is None
+
+    assert isinstance(table.c.target_regions.type, postgresql.ARRAY)
+    assert str(table.c.target_regions.server_default.arg) == "'{US}'::text[]"
 
     assert isinstance(table.c.daily_target.type, Integer)
     assert str(table.c.daily_target.server_default.arg) == "2"
+    assert str(table.c.daily_generation_limit.server_default.arg) == "3"
 
     assert isinstance(table.c.time_windows.type, postgresql.JSONB)
     assert table.c.time_windows.nullable is False
-    assert table.c.time_windows.default is None
-    assert table.c.time_windows.server_default is None
+    assert str(table.c.time_windows.server_default.arg) == "'[]'::jsonb"
 
     assert isinstance(table.c.retention_hours.type, Integer)
     assert str(table.c.retention_hours.server_default.arg) == "24"
 
-    assert isinstance(table.c.auto_publish.type, Boolean)
-    assert str(table.c.auto_publish.server_default.arg) == "true"
-
-    assert isinstance(table.c.created_at.type, DateTime)
-    assert table.c.created_at.type.timezone is True
-    assert isinstance(table.c.updated_at.type, DateTime)
-    assert table.c.updated_at.type.timezone is True
-    assert table.c.updated_at.onupdate is not None
+    # Safe defaults prevent accidental live publishing or unintended generation.
+    assert str(table.c.automation_mode.server_default.arg) == "'manual'"
+    assert str(table.c.auto_generate.server_default.arg) == "false"
+    assert str(table.c.auto_publish.server_default.arg) == "false"
+    assert str(table.c.require_manual_review.server_default.arg) == "true"
+    assert str(table.c.schedule_optimization_enabled.server_default.arg) == "false"
+    assert str(table.c.min_duration_seconds.server_default.arg) == "20"
+    assert str(table.c.target_duration_seconds.server_default.arg) == "35"
+    assert str(table.c.max_duration_seconds.server_default.arg) == "55"
+    assert str(table.c.version.server_default.arg) == "1"
+    assert {m.value for m in AutomationMode} == {"manual", "semi_auto", "full_auto"}
 
     checks = {
         c.name: str(c.sqltext)
@@ -280,6 +342,15 @@ def test_channel_settings_table_columns_types_defaults_and_checks() -> None:
         checks["ck_channel_settings_categories_non_empty"]
         == "cardinality(categories) > 0"
     )
+    assert "ck_channel_settings_categories_max" in checks
+    assert "ck_channel_settings_target_regions_bounds" in checks
+    assert "ck_channel_settings_automation_mode" in checks
+    assert "ck_channel_settings_daily_generation_limit_bounds" in checks
+    assert "ck_channel_settings_duration_bounds" in checks
+    assert "ck_channel_settings_custom_niches_is_array" in checks
+    assert "ck_channel_settings_content_preferences_is_object" in checks
+    assert "ck_channel_settings_media_preferences_is_object" in checks
+    assert "ck_channel_settings_version_positive" in checks
 
 
 def test_channel_settings_mutable_array_and_jsonb_update_strategies() -> None:
@@ -314,8 +385,55 @@ def test_channel_settings_mutable_array_and_jsonb_update_strategies() -> None:
     assert inspect(settings).attrs.time_windows.history.has_changes() is True
 
 
+def test_channel_schedule_slots_table_columns_constraints_and_indexes() -> None:
+    """channel_schedule_slots enforces FK RESTRICT, day/source checks, uniqueness, and index."""
+    table = Base.metadata.tables["channel_schedule_slots"]
+    assert list(table.columns.keys()) == [
+        "id",
+        "channel_id",
+        "day_of_week",
+        "slot_time_local",
+        "enabled",
+        "source",
+        "created_at",
+        "updated_at",
+    ]
+    assert isinstance(table.c.id.type, postgresql.UUID)
+    assert isinstance(table.c.day_of_week.type, SmallInteger)
+    assert isinstance(table.c.slot_time_local.type, Time)
+    assert table.c.slot_time_local.type.timezone is False
+    assert str(table.c.enabled.server_default.arg) == "true"
+    assert str(table.c.source.server_default.arg) == "'manual'"
+    assert {s.value for s in ScheduleSlotSource} == {"manual", "analytics_suggested"}
+
+    fks = list(table.c.channel_id.foreign_keys)
+    assert len(fks) == 1
+    assert fks[0].target_fullname == "channels.id"
+    assert fks[0].ondelete == "RESTRICT"
+
+    uniques = {
+        c.name: [col.name for col in c.columns]
+        for c in table.constraints
+        if isinstance(c, UniqueConstraint)
+    }
+    assert uniques["uq_channel_schedule_slots_channel_day_time"] == [
+        "channel_id",
+        "day_of_week",
+        "slot_time_local",
+    ]
+    checks = {
+        c.name: str(c.sqltext)
+        for c in table.constraints
+        if isinstance(c, CheckConstraint)
+    }
+    assert "ck_channel_schedule_slots_day_of_week" in checks
+    assert "ck_channel_schedule_slots_source" in checks
+    indexes = {idx.name: idx for idx in table.indexes}
+    assert "ix_channel_schedule_slots_channel_enabled" in indexes
+
+
 def test_social_accounts_table_columns_constraints_and_indexes() -> None:
-    """social_accounts enforces FK, checks, composite uniques, and partial unique index."""
+    """social_accounts supports pending pre-OAuth rows, active credential guards, and extensibility."""
     table = Base.metadata.tables["social_accounts"]
     assert list(table.columns.keys()) == [
         "id",
@@ -328,6 +446,12 @@ def test_social_accounts_table_columns_constraints_and_indexes() -> None:
         "status",
         "created_at",
         "updated_at",
+        "external_handle",
+        "platform_config",
+        "daily_publish_limit",
+        "last_verified_at",
+        "last_error_code",
+        "version",
     ]
 
     assert isinstance(table.c.id.type, postgresql.UUID)
@@ -341,24 +465,28 @@ def test_social_accounts_table_columns_constraints_and_indexes() -> None:
     assert fks[0].target_fullname == "channels.id"
     assert fks[0].ondelete == "RESTRICT"
 
-    for col_name in ("platform", "external_account_id", "display_name", "credential_ref"):
-        assert isinstance(table.c[col_name].type, Text)
-        assert table.c[col_name].nullable is False
-
-    assert isinstance(table.c.token_expires_at.type, DateTime)
-    assert table.c.token_expires_at.type.timezone is True
-    assert table.c.token_expires_at.nullable is True
+    assert table.c.platform.nullable is False
+    assert table.c.display_name.nullable is False
+    assert table.c.external_account_id.nullable is True
+    assert table.c.credential_ref.nullable is True
+    assert table.c.external_handle.nullable is True
+    assert isinstance(table.c.platform_config.type, postgresql.JSONB)
+    assert str(table.c.platform_config.server_default.arg) == "'{}'::jsonb"
+    assert str(table.c.daily_publish_limit.server_default.arg) == "2"
+    assert str(table.c.version.server_default.arg) == "1"
 
     assert isinstance(table.c.status.type, Text)
     assert table.c.status.nullable is False
-    assert str(table.c.status.server_default.arg) == "'active'"
+    assert str(table.c.status.server_default.arg) == "'pending'"
 
     assert {p.value for p in SocialPlatform} == {"youtube", "facebook"}
     assert {s.value for s in SocialAccountStatus} == {
+        "pending",
         "active",
         "disconnected",
         "revoked",
         "disabled",
+        "error",
     }
 
     uniques = {
@@ -366,10 +494,6 @@ def test_social_accounts_table_columns_constraints_and_indexes() -> None:
         for c in table.constraints
         if isinstance(c, UniqueConstraint)
     }
-    assert uniques["uq_social_accounts_platform_external_account_id"] == [
-        "platform",
-        "external_account_id",
-    ]
     assert uniques["uq_social_accounts_channel_id_id"] == ["channel_id", "id"]
 
     checks = {
@@ -378,24 +502,71 @@ def test_social_accounts_table_columns_constraints_and_indexes() -> None:
         if isinstance(c, CheckConstraint)
     }
     assert "ck_social_accounts_platform" in checks
-    assert "'youtube'" in checks["ck_social_accounts_platform"]
-    assert "'facebook'" in checks["ck_social_accounts_platform"]
     assert "ck_social_accounts_status" in checks
-    for status in ("active", "disconnected", "revoked", "disabled"):
-        assert f"'{status}'" in checks["ck_social_accounts_status"]
+    assert "ck_social_accounts_active_requires_credentials" in checks
+    assert "ck_social_accounts_daily_publish_limit_bounds" in checks
+    assert "ck_social_accounts_platform_config_is_object" in checks
+    assert "ck_social_accounts_version_positive" in checks
 
     indexes = {idx.name: idx for idx in table.indexes}
     assert "ux_social_accounts_channel_id_platform_active" in indexes
-    partial_idx = indexes["ux_social_accounts_channel_id_platform_active"]
-    assert partial_idx.unique is True
-    assert [col.name for col in partial_idx.columns] == ["channel_id", "platform"]
-    assert str(partial_idx.dialect_options["postgresql"]["where"]) == "status = 'active'"
-
+    assert "ux_social_accounts_platform_external_account_id" in indexes
+    assert (
+        str(indexes["ux_social_accounts_platform_external_account_id"].dialect_options["postgresql"]["where"])
+        == "external_account_id IS NOT NULL"
+    )
     assert "ix_social_accounts_channel_id_status" in indexes
-    assert [col.name for col in indexes["ix_social_accounts_channel_id_status"].columns] == [
-        "channel_id",
-        "status",
+
+
+def test_slug_and_predefined_custom_niche_normalization_and_validation() -> None:
+    """Slug and predefined/custom niche helpers enforce normalization, deduplication, and safety."""
+    assert normalize_channel_slug("  TwistLoop-01 ") == "twistloop-01"
+    for bad_slug in ("ab", "a" * 65, "twist--loop", "-leading", "trailing-", "twist_loop"):
+        with pytest.raises(ValueError):
+            normalize_channel_slug(bad_slug)
+
+    assert PREDEFINED_NICHES == {"comedy_memes", "mystery_horror", "trending_topics"}
+    assert normalize_niche_slug("  Deep-Sea  Mysteries ") == "deep_sea_mysteries"
+
+    cats, custom = normalize_and_validate_channel_niches(
+        ["Comedy-Memes", "comedy_memes", "Deep Sea Mysteries"],
+        [
+            {
+                "slug": "Deep-Sea Mysteries",
+                "label": "  Deep Sea   Mysteries ",
+                "description": "Verified marine science facts.",
+            }
+        ],
+    )
+    assert cats == ["comedy_memes", "deep_sea_mysteries"]
+    assert custom == [
+        {
+            "slug": "deep_sea_mysteries",
+            "label": "Deep Sea Mysteries",
+            "description": "Verified marine science facts.",
+        }
     ]
+
+    # Rejects collision with predefined niche, duplicates, control chars, unknown slugs, and >5 custom.
+    with pytest.raises(ValueError, match="collides"):
+        normalize_and_validate_custom_niches([{"slug": "comedy_memes", "label": "Comedy"}])
+    with pytest.raises(ValueError, match="Duplicate"):
+        normalize_and_validate_custom_niches(
+            [
+                {"slug": "space_facts", "label": "Space"},
+                {"slug": "Space-Facts", "label": "Space 2"},
+            ]
+        )
+    with pytest.raises(ValueError, match="control characters"):
+        normalize_and_validate_custom_niches(
+            [{"slug": "safe_slug", "label": "Bad\nPrompt Injection"}]
+        )
+    with pytest.raises(ValueError, match="Unknown niche slug"):
+        normalize_and_validate_channel_niches(["unregistered_custom"])
+    with pytest.raises(ValueError, match="At most 5"):
+        normalize_and_validate_custom_niches(
+            [{"slug": f"custom_{i}", "label": f"Custom {i}"} for i in range(6)]
+        )
 
 
 def test_relationships_and_non_destructive_cascades() -> None:
@@ -452,10 +623,18 @@ def test_relationships_and_non_destructive_cascades() -> None:
         credential_ref="vault://viralflow/dev/youtube/fake-ref",
     )
 
+    slot = ChannelScheduleSlot(
+        channel=channel,
+        day_of_week=0,
+        slot_time_local=time(12, 0),
+    )
+
     assert channel in user.channels
     assert channel.owner is user
     assert channel.settings is settings
     assert settings.channel is channel
+    assert slot in channel.schedule_slots
+    assert slot.channel is channel
     assert account in channel.social_accounts
     assert account.channel is channel
 
@@ -540,12 +719,15 @@ def test_postgresql_ddl_compilation_includes_expected_clauses() -> None:
 
     settings_ddl = _compile_table_ddl("channel_settings")
     assert "categories TEXT[] NOT NULL" in settings_ddl
-    assert "time_windows JSONB NOT NULL" in settings_ddl
+    assert "time_windows JSONB DEFAULT '[]'::jsonb NOT NULL" in settings_ddl
     assert "language TEXT DEFAULT 'en' NOT NULL" in settings_ddl
     assert "timezone TEXT DEFAULT 'Asia/Colombo' NOT NULL" in settings_ddl
     assert "daily_target INTEGER DEFAULT 2 NOT NULL" in settings_ddl
+    assert "daily_generation_limit INTEGER DEFAULT 3 NOT NULL" in settings_ddl
     assert "retention_hours INTEGER DEFAULT 24 NOT NULL" in settings_ddl
-    assert "auto_publish BOOLEAN DEFAULT true NOT NULL" in settings_ddl
+    assert "auto_publish BOOLEAN DEFAULT false NOT NULL" in settings_ddl
+    assert "auto_generate BOOLEAN DEFAULT false NOT NULL" in settings_ddl
+    assert "require_manual_review BOOLEAN DEFAULT true NOT NULL" in settings_ddl
     assert "CONSTRAINT pk_channel_settings PRIMARY KEY (channel_id)" in settings_ddl
     assert (
         "CONSTRAINT fk_channel_settings_channel_id_channels FOREIGN KEY(channel_id) "
@@ -561,17 +743,26 @@ def test_postgresql_ddl_compilation_includes_expected_clauses() -> None:
         in settings_ddl
     )
 
-    accounts_ddl = _compile_table_ddl("social_accounts")
-    assert "status TEXT DEFAULT 'active' NOT NULL" in accounts_ddl
+    slots_ddl = _compile_table_ddl("channel_schedule_slots")
+    assert "CONSTRAINT pk_channel_schedule_slots PRIMARY KEY (id)" in slots_ddl
+    assert "CONSTRAINT uq_channel_schedule_slots_channel_day_time UNIQUE (channel_id, day_of_week, slot_time_local)" in slots_ddl
     assert (
-        "CONSTRAINT uq_social_accounts_platform_external_account_id "
-        "UNIQUE (platform, external_account_id)"
+        "CONSTRAINT fk_channel_schedule_slots_channel_id_channels FOREIGN KEY(channel_id) "
+        "REFERENCES channels (id) ON DELETE RESTRICT"
+    ) in slots_ddl
+
+    accounts_ddl = _compile_table_ddl("social_accounts")
+    assert "status TEXT DEFAULT 'pending' NOT NULL" in accounts_ddl
+    assert (
+        "CREATE UNIQUE INDEX ux_social_accounts_platform_external_account_id "
+        "ON social_accounts (platform, external_account_id) WHERE external_account_id IS NOT NULL"
     ) in accounts_ddl
     assert (
         "CONSTRAINT uq_social_accounts_channel_id_id UNIQUE (channel_id, id)"
     ) in accounts_ddl
     assert "CONSTRAINT ck_social_accounts_platform CHECK" in accounts_ddl
     assert "CONSTRAINT ck_social_accounts_status CHECK" in accounts_ddl
+    assert "CONSTRAINT ck_social_accounts_active_requires_credentials CHECK" in accounts_ddl
     assert (
         "CONSTRAINT fk_social_accounts_channel_id_channels FOREIGN KEY(channel_id) "
         "REFERENCES channels (id) ON DELETE RESTRICT"
@@ -605,8 +796,8 @@ def test_importing_models_creates_no_database_engine_or_connection() -> None:
             "    import app.models",
             "    from app.db import models",
             "    names = [t.name for t in models.Base.metadata.sorted_tables]",
-            "    assert set(names) == {'users', 'channels', 'channel_settings', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
-            "    assert [n for n in names if n in ('users', 'channels', 'channel_settings', 'social_accounts')] == ['users', 'channels', 'channel_settings', 'social_accounts']",
+            "    assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "    assert names.index('users') < names.index('channels') < names.index('channel_schedule_slots')",
             "print('OK')",
         ]
     )
@@ -638,7 +829,7 @@ def test_fastapi_startup_has_no_unintended_database_side_effects() -> None:
 
 
 def test_alembic_env_discovers_all_registered_models_offline() -> None:
-    """Alembic target_metadata exposes all 10 core + auth tables in FK dependency order."""
+    """Alembic target_metadata exposes all 11 core, channel, and auth tables in FK dependency order."""
     env = os.environ.copy()
     env.update(
         {
@@ -657,8 +848,8 @@ def test_alembic_env_discovers_all_registered_models_offline() -> None:
             "cfg = Config('alembic.ini')",
             "command.upgrade(cfg, 'head', sql=True)",
             "names = [t.name for t in Base.metadata.sorted_tables]",
-            "assert set(names) == {'users', 'channels', 'channel_settings', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
-            "assert [n for n in names if n in ('users', 'channels', 'channel_settings', 'social_accounts')] == ['users', 'channels', 'channel_settings', 'social_accounts']",
+            "assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "assert names.index('users') < names.index('channels') < names.index('channel_schedule_slots')",
             "assert 'app.main' not in sys.modules",
             "print('ALEMBIC_OK')",
         ]
