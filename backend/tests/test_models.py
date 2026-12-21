@@ -241,6 +241,7 @@ def test_channels_table_columns_constraints_and_indexes() -> None:
     assert "ck_channels_display_name_length" in check_constraints
     assert "ck_channels_description_length" in check_constraints
     assert "ck_channels_branding_config_is_object" in check_constraints
+    assert "ck_channels_active_requires_activated_at" in check_constraints
     assert "ck_channels_version_positive" in check_constraints
     for status in ("draft", "active", "paused", "archived"):
         assert f"'{status}'" in check_constraints["ck_channels_status"]

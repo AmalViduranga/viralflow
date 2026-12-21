@@ -729,6 +729,10 @@ EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
             "type": "c",
             "tokens": ("jsonb_typeof(branding_config)", "'object'"),
         },
+        "ck_channels_active_requires_activated_at": {
+            "type": "c",
+            "tokens": ("status", "'active'", "activated_at"),
+        },
         "ck_channels_version_positive": {
             "type": "c",
             "tokens": ("version", ">= 1"),
@@ -1817,7 +1821,7 @@ def verify_head_schema(conn: Connection) -> None:
         expected_columns=EXPECTED_HEAD_COLUMNS,
         expected_column_count=129,
         expected_constraints=EXPECTED_HEAD_CONSTRAINTS,
-        expected_constraint_count=84,
+        expected_constraint_count=85,
         expected_backing_indexes=EXPECTED_HEAD_BACKING_INDEXES,
         expected_explicit_indexes=EXPECTED_HEAD_EXPLICIT_INDEXES,
     )
@@ -2191,6 +2195,18 @@ def verify_channel_legacy_upgrade_and_preflight(
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password_to_redact)
 
         with engine.connect() as conn:
+            ch_legacy = conn.execute(
+                text(
+                    "SELECT status, created_at, activated_at, paused_at, archived_at "
+                    "FROM channels WHERE id = :c"
+                ),
+                {"c": legacy_channel_id},
+            ).one()
+            if ch_legacy[0] != "active" or ch_legacy[2] != ch_legacy[1]:
+                raise VerificationError(
+                    f"Legacy active channel did not backfill activated_at from created_at: {ch_legacy!r}."
+                )
+
             row = conn.execute(
                 text(
                     "SELECT auto_publish, automation_mode, auto_generate, require_manual_review, "
@@ -2278,6 +2294,15 @@ def verify_channel_head_runtime_constraints(engine: Engine) -> None:
                 expected_sqlstate="23514",
                 expected_constraint="ck_channels_slug_format",
                 case_name="invalid channel slug rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO channels (owner_id, slug, display_name, status) "
+                "VALUES (:u, 'active-no-ts', 'Active No TS', 'active')",
+                {"u": user_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_channels_active_requires_activated_at",
+                case_name="active channel without activated_at rejected",
             )
             _expect_pg_error(
                 conn,
@@ -2458,10 +2483,11 @@ def verify_channel_downgrade_safeguard(
     *,
     password_to_redact: str,
 ) -> None:
-    """Verify 7e3c9b4d1a2f downgrade refuses silent data loss when schedule slots exist."""
+    """Verify 7e3c9b4d1a2f downgrade refuses silent loss across schedule, settings, and social data."""
     uid: uuid.UUID | None = None
     cid: uuid.UUID | None = None
     sid: uuid.UUID | None = None
+    aid: uuid.UUID | None = None
     try:
         with engine.begin() as conn:
             uid = conn.execute(
@@ -2485,7 +2511,8 @@ def verify_channel_downgrade_safeguard(
                 {"c": cid},
             ).scalar_one()
 
-        res = subprocess.run(
+        # 1. Blocked by channel_schedule_slots row.
+        res1 = subprocess.run(
             [sys.executable, "-m", "alembic", "downgrade", EXPECTED_AUTH_REVISION],
             cwd=BACKEND_DIR,
             env=dict(alembic_env),
@@ -2493,20 +2520,64 @@ def verify_channel_downgrade_safeguard(
             text=True,
             check=False,
         )
-        combined = _redact(f"{res.stdout}\n{res.stderr}", password_to_redact)
-        if res.returncode == 0:
-            raise VerificationError(
-                "Expected downgrade to refuse silent loss of channel_schedule_slots rows."
+        out1 = _redact(f"{res1.stdout}\n{res1.stderr}", password_to_redact)
+        if res1.returncode == 0 or "channel_schedule_slots" not in out1:
+            raise VerificationError(f"Expected downgrade guard on channel_schedule_slots.\n{out1}")
+
+        # 2. Remove slot; add non-default channel_settings preference -> still blocked!
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM channel_schedule_slots WHERE id = :sid"), {"sid": sid})
+            sid = None
+            conn.execute(
+                text(
+                    "INSERT INTO channel_settings (channel_id, categories, content_preferences) "
+                    "VALUES (:c, ARRAY['comedy_memes']::text[], '{\"tone\": \"humorous\"}'::jsonb)"
+                ),
+                {"c": cid},
             )
-        if "Refusing downgrade" not in combined or "channel_schedule_slots" not in combined:
-            raise VerificationError(
-                f"Downgrade safeguard did not emit expected message.\nOutput:\n{combined}"
-            )
+        res2 = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", EXPECTED_AUTH_REVISION],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out2 = _redact(f"{res2.stdout}\n{res2.stderr}", password_to_redact)
+        if res2.returncode == 0 or "channel_settings" not in out2:
+            raise VerificationError(f"Expected downgrade guard on channel_settings.\n{out2}")
+
+        # 3. Remove settings; add active social_account with Milestone 04 platform_config -> still blocked!
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM channel_settings WHERE channel_id = :cid"), {"cid": cid})
+            aid = conn.execute(
+                text(
+                    "INSERT INTO social_accounts "
+                    "(channel_id, platform, external_account_id, display_name, credential_ref, status, platform_config) "
+                    "VALUES (:c, 'youtube', 'UC_DG_1', 'DG YT', 'vault://ci/dg', 'active', '{\"default_privacy\": \"private\"}'::jsonb) "
+                    "RETURNING id"
+                ),
+                {"c": cid},
+            ).scalar_one()
+        res3 = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", EXPECTED_AUTH_REVISION],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out3 = _redact(f"{res3.stdout}\n{res3.stderr}", password_to_redact)
+        if res3.returncode == 0 or "social_accounts" not in out3:
+            raise VerificationError(f"Expected downgrade guard on social_accounts.\n{out3}")
     finally:
         with engine.begin() as conn:
+            if aid is not None:
+                conn.execute(text("DELETE FROM social_accounts WHERE id = :aid"), {"aid": aid})
             if sid is not None:
                 conn.execute(text("DELETE FROM channel_schedule_slots WHERE id = :sid"), {"sid": sid})
             if cid is not None:
+                conn.execute(text("DELETE FROM channel_settings WHERE channel_id = :cid"), {"cid": cid})
                 conn.execute(text("DELETE FROM channels WHERE id = :cid"), {"cid": cid})
             if uid is not None:
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
@@ -2579,7 +2650,7 @@ def main() -> int:
             verify_head_schema(conn)
         print(
             f"OK: Upgraded {EXPECTED_AUTH_REVISION} -> {EXPECTED_HEAD_REVISION} (populated legacy path) "
-            "and verified 11 tables, 129 columns, 84 constraints, 19 backing + 24 explicit indexes."
+            "and verified 11 tables, 129 columns, 85 constraints, 19 backing + 24 explicit indexes."
         )
 
         # 7. Head runtime constraint checks (auth + channel management).

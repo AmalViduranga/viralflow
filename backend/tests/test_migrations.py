@@ -984,6 +984,8 @@ def test_channel_migration_offline_upgrade_and_downgrade_sql(
     assert "BEGIN;" in upgrade_sql and "COMMIT;" in upgrade_sql
     assert "END $$;;" not in upgrade_sql
     assert "ux_channels_slug_lower" in upgrade_sql
+    assert "SET activated_at = created_at" in upgrade_sql
+    assert "ck_channels_active_requires_activated_at" in upgrade_sql
     assert "ALTER TABLE channel_settings ALTER COLUMN auto_publish SET DEFAULT false;" in upgrade_sql
     assert "UPDATE channel_settings SET daily_generation_limit = daily_target" in upgrade_sql
     assert "CREATE TABLE channel_schedule_slots (" in upgrade_sql
@@ -992,6 +994,11 @@ def test_channel_migration_offline_upgrade_and_downgrade_sql(
     assert "DELETE FROM channel_settings" not in upgrade_sql
 
     assert "Refusing downgrade to 41b22b63caf2" in downgrade_sql
+    assert "content_preferences <> '{}'::jsonb" in downgrade_sql
+    assert "media_preferences <> '{}'::jsonb" in downgrade_sql
+    assert "platform_config <> '{}'::jsonb" in downgrade_sql
+    assert "daily_publish_limit <> 2" in downgrade_sql
+    assert "activated_at IS NOT NULL" in downgrade_sql
     assert "DROP TABLE channel_schedule_slots;" in downgrade_sql
     assert "ALTER TABLE channel_settings ALTER COLUMN auto_publish SET DEFAULT true;" in downgrade_sql
 
@@ -1168,5 +1175,5 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_eleven_tabl
         total_indexes += len(mig_indexes)
 
     assert total_columns == 129
-    assert total_constraints == 84
+    assert total_constraints == 85
     assert total_indexes == 24

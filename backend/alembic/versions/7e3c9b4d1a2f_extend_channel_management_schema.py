@@ -22,19 +22,29 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     """Extend channels, channel_settings, and social_accounts; add channel_schedule_slots.
 
+    Migration classification: non-destructive additive and altering schema migration
+    (adds columns/table/indexes/constraints and alters defaults, nullability, and
+    constraints on ``channel_settings`` and ``social_accounts`` without dropping or
+    overwriting legacy data).
+
     Migration safety & compatibility guarantees:
     - Preflight checks fail closed before modifying schema if legacy rows violate
       case-insensitive slug uniqueness, slug/display_name format, daily_target or
       categories bounds, or active social_accounts credential invariants.
       Existing rows are never silently discarded or deleted.
+    - Existing non-draft channels (``active``, ``paused``, ``archived``) have
+      ``activated_at`` backfilled from ``created_at`` (and ``paused_at`` /
+      ``archived_at`` backfilled from ``updated_at``) so active or previously
+      activated channels can never bypass post-activation slug immutability,
+      enforced at the database level via ``ck_channels_active_requires_activated_at``.
     - Existing ``channel_settings.auto_publish`` values are preserved untouched,
       while the column server default becomes ``false`` for all new rows.
       Existing rows receive ``automation_mode = 'manual'``, ``auto_generate = false``,
       and ``require_manual_review = true`` so legacy ``auto_publish = true`` rows
-      cannot trigger unintended automated publishing.
-    - Existing ``channel_settings.time_windows`` JSONB data is preserved untouched
-      while adding ``server_default = '[]'::jsonb`` for new rows; normalized
-      weekly publishing slots are stored in ``channel_schedule_slots``.
+      cannot independently authorize unintended future publishing.
+    - Existing ``channel_settings.time_windows`` JSONB data is preserved read-only
+      for backward compatibility while ``channel_schedule_slots`` becomes the sole
+      authoritative scheduling source.
     - Existing ``channel_settings`` rows with ``daily_target > 3`` have
       ``daily_generation_limit`` initialized monotonically upward to
       ``daily_target`` before enforcing ``daily_generation_limit >= daily_target``.
@@ -144,6 +154,24 @@ END $$
             nullable=False,
         ),
     )
+    # Backfill lifecycle timestamps on existing non-draft channels so active/previously
+    # activated channels cannot bypass post-activation slug immutability.
+    op.execute(
+        "UPDATE channels "
+        "SET activated_at = created_at "
+        "WHERE status IN ('active', 'paused', 'archived') AND activated_at IS NULL"
+    )
+    op.execute(
+        "UPDATE channels "
+        "SET paused_at = updated_at "
+        "WHERE status = 'paused' AND paused_at IS NULL"
+    )
+    op.execute(
+        "UPDATE channels "
+        "SET archived_at = updated_at "
+        "WHERE status = 'archived' AND archived_at IS NULL"
+    )
+
     op.create_check_constraint(
         op.f("ck_channels_slug_format"),
         "channels",
@@ -163,6 +191,11 @@ END $$
         op.f("ck_channels_branding_config_is_object"),
         "channels",
         "jsonb_typeof(branding_config) = 'object'",
+    )
+    op.create_check_constraint(
+        op.f("ck_channels_active_requires_activated_at"),
+        "channels",
+        "status <> 'active' OR activated_at IS NOT NULL",
     )
     op.create_check_constraint(
         op.f("ck_channels_version_positive"),
@@ -572,20 +605,38 @@ BEGIN
     WHERE status IN ('pending', 'error')
        OR platform NOT IN ('youtube', 'facebook')
        OR external_account_id IS NULL
-       OR credential_ref IS NULL;
+       OR credential_ref IS NULL
+       OR external_handle IS NOT NULL
+       OR platform_config <> '{}'::jsonb
+       OR daily_publish_limit <> 2
+       OR last_verified_at IS NOT NULL
+       OR last_error_code IS NOT NULL
+       OR version > 1;
     IF blocking_count > 0 THEN
         RAISE EXCEPTION
-            'Refusing downgrade to 41b22b63caf2: % social_accounts row(s) rely on Milestone 04 statuses, platforms, or nullable pre-OAuth credentials.',
+            'Refusing downgrade to 41b22b63caf2: % social_accounts row(s) contain Milestone 04 statuses, platforms, credentials, or destination configuration that would be lost.',
             blocking_count
             USING ERRCODE = '22023';
     END IF;
 
     SELECT COUNT(*) INTO blocking_count
     FROM channel_settings
-    WHERE jsonb_array_length(custom_niches) > 0;
+    WHERE jsonb_array_length(custom_niches) > 0
+       OR target_regions <> '{US}'::text[]
+       OR automation_mode <> 'manual'
+       OR auto_generate IS TRUE
+       OR require_manual_review IS FALSE
+       OR daily_generation_limit <> GREATEST(3, daily_target)
+       OR min_duration_seconds <> 20
+       OR target_duration_seconds <> 35
+       OR max_duration_seconds <> 55
+       OR schedule_optimization_enabled IS TRUE
+       OR content_preferences <> '{}'::jsonb
+       OR media_preferences <> '{}'::jsonb
+       OR version > 1;
     IF blocking_count > 0 THEN
         RAISE EXCEPTION
-            'Refusing downgrade to 41b22b63caf2: % channel_settings row(s) contain custom_niches data that would be lost.',
+            'Refusing downgrade to 41b22b63caf2: % channel_settings row(s) contain Milestone 04 audience, niche, automation, duration, or preference data that would be lost.',
             blocking_count
             USING ERRCODE = '22023';
     END IF;
@@ -593,10 +644,14 @@ BEGIN
     SELECT COUNT(*) INTO blocking_count
     FROM channels
     WHERE description IS NOT NULL
-       OR branding_config <> '{}'::jsonb;
+       OR branding_config <> '{}'::jsonb
+       OR activated_at IS NOT NULL
+       OR paused_at IS NOT NULL
+       OR archived_at IS NOT NULL
+       OR version > 1;
     IF blocking_count > 0 THEN
         RAISE EXCEPTION
-            'Refusing downgrade to 41b22b63caf2: % channel row(s) contain description or branding_config data that would be lost.',
+            'Refusing downgrade to 41b22b63caf2: % channel row(s) contain description, branding_config, lifecycle timestamps, or version history that would be lost.',
             blocking_count
             USING ERRCODE = '22023';
     END IF;
@@ -766,6 +821,11 @@ END $$
     op.drop_index(op.f("ux_channels_slug_lower"), table_name="channels")
     op.drop_constraint(
         op.f("ck_channels_version_positive"),
+        "channels",
+        type_="check",
+    )
+    op.drop_constraint(
+        op.f("ck_channels_active_requires_activated_at"),
         "channels",
         type_="check",
     )

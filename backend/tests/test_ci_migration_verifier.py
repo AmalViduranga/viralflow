@@ -344,7 +344,7 @@ def test_verify_head_schema_specs_match_complete_head_table_counts() -> None:
     assert set(EXPECTED_HEAD_APP_TABLES) == set(Base.metadata.tables.keys())
     assert len(EXPECTED_HEAD_APP_TABLES) == 11
     assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 129
-    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 84
+    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 85
     assert len(EXPECTED_HEAD_BACKING_INDEXES) == 19
     assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 24
 

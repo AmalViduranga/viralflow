@@ -118,9 +118,9 @@ Automated publishing in future workers is permitted **only when ALL five gates a
 
 ## 5. Database Architecture & Migration Plan (`D`)
 
-### Reuse First, Extend Additively (`VF-028`)
+### Reuse First, Extend Non-Destructively (`VF-028`)
 
-No existing table is dropped or replaced. Revision `c6706b1eb6ae` and `41b22b63caf2` remain untouched; `VF-028` adds one reversible additive Alembic migration:
+No existing table is dropped or replaced. Revisions `c6706b1eb6ae` and `41b22b63caf2` remain untouched; `VF-028` adds one reversible **non-destructive additive and altering** Alembic migration (`7e3c9b4d1a2f`, adding new columns/table/indexes/constraints and safely altering defaults, nullability, and constraints on `channel_settings` and `social_accounts` with explicit preflight and downgrade guards):
 
 #### 1. Additive Extensions to `channels`
 | Column / Constraint | Type / Definition | Justification |
@@ -148,10 +148,11 @@ No existing table is dropped or replaced. Revision `c6706b1eb6ae` and `41b22b63c
 | `media_preferences` | `JSONB NOT NULL DEFAULT '{}'::jsonb` | Flexible, schema-validated TTS, music, subtitle, and visual preferences. |
 | `version` | `INTEGER NOT NULL DEFAULT 1` (`CHECK version >= 1`) | Optimistic concurrency for independent settings updates. |
 
-#### 3. New Normalized Table: `channel_schedule_slots`
+#### 3. New Normalized Table: `channel_schedule_slots` (Authoritative Scheduling Source)
 Why a dedicated table instead of burying slots only in `channel_settings.time_windows` JSONB?
+- **`channel_schedule_slots` is the sole authoritative scheduling source** for Milestone 04+ APIs and future scheduling/publishing workers.
 - Enables PostgreSQL uniqueness constraints (`(channel_id, day_of_week, slot_time_local)`), clean per-slot `enabled` flags, deterministic ordering (`ORDER BY day_of_week, slot_time_local`), and future indexed worker scheduling queries (`WHERE enabled = true`) without scanning/rewriting nested JSON blobs.
-- Existing `channel_settings.time_windows` remains non-breaking (`DEFAULT '[]'::jsonb`) for backward compatibility with `c6706b1eb6ae` until future cleanup.
+- Existing `channel_settings.time_windows` is retained strictly as a **read-only legacy compatibility column** (`DEFAULT '[]'::jsonb`) so historical `c6706b1eb6ae` rows are never silently discarded; it is never dual-written or consulted by Milestone 04+ schedulers.
 
 | Column | Type | Constraints |
 | --- | --- | --- |
@@ -179,7 +180,7 @@ Indexes & constraints:
 
 - **Concurrency & Transactions:** Channel creation writes `channels` + `channel_settings` + `audit_logs` in one atomic transaction. Lifecycle transitions, settings updates, and full schedule replacements lock the target `channels` row (`SELECT ... FROM channels WHERE id = :id AND owner_id = :owner_id FOR UPDATE`), verify optimistic `version` (returning `409 version_conflict` on stale clients), apply mutations, increment `version`, and write `audit_logs` atomically before commit.
 - **UTC Storage & DST-Safe Scheduling:** All timestamps (`created_at`, `updated_at`, `paused_at`, `archived_at`, `last_verified_at`) are stored in UTC (`TIMESTAMPTZ`). Weekly schedule slots store wall-clock `slot_time_local` (`TIME`) paired with `channel_settings.timezone` (IANA). When previewing or materializing upcoming UTC timestamps via Python `zoneinfo.ZoneInfo`, non-existent spring-forward local times shift forward to the next valid instant (`fold=0`) and ambiguous fall-back times resolve deterministically to the first occurrence (`fold=0`).
-- **Migration & Recovery Safety:** Strictly additive migration in `VF-028` (no destructive column drops or table truncations), verified on disposable PostgreSQL 17 CI (`upgrade` → constraint checks → `downgrade` → `upgrade`) before any Neon development migration with a Neon recovery branch.
+- **Migration & Recovery Safety:** Non-destructive additive and altering migration (`7e3c9b4d1a2f`) in `VF-028` (zero column/table drops on upgrade, preflight validation before DDL, monotonic `daily_generation_limit` and `activated_at`/`paused_at`/`archived_at` legacy backfills, and fail-closed downgrade guards covering all newly introduced Milestone 04 columns), verified on disposable PostgreSQL 17 CI (`upgrade` → populated legacy path → constraint checks → downgrade safeguards → clean `downgrade` → `upgrade` → `alembic check`) before any Neon development migration with a Neon recovery branch.
 - **ARM64 / 2 GiB RAM Efficiency:** Bounded page sizes (`default 20`, `max 50`), indexed owner-scoped queries, zero N+1 queries (using explicit `selectinload` or lightweight aggregate counts), and zero background keep-alive polling.
 
 ---

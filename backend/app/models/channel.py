@@ -194,6 +194,10 @@ class Channel(Base):
             name="branding_config_is_object",
         ),
         CheckConstraint(
+            "status <> 'active' OR activated_at IS NOT NULL",
+            name="active_requires_activated_at",
+        ),
+        CheckConstraint(
             "version >= 1",
             name="version_positive",
         ),
