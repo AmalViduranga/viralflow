@@ -495,14 +495,14 @@ def test_settings_validation_protected_fields_ownership_and_security(
                 "excluded_topics": ["crypto"],
             },
         },
-        # Protected / VF-031 / provider-specific / credential fields rejected via extra=forbid:
+        # Incompatible automation/quota values and protected/provider-specific/credential fields:
         {"version": 1, "auto_publish": True},
-        {"version": 1, "automation_mode": "full_auto"},
         {"version": 1, "auto_generate": True},
-        {"version": 1, "require_manual_review": False},
-        {"version": 1, "daily_target": 5},
-        {"version": 1, "daily_generation_limit": 8},
-        {"version": 1, "schedule_optimization_enabled": True},
+        {"version": 1, "daily_target": 5},  # > existing daily_generation_limit (3)
+        {"version": 1, "retention_hours": 12},
+        {"version": 1, "time_windows": []},
+        {"version": 1, "status": "active"},
+        {"version": 1, "owner_id": str(uuid.uuid4())},
         {"version": 1, "channel_id": ch_id},
         {
             "version": 1,

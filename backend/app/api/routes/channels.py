@@ -1,6 +1,6 @@
-"""Versioned HTTP channel CRUD, lifecycle & settings endpoints (/api/v1/channels).
+"""Versioned HTTP channel CRUD, lifecycle, settings & schedule endpoints (/api/v1/channels).
 
-Implements VF-029 & VF-030 matching ``docs/api/channels-api.md``:
+Implements VF-029, VF-030 & VF-031 matching ``docs/api/channels-api.md``:
 - ``GET   /api/v1/channels/metadata/niches``
 - ``POST  /api/v1/channels``
 - ``GET   /api/v1/channels``
@@ -13,6 +13,8 @@ Implements VF-029 & VF-030 matching ``docs/api/channels-api.md``:
 - ``POST  /api/v1/channels/{channel_id}/reactivate``
 - ``GET   /api/v1/channels/{channel_id}/settings``
 - ``PATCH /api/v1/channels/{channel_id}/settings``
+- ``GET   /api/v1/channels/{channel_id}/schedule``
+- ``PUT   /api/v1/channels/{channel_id}/schedule``
 
 Security & consistency controls:
 - Reuses existing MFA session authentication, Origin/Sec-Fetch-Site validation,
@@ -30,7 +32,7 @@ Security & consistency controls:
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, NoReturn
 import uuid
 
@@ -64,17 +66,20 @@ from app.channels.schemas import (
     ChannelDetailResponse,
     ChannelLifecycleActionRequest,
     ChannelListResponse,
+    ChannelScheduleResponse,
     ChannelSettingsResponse,
     ChannelStatusCountsResponse,
     CreateChannelRequest,
     NicheCatalogResponse,
     PaginationMetaResponse,
+    ReplaceChannelScheduleRequest,
     UpdateChannelRequest,
     UpdateChannelSettingsRequest,
     build_niche_catalog_response,
     parse_status_filter,
     serialize_channel_detail,
     serialize_channel_list_item,
+    serialize_channel_schedule_response,
     serialize_channel_settings_response,
 )
 from app.channels.service import (
@@ -83,8 +88,10 @@ from app.channels.service import (
     MAX_LIST_LIMIT,
     create_channel,
     get_channel_detail,
+    get_channel_schedule,
     get_channel_settings,
     list_channels,
+    replace_channel_schedule,
     transition_channel_lifecycle,
     update_channel,
     update_channel_settings,
@@ -549,7 +556,7 @@ def get_channel_settings_endpoint(
 ) -> ChannelSettingsResponse:
     """Retrieve owner-scoped content, audience, media, and automation settings."""
     try:
-        settings = get_channel_settings(
+        state = get_channel_settings(
             db,
             owner_id=ctx.user_id,
             channel_id=ctx.channel_id,
@@ -558,7 +565,12 @@ def get_channel_settings_endpoint(
         _raise_for_channel_error(exc)
 
     _apply_no_store_headers(response)
-    return serialize_channel_settings_response(settings)
+    return serialize_channel_settings_response(
+        state.settings,
+        channel=state.channel,
+        slots=state.slots,
+        social_accounts=state.social_accounts,
+    )
 
 
 @router.patch(
@@ -580,10 +592,10 @@ def update_channel_settings_endpoint(
     ],
     clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
 ) -> ChannelSettingsResponse:
-    """Update owner-scoped content, audience, duration, and media preferences (VF-030)."""
+    """Update owner-scoped content, audience, duration, media, and automation settings (VF-030 & VF-031)."""
     now = clock()
     try:
-        settings = update_channel_settings(
+        state = update_channel_settings(
             db,
             owner_id=ctx.user_id,
             channel_id=ctx.channel_id,
@@ -594,7 +606,92 @@ def update_channel_settings_endpoint(
         db.rollback()
         _raise_for_channel_error(exc)
 
-    dto = serialize_channel_settings_response(settings)
+    dto = serialize_channel_settings_response(
+        state.settings,
+        channel=state.channel,
+        slots=state.slots,
+        social_accounts=state.social_accounts,
+    )
+    _refresh_idle_and_commit(
+        request, db, session_service, cookie_config, mfa_guard, now
+    )
+    _apply_no_store_headers(response)
+    return dto
+
+
+@router.get(
+    "/{channel_id}/schedule",
+    response_model=ChannelScheduleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_channel_schedule_endpoint(
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> ChannelScheduleResponse:
+    """Retrieve owner-scoped weekly publishing slots, quota caps, and UTC preview (VF-031)."""
+    try:
+        state = get_channel_schedule(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+        )
+    except ChannelError as exc:
+        _raise_for_channel_error(exc)
+
+    preview_now = clock() or datetime.now(UTC)
+    _apply_no_store_headers(response)
+    return serialize_channel_schedule_response(
+        channel=state.channel,
+        settings=state.settings,
+        slots=state.slots,
+        social_accounts=state.social_accounts,
+        now=preview_now,
+    )
+
+
+@router.put(
+    "/{channel_id}/schedule",
+    response_model=ChannelScheduleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def replace_channel_schedule_endpoint(
+    payload: ReplaceChannelScheduleRequest,
+    request: Request,
+    response: Response,
+    ctx: Annotated[AuthorizedChannelContext, Depends(require_owned_channel_mutation)],
+    db: Annotated[Session, Depends(get_auth_db)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    cookie_config: Annotated[AuthCookieConfig, Depends(get_cookie_config)],
+    mfa_guard: Annotated[
+        Callable[[Session, ValidatedSession], None],
+        Depends(get_mfa_session_guard),
+    ],
+    clock: Annotated[Callable[[], datetime | None], Depends(get_auth_clock)],
+) -> ChannelScheduleResponse:
+    """Atomically replace weekly channel_schedule_slots under optimistic settings lock (VF-031)."""
+    now = clock()
+    try:
+        state = replace_channel_schedule(
+            db,
+            owner_id=ctx.user_id,
+            channel_id=ctx.channel_id,
+            payload=payload,
+            now=now,
+        )
+    except ChannelError as exc:
+        db.rollback()
+        _raise_for_channel_error(exc)
+
+    preview_now = now or datetime.now(UTC)
+    dto = serialize_channel_schedule_response(
+        channel=state.channel,
+        settings=state.settings,
+        slots=state.slots,
+        social_accounts=state.social_accounts,
+        now=preview_now,
+    )
     _refresh_idle_and_commit(
         request, db, session_service, cookie_config, mfa_guard, now
     )

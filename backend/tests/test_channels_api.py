@@ -181,6 +181,21 @@ def _create_sqlite_factory() -> tuple[sessionmaker[Session], object]:
         )
         conn.exec_driver_sql(
             """
+            CREATE TABLE channel_schedule_slots (
+                id CHAR(36) PRIMARY KEY,
+                channel_id CHAR(36) NOT NULL REFERENCES channels(id) ON DELETE RESTRICT,
+                day_of_week SMALLINT NOT NULL,
+                slot_time_local TIME NOT NULL,
+                enabled BOOLEAN NOT NULL DEFAULT 1,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL,
+                UNIQUE (channel_id, day_of_week, slot_time_local)
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
             CREATE TABLE social_accounts (
                 id CHAR(36) PRIMARY KEY,
                 channel_id CHAR(36) NOT NULL REFERENCES channels(id) ON DELETE RESTRICT,

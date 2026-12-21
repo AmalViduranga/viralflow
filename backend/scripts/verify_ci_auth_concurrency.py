@@ -73,11 +73,14 @@ from app.channels.schemas import (
     ChannelLifecycleActionRequest,
     ContentPreferencesInput,
     CreateChannelRequest,
+    ReplaceChannelScheduleRequest,
+    ScheduleSlotInput,
     UpdateChannelRequest,
     UpdateChannelSettingsRequest,
 )
 from app.channels.service import (
     create_channel,
+    replace_channel_schedule,
     transition_channel_lifecycle,
     update_channel,
     update_channel_settings,
@@ -1783,6 +1786,182 @@ def scenario_concurrent_channel_settings_and_archive_races(
             check_db.rollback()
 
 
+def scenario_concurrent_schedule_automation_and_archive_races(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 schedule-vs-automation version conflicts and archive-vs-full_auto lock safety."""
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    with factory() as db:
+        ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Schedule Race Channel",
+                slug="schedule-race-channel",
+            ),
+            now=now,
+        )
+        ch_id = ch.id
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=ch_id,
+            action="activate",
+            payload=ChannelLifecycleActionRequest(version=1),
+            now=now + timedelta(seconds=5),
+        )
+        db.commit()
+
+    # 1. Race PUT /schedule vs PATCH /settings (automation) sharing settings.version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_schedule() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                replace_channel_schedule(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=ReplaceChannelScheduleRequest(
+                        version=1,
+                        slots=[
+                            ScheduleSlotInput(
+                                day_of_week=0, slot_time_local="12:00", enabled=True
+                            ),
+                            ScheduleSlotInput(
+                                day_of_week=2, slot_time_local="18:30", enabled=True
+                            ),
+                        ],
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "schedule_won"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    def _race_automation() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=1,
+                        automation_mode="semi_auto",
+                        auto_generate=True,
+                        auto_publish=False,
+                        require_manual_review=True,
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "automation_won"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fs = pool.submit(_race_schedule)
+        fa = pool.submit(_race_automation)
+        outcomes = [
+            fs.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fa.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes.count("version_conflict") == 1
+        and len([o for o in outcomes if o in {"schedule_won", "automation_won"}]) == 1,
+        f"Expected 1 winner and 1 version_conflict between schedule & automation, got {outcomes!r}.",
+    )
+
+    # 2. Race archive vs full_auto auto_publish=True update; archive must ALWAYS leave automation disabled.
+    barrier_arch = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            transition_channel_lifecycle(
+                db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                action="archive",
+                payload=ChannelLifecycleActionRequest(version=2),
+                now=now + timedelta(seconds=20),
+            )
+            db.commit()
+            return "archived"
+
+    def _race_enable_full_auto() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=2,
+                        automation_mode="full_auto",
+                        auto_generate=True,
+                        auto_publish=True,
+                        require_manual_review=False,
+                    ),
+                    now=now + timedelta(seconds=20),
+                )
+                db.commit()
+                return "full_auto_before_archive"
+            except ChannelArchivedError:
+                db.rollback()
+                return "blocked_archived"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_arch = pool.submit(_race_archive)
+        f_auto = pool.submit(_race_enable_full_auto)
+        arch_outcome = f_arch.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        auto_outcome = f_auto.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(
+        arch_outcome == "archived"
+        and auto_outcome in {"full_auto_before_archive", "blocked_archived"},
+        f"Unexpected archive-vs-full_auto race outcome: {arch_outcome!r}, {auto_outcome!r}.",
+    )
+
+    with factory() as check_db:
+        ch_final = check_db.get(Channel, ch_id)
+        cs_final = check_db.get(ChannelSettings, ch_id)
+        _assert(
+            ch_final is not None
+            and ch_final.status == ChannelStatus.ARCHIVED.value
+            and cs_final is not None
+            and cs_final.automation_mode == AutomationMode.MANUAL.value
+            and cs_final.auto_generate is False
+            and cs_final.auto_publish is False
+            and cs_final.require_manual_review is True,
+            "Archived channel must NEVER remain auto_publish=True or auto_generate=True after race.",
+        )
+
+        # Post-archive schedule replacement must ALWAYS fail ChannelArchivedError.
+        try:
+            replace_channel_schedule(
+                check_db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                payload=ReplaceChannelScheduleRequest(version=cs_final.version, slots=[]),
+                now=now + timedelta(seconds=30),
+            )
+            raise AssertionError("Archived channel schedule replacement must fail.")
+        except ChannelArchivedError:
+            check_db.rollback()
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     ("schema_and_migration_consistency", scenario_schema_and_migration_consistency),
     (
@@ -1836,6 +2015,10 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "concurrent_channel_settings_and_archive_races",
         scenario_concurrent_channel_settings_and_archive_races,
+    ),
+    (
+        "concurrent_schedule_automation_and_archive_races",
+        scenario_concurrent_schedule_automation_and_archive_races,
     ),
 )
 

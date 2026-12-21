@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
 import json
 import math
 import re
@@ -13,7 +14,9 @@ import zoneinfo
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.models.channel import Channel, ChannelStatus, normalize_channel_slug
+from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
 from app.models.channel_settings import (
+    AutomationMode,
     ChannelSettings,
     MAX_CHANNEL_NICHES,
     MAX_CUSTOM_NICHES,
@@ -26,18 +29,72 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 _ISO_REGION_RE = re.compile(r"^[A-Z]{2}$")
+_LOCAL_TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _VALID_TIMEZONES: frozenset[str] = frozenset(zoneinfo.available_timezones())
 
 DEFAULT_INITIAL_CATEGORIES: tuple[str, ...] = ("comedy_memes",)
 
-SHORTS_MIN_DURATION_SECONDS = 15
-SHORTS_MAX_DURATION_SECONDS = 60
+
+@dataclass(frozen=True, slots=True)
+class VideoDurationPolicy:
+    """Centralized, extensible video duration policy bounded within database limits."""
+
+    min_seconds: int
+    max_seconds: int
+    db_min_seconds: int = 5
+    db_max_seconds: int = 600
+
+    def validate_bounds(
+        self,
+        min_duration: int,
+        target_duration: int,
+        max_duration: int,
+    ) -> None:
+        if not (
+            self.min_seconds
+            <= min_duration
+            <= target_duration
+            <= max_duration
+            <= self.max_seconds
+        ):
+            raise ValueError(
+                f"Duration bounds must satisfy {self.min_seconds} <= "
+                f"min_duration_seconds <= target_duration_seconds <= "
+                f"max_duration_seconds <= {self.max_seconds}."
+            )
+
+
+DEFAULT_SHORTS_DURATION_POLICY = VideoDurationPolicy(
+    min_seconds=15,
+    max_seconds=60,
+    db_min_seconds=5,
+    db_max_seconds=600,
+)
+SHORTS_MIN_DURATION_SECONDS = DEFAULT_SHORTS_DURATION_POLICY.min_seconds
+SHORTS_MAX_DURATION_SECONDS = DEFAULT_SHORTS_DURATION_POLICY.max_seconds
+
+DAILY_TARGET_MIN = 1
+DAILY_TARGET_MAX = 10
+DAILY_GENERATION_LIMIT_MAX = 15
+MAX_SLOTS_PER_DAY = 10
+MAX_TOTAL_SLOTS = 70
+MAX_SCHEDULE_PREVIEW_INSTANTS = 7
+QUOTA_TIMEZONE_BOUNDARY = "channel_local_day"
+
 MAX_TOPIC_PREFERENCES = 20
 MAX_EXCLUDED_TOPICS = 30
 TOPIC_ITEM_MIN_LENGTH = 2
 TOPIC_ITEM_MAX_LENGTH = 60
 CTA_TEMPLATE_MAX_LENGTH = 140
 MAX_PREFERENCES_JSON_BYTES = 4096
+
+AutomationModeLiteral = Literal["manual", "semi_auto", "full_auto"]
+DstAdjustmentLiteral = Literal[
+    "none",
+    "spring_forward_shifted",
+    "fall_back_first_occurrence",
+]
+ScheduleSlotSourceLiteral = Literal["manual", "analytics_suggested"]
 
 ContentStyle = Literal[
     "fast_paced",
@@ -110,6 +167,81 @@ def _reject_bool_int(value: Any, *, field_name: str) -> Any:
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be an integer, not a boolean.")
     return value
+
+
+def _reject_non_bool(value: Any, *, field_name: str) -> Any:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a boolean.")
+    return value
+
+
+def validate_automation_combination(
+    *,
+    automation_mode: str,
+    auto_generate: bool,
+    auto_publish: bool,
+    require_manual_review: bool,
+) -> None:
+    """Validate channel automation mode and safety flag combinations (VF-031)."""
+    if automation_mode == AutomationMode.MANUAL.value:
+        if auto_generate or auto_publish:
+            raise ValueError(
+                "Manual automation_mode cannot enable auto_generate or auto_publish."
+            )
+    elif automation_mode == AutomationMode.SEMI_AUTO.value:
+        if auto_publish:
+            raise ValueError(
+                "semi_auto automation_mode cannot enable auto_publish; use full_auto for automated publishing."
+            )
+        if not require_manual_review:
+            raise ValueError(
+                "semi_auto automation_mode requires require_manual_review=true."
+            )
+    elif automation_mode == AutomationMode.FULL_AUTO.value:
+        if auto_publish and not auto_generate:
+            raise ValueError(
+                "auto_publish cannot be enabled when auto_generate is false."
+            )
+        if auto_publish and require_manual_review:
+            raise ValueError(
+                "auto_publish cannot be enabled while require_manual_review is true."
+            )
+    else:
+        raise ValueError("Unsupported automation_mode.")
+
+
+def validate_daily_quotas(
+    *,
+    daily_target: int,
+    daily_generation_limit: int,
+) -> None:
+    """Validate independent channel-local daily generation targets and caps."""
+    if not (DAILY_TARGET_MIN <= daily_target <= DAILY_TARGET_MAX):
+        raise ValueError(
+            f"daily_target must be between {DAILY_TARGET_MIN} and {DAILY_TARGET_MAX}."
+        )
+    if not (daily_target <= daily_generation_limit <= DAILY_GENERATION_LIMIT_MAX):
+        raise ValueError(
+            f"daily_generation_limit must be between daily_target ({daily_target}) "
+            f"and {DAILY_GENERATION_LIMIT_MAX}."
+        )
+
+
+def parse_local_time_hhmm(raw: str) -> time:
+    """Validate and parse strict 24-hour ``HH:MM`` local wall-clock time."""
+    if not isinstance(raw, str) or _CONTROL_CHAR_RE.search(raw):
+        raise ValueError("slot_time_local must be a valid HH:MM string.")
+    match = _LOCAL_TIME_HHMM_RE.fullmatch(raw)
+    if match is None:
+        raise ValueError(
+            "slot_time_local must use strict 24-hour HH:MM format (00:00–23:59)."
+        )
+    return time(hour=int(match.group(1)), minute=int(match.group(2)))
+
+
+def format_local_time_hhmm(value: time) -> str:
+    """Format a ``datetime.time`` value to strict ``HH:MM``."""
+    return f"{value.hour:02d}:{value.minute:02d}"
 
 
 def _reject_bool_float(value: Any, *, field_name: str) -> Any:
@@ -598,11 +730,12 @@ def merge_media_preferences(
 
 
 class UpdateChannelSettingsRequest(BaseModel):
-    """Strict partial-update payload for ``PATCH /api/v1/channels/{channel_id}/settings`` (VF-030).
+    """Strict partial-update payload for ``PATCH /api/v1/channels/{channel_id}/settings`` (VF-030 & VF-031).
 
-    Accepts audience, content niche/editorial preferences, duration bounds, and
-    provider-independent media preferences only. Rejects unknown, protected,
-    provider-specific, and VF-031 scheduling/automation fields via ``extra="forbid"``.
+    Accepts audience, content niche/editorial preferences, duration bounds,
+    provider-independent media preferences, and VF-031 automation & generation
+    quota controls. Rejects unknown, protected, and provider-specific fields
+    via ``extra="forbid"``.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -628,12 +761,25 @@ class UpdateChannelSettingsRequest(BaseModel):
     )
     content_preferences: ContentPreferencesInput | None = None
     media_preferences: MediaPreferencesInput | None = None
+    automation_mode: AutomationModeLiteral | None = None
+    auto_generate: bool | None = None
+    auto_publish: bool | None = None
+    require_manual_review: bool | None = None
+    daily_target: int | None = Field(
+        default=None, ge=DAILY_TARGET_MIN, le=DAILY_TARGET_MAX
+    )
+    daily_generation_limit: int | None = Field(
+        default=None, ge=DAILY_TARGET_MIN, le=DAILY_GENERATION_LIMIT_MAX
+    )
+    schedule_optimization_enabled: bool | None = None
 
     @field_validator(
         "version",
         "min_duration_seconds",
         "target_duration_seconds",
         "max_duration_seconds",
+        "daily_target",
+        "daily_generation_limit",
         mode="before",
     )
     @classmethod
@@ -641,6 +787,19 @@ class UpdateChannelSettingsRequest(BaseModel):
         if value is None:
             return None
         return _reject_bool_int(value, field_name=str(info.field_name))
+
+    @field_validator(
+        "auto_generate",
+        "auto_publish",
+        "require_manual_review",
+        "schedule_optimization_enabled",
+        mode="before",
+    )
+    @classmethod
+    def _check_strict_bool(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, field_name=str(info.field_name))
 
     @field_validator("language")
     @classmethod
@@ -680,6 +839,13 @@ class UpdateChannelSettingsRequest(BaseModel):
             "max_duration_seconds",
             "content_preferences",
             "media_preferences",
+            "automation_mode",
+            "auto_generate",
+            "auto_publish",
+            "require_manual_review",
+            "daily_target",
+            "daily_generation_limit",
+            "schedule_optimization_enabled",
         ):
             if non_nullable in self.model_fields_set and getattr(self, non_nullable) is None:
                 raise ValueError(f"{non_nullable} cannot be null.")
@@ -709,6 +875,28 @@ class UpdateChannelSettingsRequest(BaseModel):
                 "min_duration_seconds must be less than or equal to max_duration_seconds."
             )
 
+        if (
+            self.daily_target is not None
+            and self.daily_generation_limit is not None
+            and self.daily_target > self.daily_generation_limit
+        ):
+            raise ValueError(
+                "daily_target must be less than or equal to daily_generation_limit."
+            )
+
+        if (
+            self.automation_mode is not None
+            and self.auto_generate is not None
+            and self.auto_publish is not None
+            and self.require_manual_review is not None
+        ):
+            validate_automation_combination(
+                automation_mode=self.automation_mode,
+                auto_generate=self.auto_generate,
+                auto_publish=self.auto_publish,
+                require_manual_review=self.require_manual_review,
+            )
+
         if self.categories is not None and self.custom_niches is not None:
             norm_cats, norm_custom = normalize_and_validate_channel_niches(
                 self.categories,
@@ -717,6 +905,67 @@ class UpdateChannelSettingsRequest(BaseModel):
             self.categories = norm_cats
             self.custom_niches = [CustomNicheInput(**item) for item in norm_custom]
 
+        return self
+
+
+class ScheduleSlotInput(BaseModel):
+    """Single manual weekly publishing slot input for ``PUT /schedule``.
+
+    ``source`` is intentionally excluded (rejected by ``extra="forbid"``) so
+    clients can never impersonate future ``analytics_suggested`` recommendations.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    day_of_week: int = Field(ge=0, le=6)
+    slot_time_local: str = Field(min_length=5, max_length=5)
+    enabled: bool = True
+
+    @field_validator("day_of_week", mode="before")
+    @classmethod
+    def _check_day_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="day_of_week")
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_bool(cls, value: Any) -> Any:
+        return _reject_non_bool(value, field_name="enabled")
+
+    @field_validator("slot_time_local")
+    @classmethod
+    def _validate_slot_time(cls, value: str) -> str:
+        parsed = parse_local_time_hhmm(value)
+        return format_local_time_hhmm(parsed)
+
+
+class ReplaceChannelScheduleRequest(BaseModel):
+    """Atomic replacement payload for ``PUT /api/v1/channels/{channel_id}/schedule``."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    version: int = Field(ge=1)
+    slots: list[ScheduleSlotInput] = Field(max_length=MAX_TOTAL_SLOTS)
+    schedule_optimization_enabled: bool | None = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _check_version_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="version")
+
+    @field_validator("schedule_optimization_enabled", mode="before")
+    @classmethod
+    def _check_opt_bool(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, field_name="schedule_optimization_enabled")
+
+    @model_validator(mode="after")
+    def _validate_schedule_request(self) -> ReplaceChannelScheduleRequest:
+        if (
+            "schedule_optimization_enabled" in self.model_fields_set
+            and self.schedule_optimization_enabled is None
+        ):
+            raise ValueError("schedule_optimization_enabled cannot be null.")
         return self
 
 
@@ -773,10 +1022,64 @@ class ChannelSettingsSummaryResponse(BaseModel):
     updated_at: datetime
 
 
+class ExecutionReadinessResponse(BaseModel):
+    """Truthful 5-gate execution readiness summary separating preferences from runtime state."""
+
+    channel_active: bool
+    automation_configured: bool
+    auto_publish_configured: bool
+    active_schedule_slots: int
+    connected_destinations: int
+    worker_pipeline_operational: bool = False
+    can_auto_generate_now: bool = False
+    can_auto_publish_now: bool = False
+    blocking_reasons: list[str]
+
+
 class ChannelSettingsResponse(ChannelSettingsSummaryResponse):
     """Response payload for ``GET`` and ``PATCH /api/v1/channels/{channel_id}/settings``."""
 
     channel_id: uuid.UUID
+    execution_readiness: ExecutionReadinessResponse
+
+
+class ScheduleSlotResponse(BaseModel):
+    """Serialized weekly channel schedule slot."""
+
+    id: uuid.UUID
+    day_of_week: int
+    slot_time_local: str
+    enabled: bool
+    source: ScheduleSlotSourceLiteral
+    created_at: datetime
+    updated_at: datetime
+
+
+class ScheduledSlotPreviewResponse(BaseModel):
+    """Deterministic UTC projection of an upcoming enabled schedule slot."""
+
+    day_of_week: int
+    slot_time_local: str
+    scheduled_utc: datetime
+    local_resolved_iso: str
+    dst_adjustment: DstAdjustmentLiteral
+
+
+class ChannelScheduleResponse(BaseModel):
+    """Response payload for ``GET`` and ``PUT /api/v1/channels/{channel_id}/schedule``."""
+
+    channel_id: uuid.UUID
+    timezone: str
+    daily_target: int
+    daily_generation_limit: int
+    quota_timezone_boundary: str = QUOTA_TIMEZONE_BOUNDARY
+    schedule_optimization_enabled: bool
+    version: int
+    slots: list[ScheduleSlotResponse]
+    next_scheduled_utc: list[datetime]
+    next_scheduled_previews: list[ScheduledSlotPreviewResponse]
+    execution_readiness: ExecutionReadinessResponse
+    updated_at: datetime
 
 
 class NicheMetadataItemResponse(BaseModel):
@@ -920,14 +1223,261 @@ def serialize_channel_settings(
     )
 
 
+def evaluate_execution_readiness(
+    *,
+    channel: Channel,
+    settings: ChannelSettings,
+    slots: list[ChannelScheduleSlot],
+    social_accounts: list[SocialAccount],
+) -> ExecutionReadinessResponse:
+    """Evaluate the 5-gate publishing safety invariant honestly without claiming live workers."""
+    channel_active = channel.status == ChannelStatus.ACTIVE.value
+    automation_configured = bool(settings.auto_generate)
+    auto_publish_configured = bool(
+        settings.automation_mode == AutomationMode.FULL_AUTO.value
+        and settings.auto_publish
+        and not settings.require_manual_review
+    )
+    active_schedule_slots = sum(1 for s in slots if s.enabled)
+    connected_destinations = sum(
+        1
+        for a in social_accounts
+        if a.status == SocialAccountStatus.ACTIVE.value and bool(a.credential_ref)
+    )
+    auto_publish_destinations = sum(
+        1
+        for a in social_accounts
+        if a.status == SocialAccountStatus.ACTIVE.value
+        and bool(a.credential_ref)
+        and isinstance(a.platform_config, dict)
+        and bool(a.platform_config.get("auto_publish", False))
+    )
+
+    blocking_reasons: list[str] = []
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        blocking_reasons.append("channel_archived")
+    elif not channel_active:
+        blocking_reasons.append("channel_not_active")
+    if not automation_configured:
+        blocking_reasons.append("auto_generate_disabled")
+    if not auto_publish_configured:
+        blocking_reasons.append("auto_publish_disabled_or_manual_review_required")
+    if active_schedule_slots == 0:
+        blocking_reasons.append("no_enabled_schedule_slots")
+    if connected_destinations == 0:
+        blocking_reasons.append("no_connected_destinations")
+    elif auto_publish_destinations == 0:
+        blocking_reasons.append("no_destination_auto_publish_enabled")
+    # Milestone 04 is configuration-only; AI, scheduling, and publishing workers are not deployed.
+    blocking_reasons.append("worker_pipeline_not_deployed")
+
+    return ExecutionReadinessResponse(
+        channel_active=channel_active,
+        automation_configured=automation_configured,
+        auto_publish_configured=auto_publish_configured,
+        active_schedule_slots=active_schedule_slots,
+        connected_destinations=connected_destinations,
+        worker_pipeline_operational=False,
+        can_auto_generate_now=False,
+        can_auto_publish_now=False,
+        blocking_reasons=blocking_reasons,
+    )
+
+
+def project_upcoming_schedule_slots(
+    *,
+    slots: list[ChannelScheduleSlot],
+    timezone_name: str,
+    now: datetime,
+    max_results: int = MAX_SCHEDULE_PREVIEW_INSTANTS,
+    channel_status: str = ChannelStatus.ACTIVE.value,
+) -> list[ScheduledSlotPreviewResponse]:
+    """Deterministically project upcoming enabled weekly slots into UTC across DST transitions.
+
+    DST & Ambiguity Policy:
+    - Non-existent spring-forward wall-clock times (e.g. ``America/New_York``
+      ``02:30`` on spring-forward Sunday) shift forward to the next valid UTC
+      instant (``fold=0``, ``dst_adjustment="spring_forward_shifted"``).
+    - Ambiguous fall-back repeated wall-clock times (e.g. ``01:30`` on fall-back
+      Sunday) resolve strictly to the first occurrence (``fold=0``,
+      ``dst_adjustment="fall_back_first_occurrence"``) so a single slot never
+      produces duplicate publications.
+    - Identical projected UTC instants are deduplicated.
+    - Archived channels or channels with no enabled slots always yield ``[]``.
+    """
+    if channel_status == ChannelStatus.ARCHIVED.value or max_results <= 0:
+        return []
+    enabled_slots = sorted(
+        (s for s in slots if s.enabled),
+        key=lambda s: (s.day_of_week, s.slot_time_local),
+    )
+    if not enabled_slots:
+        return []
+
+    now_utc = _as_utc(now)
+    assert now_utc is not None
+    tz = zoneinfo.ZoneInfo(timezone_name)
+    now_local = now_utc.astimezone(tz)
+    base_date = now_local.date()
+
+    slots_by_weekday: dict[int, list[ChannelScheduleSlot]] = {}
+    for slot in enabled_slots:
+        slots_by_weekday.setdefault(slot.day_of_week, []).append(slot)
+
+    candidates: list[ScheduledSlotPreviewResponse] = []
+    # Scan up to 15 local days so even a single weekly slot yields >= 1 occurrence
+    # and up to 7 slots across multiple weeks are cleanly bounded.
+    max_scan_days = max(15, 7 * ((max_results // len(enabled_slots)) + 2))
+    for day_offset in range(0, max_scan_days):
+        target_date = base_date + timedelta(days=day_offset)
+        day_slots = slots_by_weekday.get(target_date.weekday())
+        if not day_slots:
+            continue
+        for slot in day_slots:
+            naive_local = datetime(
+                target_date.year,
+                target_date.month,
+                target_date.day,
+                slot.slot_time_local.hour,
+                slot.slot_time_local.minute,
+            )
+            dt_fold0 = naive_local.replace(tzinfo=tz, fold=0)
+            dt_fold1 = naive_local.replace(tzinfo=tz, fold=1)
+            utc_instant = dt_fold0.astimezone(UTC)
+            resolved_local = utc_instant.astimezone(tz)
+
+            if resolved_local.replace(tzinfo=None) != naive_local:
+                dst_adj: DstAdjustmentLiteral = "spring_forward_shifted"
+            elif dt_fold0.utcoffset() != dt_fold1.utcoffset():
+                dst_adj = "fall_back_first_occurrence"
+            else:
+                dst_adj = "none"
+
+            if utc_instant <= now_utc:
+                continue
+
+            candidates.append(
+                ScheduledSlotPreviewResponse(
+                    day_of_week=slot.day_of_week,
+                    slot_time_local=format_local_time_hhmm(slot.slot_time_local),
+                    scheduled_utc=utc_instant,
+                    local_resolved_iso=resolved_local.isoformat(),
+                    dst_adjustment=dst_adj,
+                )
+            )
+
+    candidates.sort(key=lambda item: (item.scheduled_utc, item.day_of_week, item.slot_time_local))
+    deduped: list[ScheduledSlotPreviewResponse] = []
+    seen_utc: set[datetime] = set()
+    for item in candidates:
+        if item.scheduled_utc in seen_utc:
+            continue
+        seen_utc.add(item.scheduled_utc)
+        deduped.append(item)
+        if len(deduped) >= max_results:
+            break
+    return deduped
+
+
 def serialize_channel_settings_response(
     settings: ChannelSettings,
+    *,
+    channel: Channel | None = None,
+    slots: list[ChannelScheduleSlot] | None = None,
+    social_accounts: list[SocialAccount] | None = None,
 ) -> ChannelSettingsResponse:
-    """Serialize ``ChannelSettings`` ORM row with ``channel_id`` for settings routes."""
+    """Serialize ``ChannelSettings`` ORM row with ``channel_id`` and execution readiness."""
     summary = serialize_channel_settings(settings)
+    resolved_channel = channel if channel is not None else settings.channel
+    resolved_slots = (
+        list(slots)
+        if slots is not None
+        else list(resolved_channel.schedule_slots)
+        if resolved_channel is not None
+        else []
+    )
+    resolved_accounts = (
+        list(social_accounts)
+        if social_accounts is not None
+        else list(resolved_channel.social_accounts)
+        if resolved_channel is not None
+        else []
+    )
+    assert resolved_channel is not None
+    readiness = evaluate_execution_readiness(
+        channel=resolved_channel,
+        settings=settings,
+        slots=resolved_slots,
+        social_accounts=resolved_accounts,
+    )
     return ChannelSettingsResponse(
         channel_id=settings.channel_id,
+        execution_readiness=readiness,
         **summary.model_dump(),
+    )
+
+
+def serialize_channel_schedule_response(
+    *,
+    channel: Channel,
+    settings: ChannelSettings,
+    slots: list[ChannelScheduleSlot],
+    social_accounts: list[SocialAccount],
+    now: datetime,
+) -> ChannelScheduleResponse:
+    """Serialize weekly schedule slots, deterministic UTC previews, and execution readiness."""
+    ordered_slots = sorted(
+        slots,
+        key=lambda s: (s.day_of_week, s.slot_time_local, str(s.id)),
+    )
+    slot_dtos = []
+    for s in ordered_slots:
+        s_created = _as_utc(s.created_at)
+        s_updated = _as_utc(s.updated_at)
+        assert s_created is not None and s_updated is not None
+        slot_dtos.append(
+            ScheduleSlotResponse(
+                id=s.id,
+                day_of_week=s.day_of_week,
+                slot_time_local=format_local_time_hhmm(s.slot_time_local),
+                enabled=s.enabled,
+                source=(
+                    ScheduleSlotSource.ANALYTICS_SUGGESTED.value
+                    if s.source == ScheduleSlotSource.ANALYTICS_SUGGESTED.value
+                    else ScheduleSlotSource.MANUAL.value
+                ),
+                created_at=s_created,
+                updated_at=s_updated,
+            )
+        )
+
+    previews = project_upcoming_schedule_slots(
+        slots=ordered_slots,
+        timezone_name=settings.timezone,
+        now=now,
+        channel_status=channel.status,
+    )
+    readiness = evaluate_execution_readiness(
+        channel=channel,
+        settings=settings,
+        slots=ordered_slots,
+        social_accounts=social_accounts,
+    )
+    updated_at = _as_utc(settings.updated_at)
+    assert updated_at is not None
+    return ChannelScheduleResponse(
+        channel_id=channel.id,
+        timezone=settings.timezone,
+        daily_target=settings.daily_target,
+        daily_generation_limit=settings.daily_generation_limit,
+        quota_timezone_boundary=QUOTA_TIMEZONE_BOUNDARY,
+        schedule_optimization_enabled=settings.schedule_optimization_enabled,
+        version=settings.version,
+        slots=slot_dtos,
+        next_scheduled_utc=[p.scheduled_utc for p in previews],
+        next_scheduled_previews=previews,
+        execution_readiness=readiness,
+        updated_at=updated_at,
     )
 
 

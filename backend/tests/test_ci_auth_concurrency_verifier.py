@@ -49,6 +49,7 @@ EXPECTED_SCENARIO_NAMES: tuple[str, ...] = (
     "transaction_rollback_and_db_constraints",
     "concurrent_channel_slug_and_version_conflicts",
     "concurrent_channel_settings_and_archive_races",
+    "concurrent_schedule_automation_and_archive_races",
 )
 
 

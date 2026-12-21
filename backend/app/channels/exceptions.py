@@ -79,6 +79,14 @@ class ChannelValidationError(ChannelError):
     default_message = "Channel validation failed."
 
 
+class DuplicateScheduleSlotError(ChannelError):
+    """Raised when a schedule update contains duplicate (day_of_week, slot_time_local) slots."""
+
+    status_code = 422
+    code = "duplicate_schedule_slot"
+    default_message = "Duplicate schedule slot detected for the same weekday and local time."
+
+
 class ChannelStorageUnavailableError(ChannelError):
     """Raised when database storage is unavailable (fail closed, HTTP 503)."""
 

@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import Literal
 import uuid
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -33,25 +33,32 @@ from app.channels.exceptions import (
     ChannelStorageUnavailableError,
     ChannelValidationError,
     ChannelVersionConflictError,
+    DuplicateScheduleSlotError,
 )
 from app.channels.schemas import (
     ChannelLifecycleActionRequest,
     CreateChannelRequest,
-    SHORTS_MAX_DURATION_SECONDS,
-    SHORTS_MIN_DURATION_SECONDS,
+    DEFAULT_SHORTS_DURATION_POLICY,
+    MAX_SLOTS_PER_DAY,
+    ReplaceChannelScheduleRequest,
     UpdateChannelRequest,
     UpdateChannelSettingsRequest,
     merge_content_preferences,
     merge_media_preferences,
+    parse_local_time_hhmm,
+    validate_automation_combination,
+    validate_daily_quotas,
 )
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
+from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
 from app.models.channel_settings import (
     AutomationMode,
     ChannelSettings,
     normalize_and_validate_channel_niches,
     normalize_niche_slug,
 )
+from app.models.social_account import SocialAccount
 
 LifecycleAction = Literal["activate", "pause", "resume", "archive", "reactivate"]
 
@@ -106,6 +113,16 @@ class ChannelListResult:
     limit: int
     offset: int
     counts_by_status: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelScheduleState:
+    """Owner-scoped channel, settings, schedule slots, and social accounts bundle."""
+
+    channel: Channel
+    settings: ChannelSettings
+    slots: list[ChannelScheduleSlot]
+    social_accounts: list[SocialAccount]
 
 
 def _resolve_now(now: datetime | None) -> datetime:
@@ -531,28 +548,73 @@ def update_channel(
     return loaded
 
 
+def _load_channel_with_schedule_and_accounts(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel | None:
+    return (
+        db.execute(
+            select(Channel)
+            .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+            .options(
+                selectinload(Channel.settings),
+                selectinload(Channel.schedule_slots),
+                selectinload(Channel.social_accounts),
+            )
+        )
+        .scalar_one_or_none()
+    )
+
+
+def _lock_channel_schedule_slots(
+    db: Session,
+    *,
+    channel_id: uuid.UUID,
+) -> list[ChannelScheduleSlot]:
+    """Lock channel_schedule_slots strictly AFTER locking channels and channel_settings."""
+    try:
+        return list(
+            db.execute(
+                select(ChannelScheduleSlot)
+                .where(ChannelScheduleSlot.channel_id == channel_id)
+                .order_by(
+                    ChannelScheduleSlot.day_of_week.asc(),
+                    ChannelScheduleSlot.slot_time_local.asc(),
+                    ChannelScheduleSlot.id.asc(),
+                )
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+
 def get_channel_settings(
     db: Session,
     *,
     owner_id: uuid.UUID,
     channel_id: uuid.UUID,
-) -> ChannelSettings:
-    """Fetch owner-scoped settings for a single channel (404 if missing or foreign)."""
+) -> ChannelScheduleState:
+    """Fetch owner-scoped settings and readiness context for a single channel (404 if missing or foreign)."""
     try:
-        settings = (
-            db.execute(
-                select(ChannelSettings)
-                .join(Channel, Channel.id == ChannelSettings.channel_id)
-                .where(Channel.owner_id == owner_id, Channel.id == channel_id)
-            )
-            .scalar_one_or_none()
+        channel = _load_channel_with_schedule_and_accounts(
+            db, owner_id=owner_id, channel_id=channel_id
         )
     except SQLAlchemyError:
         raise ChannelStorageUnavailableError() from None
 
-    if settings is None:
+    if channel is None or channel.settings is None:
         raise ChannelNotFoundError()
-    return settings
+    return ChannelScheduleState(
+        channel=channel,
+        settings=channel.settings,
+        slots=list(channel.schedule_slots),
+        social_accounts=list(channel.social_accounts),
+    )
 
 
 def update_channel_settings(
@@ -562,14 +624,15 @@ def update_channel_settings(
     channel_id: uuid.UUID,
     payload: UpdateChannelSettingsRequest,
     now: datetime | None = None,
-) -> ChannelSettings:
-    """Update owner-scoped content, audience, and media settings atomically (VF-030).
+) -> ChannelScheduleState:
+    """Update owner-scoped content, audience, media, and automation settings atomically (VF-030 & VF-031).
 
     Enforces:
     - Consistent lock ordering: ``channels`` row first, then ``channel_settings``.
     - Archived channels cannot be edited (409 ``channel_archived``).
     - Optimistic settings concurrency check (409 ``version_conflict``).
-    - Preservation of unrelated settings and all VF-031 scheduling/automation fields.
+    - Strict automation safety combinations and channel-local daily quota bounds.
+    - Preservation of unrelated settings and legacy ``time_windows``.
     - Sanitized ``channel.settings_updated`` audit logging in the same transaction.
     """
     current_time = _resolve_now(now)
@@ -611,7 +674,7 @@ def update_channel_settings(
         norm_categories = eff_categories
         norm_custom_niches = eff_custom_niches
 
-    # Validate effective Shorts/Reels duration ordering across partial updates.
+    # Validate effective Shorts/Reels duration ordering using centralized policy.
     eff_min = (
         payload.min_duration_seconds
         if "min_duration_seconds" in fields_set
@@ -635,18 +698,70 @@ def update_channel_settings(
         or "target_duration_seconds" in fields_set
         or "max_duration_seconds" in fields_set
     ):
-        if not (
-            SHORTS_MIN_DURATION_SECONDS
-            <= eff_min
-            <= eff_target
-            <= eff_max
-            <= SHORTS_MAX_DURATION_SECONDS
-        ):
-            raise ChannelValidationError(
-                f"Duration bounds must satisfy {SHORTS_MIN_DURATION_SECONDS} <= "
-                f"min_duration_seconds <= target_duration_seconds <= "
-                f"max_duration_seconds <= {SHORTS_MAX_DURATION_SECONDS}."
+        try:
+            DEFAULT_SHORTS_DURATION_POLICY.validate_bounds(eff_min, eff_target, eff_max)
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    # Validate effective automation mode + safety flags whenever any automation field changes.
+    automation_fields = {
+        "automation_mode",
+        "auto_generate",
+        "auto_publish",
+        "require_manual_review",
+    }
+    eff_mode = (
+        payload.automation_mode
+        if "automation_mode" in fields_set and payload.automation_mode is not None
+        else settings.automation_mode
+    )
+    eff_auto_generate = (
+        payload.auto_generate
+        if "auto_generate" in fields_set and payload.auto_generate is not None
+        else settings.auto_generate
+    )
+    eff_auto_publish = (
+        payload.auto_publish
+        if "auto_publish" in fields_set and payload.auto_publish is not None
+        else settings.auto_publish
+    )
+    eff_manual_review = (
+        payload.require_manual_review
+        if "require_manual_review" in fields_set
+        and payload.require_manual_review is not None
+        else settings.require_manual_review
+    )
+    if fields_set & automation_fields:
+        try:
+            validate_automation_combination(
+                automation_mode=eff_mode,
+                auto_generate=eff_auto_generate,
+                auto_publish=eff_auto_publish,
+                require_manual_review=eff_manual_review,
             )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    # Validate effective channel-local daily quotas whenever quota fields change.
+    eff_daily_target = (
+        payload.daily_target
+        if "daily_target" in fields_set and payload.daily_target is not None
+        else settings.daily_target
+    )
+    eff_daily_gen_limit = (
+        payload.daily_generation_limit
+        if "daily_generation_limit" in fields_set
+        and payload.daily_generation_limit is not None
+        else settings.daily_generation_limit
+    )
+    if "daily_target" in fields_set or "daily_generation_limit" in fields_set:
+        try:
+            validate_daily_quotas(
+                daily_target=eff_daily_target,
+                daily_generation_limit=eff_daily_gen_limit,
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
 
     # Validate and merge versioned JSONB preference dictionaries while preserving
     # unrelated keys already stored on the channel.
@@ -722,6 +837,45 @@ def update_channel_settings(
         settings.media_preferences = new_media_prefs
         changed_fields.append("media_preferences")
 
+    if "automation_mode" in fields_set and eff_mode != settings.automation_mode:
+        settings.automation_mode = eff_mode
+        changed_fields.append("automation_mode")
+
+    if "auto_generate" in fields_set and eff_auto_generate != settings.auto_generate:
+        settings.auto_generate = eff_auto_generate
+        changed_fields.append("auto_generate")
+
+    if "auto_publish" in fields_set and eff_auto_publish != settings.auto_publish:
+        settings.auto_publish = eff_auto_publish
+        changed_fields.append("auto_publish")
+
+    if (
+        "require_manual_review" in fields_set
+        and eff_manual_review != settings.require_manual_review
+    ):
+        settings.require_manual_review = eff_manual_review
+        changed_fields.append("require_manual_review")
+
+    if "daily_target" in fields_set and eff_daily_target != settings.daily_target:
+        settings.daily_target = eff_daily_target
+        changed_fields.append("daily_target")
+
+    if (
+        "daily_generation_limit" in fields_set
+        and eff_daily_gen_limit != settings.daily_generation_limit
+    ):
+        settings.daily_generation_limit = eff_daily_gen_limit
+        changed_fields.append("daily_generation_limit")
+
+    if (
+        "schedule_optimization_enabled" in fields_set
+        and payload.schedule_optimization_enabled is not None
+        and payload.schedule_optimization_enabled
+        != settings.schedule_optimization_enabled
+    ):
+        settings.schedule_optimization_enabled = payload.schedule_optimization_enabled
+        changed_fields.append("schedule_optimization_enabled")
+
     settings.version += 1
     settings.updated_at = current_time
 
@@ -744,10 +898,174 @@ def update_channel_settings(
     try:
         db.add(audit)
         db.flush()
+        slots = list(
+            db.execute(
+                select(ChannelScheduleSlot)
+                .where(ChannelScheduleSlot.channel_id == channel.id)
+                .order_by(
+                    ChannelScheduleSlot.day_of_week.asc(),
+                    ChannelScheduleSlot.slot_time_local.asc(),
+                    ChannelScheduleSlot.id.asc(),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        accounts = list(
+            db.execute(
+                select(SocialAccount).where(SocialAccount.channel_id == channel.id)
+            )
+            .scalars()
+            .all()
+        )
     except SQLAlchemyError:
         raise ChannelStorageUnavailableError() from None
 
-    return settings
+    return ChannelScheduleState(
+        channel=channel,
+        settings=settings,
+        slots=slots,
+        social_accounts=accounts,
+    )
+
+
+def get_channel_schedule(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> ChannelScheduleState:
+    """Fetch owner-scoped channel schedule slots, timezone/quota settings, and readiness."""
+    return get_channel_settings(db, owner_id=owner_id, channel_id=channel_id)
+
+
+def replace_channel_schedule(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    payload: ReplaceChannelScheduleRequest,
+    now: datetime | None = None,
+) -> ChannelScheduleState:
+    """Atomically replace weekly ``channel_schedule_slots`` under strict lock ordering.
+
+    Invariants:
+    - Consistent lock ordering: ``channels`` -> ``channel_settings`` -> ``channel_schedule_slots``.
+    - Participates in optimistic concurrency via ``channel_settings.version`` (409 ``version_conflict``).
+    - Archived channels cannot be modified (409 ``channel_archived``).
+    - Rejects duplicate ``(day_of_week, slot_time_local)`` pairs (422 ``duplicate_schedule_slot``)
+      and enforces at most ``MAX_SLOTS_PER_DAY`` (10) slots per weekday.
+    - All client-supplied slots are stamped ``source='manual'`` server-side so
+      clients can never impersonate ``analytics_suggested`` slots.
+    - Preserves legacy ``channel_settings.time_windows`` untouched.
+    - Writes a sanitized ``channel.schedule_updated`` audit record in the same transaction.
+    """
+    current_time = _resolve_now(now)
+
+    # Lock order: 1. channels, 2. channel_settings, 3. channel_schedule_slots.
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        raise ChannelArchivedError()
+
+    settings = _lock_channel_settings(db, channel_id=channel.id)
+    if settings is None:
+        raise ChannelStorageUnavailableError()
+
+    if settings.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    _lock_channel_schedule_slots(db, channel_id=channel.id)
+
+    # Validate duplicate (day_of_week, slot_time_local) pairs and per-day slot cap.
+    seen_pairs: set[tuple[int, str]] = set()
+    per_day_counts: dict[int, int] = {}
+    parsed_entries: list[tuple[int, object, bool]] = []
+    for entry in payload.slots:
+        pair = (entry.day_of_week, entry.slot_time_local)
+        if pair in seen_pairs:
+            raise DuplicateScheduleSlotError(
+                f"Duplicate schedule slot for day_of_week={entry.day_of_week} at {entry.slot_time_local}."
+            )
+        seen_pairs.add(pair)
+        per_day_counts[entry.day_of_week] = per_day_counts.get(entry.day_of_week, 0) + 1
+        if per_day_counts[entry.day_of_week] > MAX_SLOTS_PER_DAY:
+            raise ChannelValidationError(
+                f"At most {MAX_SLOTS_PER_DAY} schedule slots are allowed per day of week."
+            )
+        parsed_entries.append(
+            (entry.day_of_week, parse_local_time_hhmm(entry.slot_time_local), entry.enabled)
+        )
+
+    parsed_entries.sort(key=lambda item: (item[0], item[1]))
+
+    new_slots = [
+        ChannelScheduleSlot(
+            id=uuid.uuid4(),
+            channel_id=channel.id,
+            day_of_week=day_of_week,
+            slot_time_local=slot_time,  # type: ignore[arg-type]
+            enabled=enabled,
+            source=ScheduleSlotSource.MANUAL.value,
+            created_at=current_time,
+            updated_at=current_time,
+        )
+        for day_of_week, slot_time, enabled in parsed_entries
+    ]
+
+    if (
+        "schedule_optimization_enabled" in payload.model_fields_set
+        and payload.schedule_optimization_enabled is not None
+    ):
+        settings.schedule_optimization_enabled = payload.schedule_optimization_enabled
+
+    settings.version += 1
+    settings.updated_at = current_time
+
+    enabled_count = sum(1 for s in new_slots if s.enabled)
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action="channel.schedule_updated",
+        entity_type="channel_schedule",
+        entity_id=channel.id,
+        details={
+            "slot_count": len(new_slots),
+            "enabled_slot_count": enabled_count,
+            "schedule_optimization_enabled": settings.schedule_optimization_enabled,
+            "version": settings.version,
+        },
+        created_at=current_time,
+    )
+
+    try:
+        db.execute(
+            delete(ChannelScheduleSlot).where(
+                ChannelScheduleSlot.channel_id == channel.id
+            )
+        )
+        db.flush()
+        if new_slots:
+            db.add_all(new_slots)
+        db.add(audit)
+        db.flush()
+        accounts = list(
+            db.execute(
+                select(SocialAccount).where(SocialAccount.channel_id == channel.id)
+            )
+            .scalars()
+            .all()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    return ChannelScheduleState(
+        channel=channel,
+        settings=settings,
+        slots=new_slots,
+        social_accounts=accounts,
+    )
 
 
 def transition_channel_lifecycle(
@@ -866,28 +1184,73 @@ def transition_channel_lifecycle(
     return loaded
 
 
+def _load_channel_with_schedule_and_accounts(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel | None:
+    return (
+        db.execute(
+            select(Channel)
+            .where(Channel.owner_id == owner_id, Channel.id == channel_id)
+            .options(
+                selectinload(Channel.settings),
+                selectinload(Channel.schedule_slots),
+                selectinload(Channel.social_accounts),
+            )
+        )
+        .scalar_one_or_none()
+    )
+
+
+def _lock_channel_schedule_slots(
+    db: Session,
+    *,
+    channel_id: uuid.UUID,
+) -> list[ChannelScheduleSlot]:
+    """Lock channel_schedule_slots strictly AFTER locking channels and channel_settings."""
+    try:
+        return list(
+            db.execute(
+                select(ChannelScheduleSlot)
+                .where(ChannelScheduleSlot.channel_id == channel_id)
+                .order_by(
+                    ChannelScheduleSlot.day_of_week.asc(),
+                    ChannelScheduleSlot.slot_time_local.asc(),
+                    ChannelScheduleSlot.id.asc(),
+                )
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+
 def get_channel_settings(
     db: Session,
     *,
     owner_id: uuid.UUID,
     channel_id: uuid.UUID,
-) -> ChannelSettings:
-    """Fetch owner-scoped settings for a single channel (404 if missing or foreign)."""
+) -> ChannelScheduleState:
+    """Fetch owner-scoped settings and readiness context for a single channel (404 if missing or foreign)."""
     try:
-        settings = (
-            db.execute(
-                select(ChannelSettings)
-                .join(Channel, Channel.id == ChannelSettings.channel_id)
-                .where(Channel.owner_id == owner_id, Channel.id == channel_id)
-            )
-            .scalar_one_or_none()
+        channel = _load_channel_with_schedule_and_accounts(
+            db, owner_id=owner_id, channel_id=channel_id
         )
     except SQLAlchemyError:
         raise ChannelStorageUnavailableError() from None
 
-    if settings is None:
+    if channel is None or channel.settings is None:
         raise ChannelNotFoundError()
-    return settings
+    return ChannelScheduleState(
+        channel=channel,
+        settings=channel.settings,
+        slots=list(channel.schedule_slots),
+        social_accounts=list(channel.social_accounts),
+    )
 
 
 def update_channel_settings(
@@ -897,14 +1260,15 @@ def update_channel_settings(
     channel_id: uuid.UUID,
     payload: UpdateChannelSettingsRequest,
     now: datetime | None = None,
-) -> ChannelSettings:
-    """Update owner-scoped content, audience, and media settings atomically (VF-030).
+) -> ChannelScheduleState:
+    """Update owner-scoped content, audience, media, and automation settings atomically (VF-030 & VF-031).
 
     Enforces:
     - Consistent lock ordering: ``channels`` row first, then ``channel_settings``.
     - Archived channels cannot be edited (409 ``channel_archived``).
     - Optimistic settings concurrency check (409 ``version_conflict``).
-    - Preservation of unrelated settings and all VF-031 scheduling/automation fields.
+    - Strict automation safety combinations and channel-local daily quota bounds.
+    - Preservation of unrelated settings and legacy ``time_windows``.
     - Sanitized ``channel.settings_updated`` audit logging in the same transaction.
     """
     current_time = _resolve_now(now)
@@ -946,7 +1310,7 @@ def update_channel_settings(
         norm_categories = eff_categories
         norm_custom_niches = eff_custom_niches
 
-    # Validate effective Shorts/Reels duration ordering across partial updates.
+    # Validate effective Shorts/Reels duration ordering using centralized policy.
     eff_min = (
         payload.min_duration_seconds
         if "min_duration_seconds" in fields_set
@@ -970,18 +1334,70 @@ def update_channel_settings(
         or "target_duration_seconds" in fields_set
         or "max_duration_seconds" in fields_set
     ):
-        if not (
-            SHORTS_MIN_DURATION_SECONDS
-            <= eff_min
-            <= eff_target
-            <= eff_max
-            <= SHORTS_MAX_DURATION_SECONDS
-        ):
-            raise ChannelValidationError(
-                f"Duration bounds must satisfy {SHORTS_MIN_DURATION_SECONDS} <= "
-                f"min_duration_seconds <= target_duration_seconds <= "
-                f"max_duration_seconds <= {SHORTS_MAX_DURATION_SECONDS}."
+        try:
+            DEFAULT_SHORTS_DURATION_POLICY.validate_bounds(eff_min, eff_target, eff_max)
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    # Validate effective automation mode + safety flags whenever any automation field changes.
+    automation_fields = {
+        "automation_mode",
+        "auto_generate",
+        "auto_publish",
+        "require_manual_review",
+    }
+    eff_mode = (
+        payload.automation_mode
+        if "automation_mode" in fields_set and payload.automation_mode is not None
+        else settings.automation_mode
+    )
+    eff_auto_generate = (
+        payload.auto_generate
+        if "auto_generate" in fields_set and payload.auto_generate is not None
+        else settings.auto_generate
+    )
+    eff_auto_publish = (
+        payload.auto_publish
+        if "auto_publish" in fields_set and payload.auto_publish is not None
+        else settings.auto_publish
+    )
+    eff_manual_review = (
+        payload.require_manual_review
+        if "require_manual_review" in fields_set
+        and payload.require_manual_review is not None
+        else settings.require_manual_review
+    )
+    if fields_set & automation_fields:
+        try:
+            validate_automation_combination(
+                automation_mode=eff_mode,
+                auto_generate=eff_auto_generate,
+                auto_publish=eff_auto_publish,
+                require_manual_review=eff_manual_review,
             )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
+
+    # Validate effective channel-local daily quotas whenever quota fields change.
+    eff_daily_target = (
+        payload.daily_target
+        if "daily_target" in fields_set and payload.daily_target is not None
+        else settings.daily_target
+    )
+    eff_daily_gen_limit = (
+        payload.daily_generation_limit
+        if "daily_generation_limit" in fields_set
+        and payload.daily_generation_limit is not None
+        else settings.daily_generation_limit
+    )
+    if "daily_target" in fields_set or "daily_generation_limit" in fields_set:
+        try:
+            validate_daily_quotas(
+                daily_target=eff_daily_target,
+                daily_generation_limit=eff_daily_gen_limit,
+            )
+        except ValueError as exc:
+            raise ChannelValidationError(str(exc)) from None
 
     # Validate and merge versioned JSONB preference dictionaries while preserving
     # unrelated keys already stored on the channel.
@@ -1057,6 +1473,45 @@ def update_channel_settings(
         settings.media_preferences = new_media_prefs
         changed_fields.append("media_preferences")
 
+    if "automation_mode" in fields_set and eff_mode != settings.automation_mode:
+        settings.automation_mode = eff_mode
+        changed_fields.append("automation_mode")
+
+    if "auto_generate" in fields_set and eff_auto_generate != settings.auto_generate:
+        settings.auto_generate = eff_auto_generate
+        changed_fields.append("auto_generate")
+
+    if "auto_publish" in fields_set and eff_auto_publish != settings.auto_publish:
+        settings.auto_publish = eff_auto_publish
+        changed_fields.append("auto_publish")
+
+    if (
+        "require_manual_review" in fields_set
+        and eff_manual_review != settings.require_manual_review
+    ):
+        settings.require_manual_review = eff_manual_review
+        changed_fields.append("require_manual_review")
+
+    if "daily_target" in fields_set and eff_daily_target != settings.daily_target:
+        settings.daily_target = eff_daily_target
+        changed_fields.append("daily_target")
+
+    if (
+        "daily_generation_limit" in fields_set
+        and eff_daily_gen_limit != settings.daily_generation_limit
+    ):
+        settings.daily_generation_limit = eff_daily_gen_limit
+        changed_fields.append("daily_generation_limit")
+
+    if (
+        "schedule_optimization_enabled" in fields_set
+        and payload.schedule_optimization_enabled is not None
+        and payload.schedule_optimization_enabled
+        != settings.schedule_optimization_enabled
+    ):
+        settings.schedule_optimization_enabled = payload.schedule_optimization_enabled
+        changed_fields.append("schedule_optimization_enabled")
+
     settings.version += 1
     settings.updated_at = current_time
 
@@ -1079,7 +1534,171 @@ def update_channel_settings(
     try:
         db.add(audit)
         db.flush()
+        slots = list(
+            db.execute(
+                select(ChannelScheduleSlot)
+                .where(ChannelScheduleSlot.channel_id == channel.id)
+                .order_by(
+                    ChannelScheduleSlot.day_of_week.asc(),
+                    ChannelScheduleSlot.slot_time_local.asc(),
+                    ChannelScheduleSlot.id.asc(),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        accounts = list(
+            db.execute(
+                select(SocialAccount).where(SocialAccount.channel_id == channel.id)
+            )
+            .scalars()
+            .all()
+        )
     except SQLAlchemyError:
         raise ChannelStorageUnavailableError() from None
 
-    return settings
+    return ChannelScheduleState(
+        channel=channel,
+        settings=settings,
+        slots=slots,
+        social_accounts=accounts,
+    )
+
+
+def get_channel_schedule(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> ChannelScheduleState:
+    """Fetch owner-scoped channel schedule slots, timezone/quota settings, and readiness."""
+    return get_channel_settings(db, owner_id=owner_id, channel_id=channel_id)
+
+
+def replace_channel_schedule(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    payload: ReplaceChannelScheduleRequest,
+    now: datetime | None = None,
+) -> ChannelScheduleState:
+    """Atomically replace weekly ``channel_schedule_slots`` under strict lock ordering.
+
+    Invariants:
+    - Consistent lock ordering: ``channels`` -> ``channel_settings`` -> ``channel_schedule_slots``.
+    - Participates in optimistic concurrency via ``channel_settings.version`` (409 ``version_conflict``).
+    - Archived channels cannot be modified (409 ``channel_archived``).
+    - Rejects duplicate ``(day_of_week, slot_time_local)`` pairs (422 ``duplicate_schedule_slot``)
+      and enforces at most ``MAX_SLOTS_PER_DAY`` (10) slots per weekday.
+    - All client-supplied slots are stamped ``source='manual'`` server-side so
+      clients can never impersonate ``analytics_suggested`` slots.
+    - Preserves legacy ``channel_settings.time_windows`` untouched.
+    - Writes a sanitized ``channel.schedule_updated`` audit record in the same transaction.
+    """
+    current_time = _resolve_now(now)
+
+    # Lock order: 1. channels, 2. channel_settings, 3. channel_schedule_slots.
+    channel = _lock_owned_channel(db, owner_id=owner_id, channel_id=channel_id)
+
+    if channel.status == ChannelStatus.ARCHIVED.value:
+        raise ChannelArchivedError()
+
+    settings = _lock_channel_settings(db, channel_id=channel.id)
+    if settings is None:
+        raise ChannelStorageUnavailableError()
+
+    if settings.version != payload.version:
+        raise ChannelVersionConflictError()
+
+    _lock_channel_schedule_slots(db, channel_id=channel.id)
+
+    # Validate duplicate (day_of_week, slot_time_local) pairs and per-day slot cap.
+    seen_pairs: set[tuple[int, str]] = set()
+    per_day_counts: dict[int, int] = {}
+    parsed_entries: list[tuple[int, object, bool]] = []
+    for entry in payload.slots:
+        pair = (entry.day_of_week, entry.slot_time_local)
+        if pair in seen_pairs:
+            raise DuplicateScheduleSlotError(
+                f"Duplicate schedule slot for day_of_week={entry.day_of_week} at {entry.slot_time_local}."
+            )
+        seen_pairs.add(pair)
+        per_day_counts[entry.day_of_week] = per_day_counts.get(entry.day_of_week, 0) + 1
+        if per_day_counts[entry.day_of_week] > MAX_SLOTS_PER_DAY:
+            raise ChannelValidationError(
+                f"At most {MAX_SLOTS_PER_DAY} schedule slots are allowed per day of week."
+            )
+        parsed_entries.append(
+            (entry.day_of_week, parse_local_time_hhmm(entry.slot_time_local), entry.enabled)
+        )
+
+    parsed_entries.sort(key=lambda item: (item[0], item[1]))
+
+    new_slots = [
+        ChannelScheduleSlot(
+            id=uuid.uuid4(),
+            channel_id=channel.id,
+            day_of_week=day_of_week,
+            slot_time_local=slot_time,  # type: ignore[arg-type]
+            enabled=enabled,
+            source=ScheduleSlotSource.MANUAL.value,
+            created_at=current_time,
+            updated_at=current_time,
+        )
+        for day_of_week, slot_time, enabled in parsed_entries
+    ]
+
+    if (
+        "schedule_optimization_enabled" in payload.model_fields_set
+        and payload.schedule_optimization_enabled is not None
+    ):
+        settings.schedule_optimization_enabled = payload.schedule_optimization_enabled
+
+    settings.version += 1
+    settings.updated_at = current_time
+
+    enabled_count = sum(1 for s in new_slots if s.enabled)
+    audit = AuditLog(
+        id=uuid.uuid4(),
+        actor_id=owner_id,
+        channel_id=channel.id,
+        action="channel.schedule_updated",
+        entity_type="channel_schedule",
+        entity_id=channel.id,
+        details={
+            "slot_count": len(new_slots),
+            "enabled_slot_count": enabled_count,
+            "schedule_optimization_enabled": settings.schedule_optimization_enabled,
+            "version": settings.version,
+        },
+        created_at=current_time,
+    )
+
+    try:
+        db.execute(
+            delete(ChannelScheduleSlot).where(
+                ChannelScheduleSlot.channel_id == channel.id
+            )
+        )
+        db.flush()
+        if new_slots:
+            db.add_all(new_slots)
+        db.add(audit)
+        db.flush()
+        accounts = list(
+            db.execute(
+                select(SocialAccount).where(SocialAccount.channel_id == channel.id)
+            )
+            .scalars()
+            .all()
+        )
+    except SQLAlchemyError:
+        raise ChannelStorageUnavailableError() from None
+
+    return ChannelScheduleState(
+        channel=channel,
+        settings=settings,
+        slots=new_slots,
+        social_accounts=accounts,
+    )
