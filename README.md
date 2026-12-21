@@ -2,7 +2,7 @@
 
 AI-powered short-form video generation, trend discovery, automated publishing and analytics platform for YouTube Shorts and Facebook Reels.
 
-> **Project Status:** Database foundation (Milestone 01) and private administrator authentication backend (Milestone 02: `VF-009`–`VF-016`) are merged into `dev`, and Milestone 03 frontend authentication & shell (`VF-017`–`VF-022`) is in progress on `feature/frontend-foundation`. The FastAPI backend (`v0.1.0`) includes 10 SQLAlchemy 2.x ORM tables (`4` core + `6` auth/audit) plus `alembic_version`, Alembic revisions `c6706b1eb6ae` and `41b22b63caf2` (applied with zero drift to Neon dev), Argon2id hashing, multi-device sessions, RFC 6238 TOTP MFA with AES-256-GCM encryption and single-use recovery codes, CSRF/CORS/Origin/proxy protection, PostgreSQL progressive rate limiting, channel-ownership authorization, CLI admin commands, and GitHub Actions CI (offline `-W error` tests, PostgreSQL 17 migrations & concurrency, Linux ARM64 runtime). The React 19 + TypeScript + Tailwind v4 frontend implements ViralFlow UI Design V1, responsive desktop/mobile navigation, typed cookie/CSRF API client, protected routing, and login/MFA enrollment/TOTP/recovery interfaces; owner-confirmed live development testing (`VF-022` & `VF-024`) verified `bootstrap-admin`, login, local QR MFA enrollment, TOTP verification, protected access, multi-session logout isolation, mobile viewport emulation, recovery-code regeneration, single-use recovery-code login, and remote device session revocation (live password-change and `logout-all` remain automated-tested only; physical mobile device testing remains deferred). PWA support (`VF-025`), frontend CI (`VF-026`), the remaining 12 business tables, AI worker pipeline, social publishing, and AWS EC2 deployment remain pending.
+> **Project Status:** Database foundation (Milestone 01) and private administrator authentication backend (Milestone 02: `VF-009`–`VF-016`) are merged into `dev`, and Milestone 03 (`VF-017`–`VF-026`: React Admin Dashboard, live auth/MFA, system health overview, multi-device sessions/settings, installable PWA, and frontend CI workflow) is implemented on `feature/frontend-foundation` pending live GitHub Actions execution and PR merge into `dev`. The FastAPI backend (`v0.1.0`) includes 10 SQLAlchemy 2.x ORM tables (`4` core + `6` auth/audit) plus `alembic_version`, Alembic revisions `c6706b1eb6ae` and `41b22b63caf2` (applied with zero drift to Neon dev), Argon2id hashing, multi-device sessions, RFC 6238 TOTP MFA with AES-256-GCM encryption and single-use recovery codes, CSRF/CORS/Origin/proxy protection, PostgreSQL progressive rate limiting, channel-ownership authorization, CLI admin commands, and GitHub Actions CI (offline `-W error` tests, PostgreSQL 17 migrations & concurrency, Linux ARM64 runtime). The React 19 + TypeScript + Tailwind v4 frontend implements ViralFlow UI Design V1 (dark/light themes, self-hosted fonts), responsive desktop/mobile navigation, typed cookie/CSRF API client, protected routing, login/MFA enrollment/TOTP/recovery interfaces, live `/health` + `/ready` overview monitoring, multi-device session & security settings management, a static-only production PWA (`manifest.webmanifest`, PNG icons, `/offline.html`, versioned `sw.js`), and `.github/workflows/frontend-ci.yml`. Owner-confirmed live development testing (`VF-022` & `VF-024`) verified `bootstrap-admin`, login, local QR MFA enrollment, TOTP verification, protected access, multi-session logout isolation, mobile viewport emulation, recovery-code regeneration, single-use recovery-code login, and remote device session revocation; live password-change and `logout-all` remain automated-tested only, physical mobile device PWA installation remains pending HTTPS deployment, and live Frontend CI execution on GitHub Actions is pending commit/push. The remaining 12 business tables, AI worker pipeline, social publishing, and AWS EC2/Caddy HTTPS deployment remain pending.
 
 ## Project Overview
 
@@ -61,10 +61,10 @@ flowchart LR
 
 ```text
 viralflow/
-├── .github/                  # PR template and GitHub Actions CI (PostgreSQL 17 + Linux ARM64)
+├── .github/                  # PR template and GitHub Actions CI (Backend PostgreSQL 17 + ARM64, Frontend CI)
 │   ├── workflows/
 │   └── pull_request_template.md
-├── frontend/                 # Planned React + TypeScript admin dashboard
+├── frontend/                 # React 19 + TypeScript + Tailwind v4 admin dashboard & static-only PWA (feature/frontend-foundation)
 ├── backend/                  # FastAPI backend (10 ORM tables, Alembic migrations, /api/v1/auth + MFA/CSRF/rate-limit, CLI, CI verifiers, offline tests)
 ├── ai-worker/                # Planned background AI and FFmpeg media worker
 ├── infrastructure/           # Deployment, reverse proxy, IaC, and monitoring configs
@@ -114,15 +114,14 @@ Although ViralFlow will launch with a single editorial brand (**TwistLoop**), th
 - FastAPI backend (`v0.1.0`) with `GET /health`, `GET /ready`, environment-aware OpenAPI/Swagger docs, centralized Pydantic v2 settings (`backend/.env.example`), production safeguards, and UTC console logging
 - PostgreSQL database foundation (`SQLAlchemy 2.x` + `Psycopg 3`), 10 ORM models (`users`, `channels`, `channel_settings`, `social_accounts`, `auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`, `audit_logs`), and Alembic revisions `c6706b1eb6ae` + `41b22b63caf2` (applied with zero drift to the Neon development database)
 - Complete private single-administrator authentication backend (`/api/v1/auth/*`): Argon2id hashing, multi-device sessions, TOTP MFA & AES-256-GCM encryption, recovery codes, pre-auth & session CSRF, CORS/Origin/trusted-proxy controls, PostgreSQL progressive rate limiting, channel-ownership authorization helpers, and interactive CLI management commands (`bootstrap-admin`, `reset-password`, `reset-mfa`, `rotate-totp-key`, `revoke-all-sessions`)
-- Automated GitHub Actions CI verifying offline `-W error` `pytest` suites, disposable PostgreSQL 17 migrations & multi-connection concurrency, and Linux ARM64 (`ubuntu-24.04-arm`, Python 3.13) runtime compatibility
+- Automated GitHub Actions CI verifying backend offline `-W error` `pytest` suites, disposable PostgreSQL 17 migrations & multi-connection concurrency, and Linux ARM64 (`ubuntu-24.04-arm`, Python 3.13) runtime compatibility
+- React 19 + TypeScript + Vite 8 + Tailwind CSS v4 admin dashboard (`feature/frontend-foundation`, `VF-017`–`VF-026`): ViralFlow UI Design V1, responsive navigation shell, typed cookie/CSRF API client, protected routing, login/MFA/recovery UI, live `/health` & `/ready` system overview, multi-device sessions & security settings, static-only production PWA, and `.github/workflows/frontend-ci.yml` (pending live GitHub Actions verification on push)
 
 ### Planned (Not Yet Implemented)
-- Interactive administrator bootstrap on the development environment (operational step)
 - Remaining 12 domain ORM models (`trends`..`api_usage`) and domain/channel CRUD APIs
-- Frontend React/TypeScript admin dashboard
 - AI worker, provider abstractions, and FFmpeg rendering pipeline
 - YouTube Shorts and Facebook Reels publishing & analytics integrations
-- Docker Compose stacks, Caddy configuration, AWS EC2 production deployment, and Terraform modules
+- Docker Compose stacks, Caddy HTTPS reverse proxy configuration, AWS EC2 production deployment, physical-device PWA installation testing, and Terraform modules
 
 ## Branching Strategy
 

@@ -16,6 +16,7 @@ import { OTP_CODE_LENGTH } from "@/features/auth/otp";
 import { OtpCodeInput } from "@/features/auth/OtpCodeInput";
 import { useRetryCountdown } from "@/features/auth/useCountdown";
 import { useAuth } from "@/hooks/useAuth";
+import { useSensitivePwaLock } from "@/hooks/usePwa";
 import { isApiError, isAuthFailureError, isBackendUnavailableError } from "@/services/apiError";
 
 const MIN_PASSWORD_LENGTH = 14;
@@ -133,6 +134,14 @@ export function PasswordChangeForm() {
   const confirmId = useId();
 
   const { remainingSeconds, isCoolingDown, startCountdown, resetCountdown } = useRetryCountdown();
+
+  useSensitivePwaLock(
+    isSubmitting ||
+      currentPassword.length > 0 ||
+      newPassword.length > 0 ||
+      confirmPassword.length > 0 ||
+      totpCode.length > 0,
+  );
 
   useEffect(() => {
     return () => {

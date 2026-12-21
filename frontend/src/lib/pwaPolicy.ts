@@ -13,13 +13,14 @@ const ALLOWLISTED_EXACT_PATHS = new Set<string>(PWA_PRECACHE_PATHS);
 const STATIC_ASSET_EXT_PATTERN = /^\/assets\/[A-Za-z0-9._-]+\.(?:js|css|woff2|svg|png)$/;
 
 export function isForbiddenCachePath(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
   return (
-    pathname === "/api" ||
-    pathname.startsWith("/api/") ||
-    pathname === "/health" ||
-    pathname.startsWith("/health/") ||
-    pathname === "/ready" ||
-    pathname.startsWith("/ready/")
+    normalized === "/api" ||
+    normalized.startsWith("/api/") ||
+    normalized === "/health" ||
+    normalized.startsWith("/health/") ||
+    normalized === "/ready" ||
+    normalized.startsWith("/ready/")
   );
 }
 
@@ -35,12 +36,31 @@ export function isAllowlistedStaticAssetUrl(rawUrl: string, origin: string): boo
     return false;
   }
 
-  if (isForbiddenCachePath(parsed.pathname)) {
+  if (
+    rawUrl.includes("..") ||
+    parsed.pathname.includes("..") ||
+    isForbiddenCachePath(parsed.pathname)
+  ) {
     return false;
   }
 
   return (
     ALLOWLISTED_EXACT_PATHS.has(parsed.pathname) || STATIC_ASSET_EXT_PATTERN.test(parsed.pathname)
+  );
+}
+
+/**
+ * Routes where interactive security/authentication workflows occur (login, MFA,
+ * password changes, and one-time recovery-code regeneration/acknowledgment).
+ * PWA update prompts must never interrupt users on these routes.
+ */
+export function isSensitiveUpdateRoute(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
+  return (
+    normalized === "/login" ||
+    normalized.startsWith("/login/") ||
+    normalized === "/settings" ||
+    normalized.startsWith("/settings/")
   );
 }
 

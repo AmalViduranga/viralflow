@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -17,11 +18,13 @@ import { InstallAppCard } from "@/features/pwa/InstallAppCard";
 import type { BeforeInstallPromptEvent } from "@/features/pwa/PwaContext";
 import { PwaProvider } from "@/features/pwa/PwaProvider";
 import { PwaStatusBar } from "@/features/pwa/PwaStatusBar";
+import { usePwa, useSensitivePwaLock } from "@/hooks/usePwa";
 import {
   detectInstallPlatform,
   isAllowlistedStaticAssetUrl,
   isForbiddenCachePath,
   isSafeStaticCacheResponse,
+  isSensitiveUpdateRoute,
 } from "@/lib/pwaPolicy";
 import { ApiError } from "@/services/apiError";
 import type { AuthApiClient } from "@/services/authApi";
@@ -98,22 +101,34 @@ describe("PWA manifest, icons, service worker security policy, installation, and
 
     // Explicitly forbidden paths: API, auth, health, ready, cross-origin, query strings, HTML routes
     expect(isForbiddenCachePath("/api/v1/auth/me")).toBe(true);
+    expect(isForbiddenCachePath("/API/v1/auth/me")).toBe(true);
     expect(isForbiddenCachePath("/api/v1/auth/session")).toBe(true);
     expect(isForbiddenCachePath("/api/v1/auth/csrf")).toBe(true);
     expect(isForbiddenCachePath("/api/v1/auth/login")).toBe(true);
     expect(isForbiddenCachePath("/health")).toBe(true);
+    expect(isForbiddenCachePath("/HEALTH")).toBe(true);
     expect(isForbiddenCachePath("/ready")).toBe(true);
 
     expect(isAllowlistedStaticAssetUrl(`${origin}/api/v1/auth/me`, origin)).toBe(false);
     expect(isAllowlistedStaticAssetUrl(`${origin}/health`, origin)).toBe(false);
     expect(isAllowlistedStaticAssetUrl(`${origin}/ready`, origin)).toBe(false);
     expect(isAllowlistedStaticAssetUrl(`${origin}/overview`, origin)).toBe(false);
+    expect(isAllowlistedStaticAssetUrl(`${origin}/assets/../api/v1/auth/me.js`, origin)).toBe(
+      false,
+    );
     expect(isAllowlistedStaticAssetUrl(`${origin}/assets/index-abc.js?token=1`, origin)).toBe(
       false,
     );
     expect(isAllowlistedStaticAssetUrl("https://cdn.other.invalid/assets/index.js", origin)).toBe(
       false,
     );
+
+    // Sensitive routes where PWA update prompts are suppressed
+    expect(isSensitiveUpdateRoute("/login")).toBe(true);
+    expect(isSensitiveUpdateRoute("/settings")).toBe(true);
+    expect(isSensitiveUpdateRoute("/SETTINGS")).toBe(true);
+    expect(isSensitiveUpdateRoute("/overview")).toBe(false);
+    expect(isSensitiveUpdateRoute("/channels")).toBe(false);
 
     // Response header safety checks
     expect(
@@ -179,11 +194,17 @@ describe("PWA manifest, icons, service worker security policy, installation, and
       }),
     ).toBe(false);
 
-    // Verify public/sw.js enforces non-GET bypass, no-store check, and controlled SKIP_WAITING.
+    // Verify public/sw.js enforces non-GET/auth-header bypass, validated precaching, no-store check, cleanup, and controlled SKIP_WAITING.
     expect(swRaw).toContain('request.method !== "GET"');
-    expect(swRaw).toContain('pathname.startsWith("/api/")');
+    expect(swRaw).toContain('request.headers.has("authorization")');
+    expect(swRaw).toContain('request.headers.has("x-csrf-token")');
+    expect(swRaw).toContain('credentials: "omit"');
+    expect(swRaw).toContain('normalized.startsWith("/api/")');
     expect(swRaw).toContain('cacheControl.includes("no-store")');
+    expect(swRaw).toContain("caches.delete(key)");
     expect(swRaw).toContain('event.data.type === "SKIP_WAITING"');
+    expect(swRaw).not.toContain("cache.addAll");
+    expect(swRaw).not.toMatch(/addEventListener\s*\(\s*["']sync["']/);
   });
 
   it("handles native install prompts, hides install controls when installed, and detects platform guidance", async () => {
@@ -255,18 +276,22 @@ describe("PWA manifest, icons, service worker security policy, installation, and
 
     // 1. Disabled in dev -> never calls navigator.serviceWorker.register
     const { unmount } = render(
-      <PwaProvider enableServiceWorker={false} onReload={reloadSpy}>
-        <PwaStatusBar />
-      </PwaProvider>,
+      <MemoryRouter initialEntries={[ROUTES.OVERVIEW]}>
+        <PwaProvider enableServiceWorker={false} onReload={reloadSpy}>
+          <PwaStatusBar />
+        </PwaProvider>
+      </MemoryRouter>,
     );
     expect(registerSpy).not.toHaveBeenCalled();
     unmount();
 
     // 2. Enabled in production -> registers /sw.js, shows controlled update banner without auto-reload
     render(
-      <PwaProvider enableServiceWorker={true} onReload={reloadSpy}>
-        <PwaStatusBar />
-      </PwaProvider>,
+      <MemoryRouter initialEntries={[ROUTES.OVERVIEW]}>
+        <PwaProvider enableServiceWorker={true} onReload={reloadSpy}>
+          <PwaStatusBar />
+        </PwaProvider>
+      </MemoryRouter>,
     );
 
     expect(registerSpy).toHaveBeenCalledWith("/sw.js", { scope: "/", updateViaCache: "none" });
@@ -353,5 +378,173 @@ describe("PWA manifest, icons, service worker security policy, installation, and
     ).toBeInTheDocument();
     // Update banner must NOT appear on /login to avoid interrupting auth/MFA flows
     expect(screen.queryByText("Update available")).not.toBeInTheDocument();
+  });
+
+  it("suppresses PWA update prompts and blocks reload on /settings and while sensitive workflows hold a lock", async () => {
+    const user = userEvent.setup();
+    const postMessageSpy = vi.fn();
+    const reloadSpy = vi.fn();
+    let controllerChangeListener: (() => void) | null = null;
+
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        controller: {},
+        register: vi.fn(async () => ({
+          waiting: { postMessage: postMessageSpy },
+          installing: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === "controllerchange") controllerChangeListener = cb;
+        }),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    // 1. On /settings, update banner is suppressed even when a waiting worker exists,
+    // while offline mode warning still displays cleanly.
+    const { unmount } = render(
+      <MemoryRouter initialEntries={[ROUTES.SETTINGS]}>
+        <PwaProvider enableServiceWorker={true} onReload={reloadSpy}>
+          <PwaStatusBar />
+        </PwaProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Update available")).not.toBeInTheDocument();
+
+    await act(async () => {
+      setOnline(false);
+    });
+    expect(screen.getByText("Offline mode")).toBeInTheDocument();
+    await act(async () => {
+      setOnline(true);
+    });
+    unmount();
+
+    // 2. Active sensitive flow lock on any route blocks both banner and applyUpdate/reload until released.
+    function SensitiveHarness() {
+      const [locked, setLocked] = useState(true);
+      useSensitivePwaLock(locked);
+      const { applyUpdate } = usePwa();
+      return (
+        <div>
+          <PwaStatusBar />
+          <button type="button" onClick={applyUpdate}>
+            Force apply
+          </button>
+          <button type="button" onClick={() => setLocked(false)}>
+            Release lock
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={[ROUTES.OVERVIEW]}>
+        <PwaProvider enableServiceWorker={true} onReload={reloadSpy}>
+          <SensitiveHarness />
+        </PwaProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Update available")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Force apply" }));
+    expect(postMessageSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      controllerChangeListener?.();
+    });
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    // Once the sensitive workflow ends (e.g. recovery codes acknowledged), update prompt becomes available
+    await user.click(screen.getByRole("button", { name: "Release lock" }));
+    expect(await screen.findByText("Update available")).toBeInTheDocument();
+  });
+
+  it("revalidates session immediately on reconnect and clears private state if session expired offline", async () => {
+    let sessionExpired = false;
+    const getCurrentSession = vi.fn(async () => {
+      if (sessionExpired) {
+        throw new ApiError({ status: 401, code: "session_expired", message: "Session expired" });
+      }
+      return {
+        id: "00000000-0000-0000-0000-000000000010",
+        device_label: "Chrome on Windows",
+        ip_prefix: "203.0.113.0/24",
+        is_current: true,
+        created_at: "2026-12-21T09:00:00Z",
+        last_activity_at: "2026-12-21T09:20:00Z",
+        idle_expires_at: "2026-12-21T09:50:00Z",
+        absolute_expires_at: "2026-12-22T09:00:00Z",
+      };
+    });
+
+    const mockAuthApi: AuthApiClient = {
+      getCsrf: vi.fn(),
+      getMe: vi.fn(async () => ({
+        id: "00000000-0000-0000-0000-000000000001",
+        email: "demo@example.invalid",
+        is_active: true,
+        mfa_enabled: true,
+        remaining_recovery_codes: 9,
+        last_login_at: "2026-12-21T09:00:00Z",
+      })),
+      getCurrentSession,
+      listSessions: vi.fn(),
+      login: vi.fn(),
+      startMfaEnrollment: vi.fn(),
+      confirmMfaEnrollment: vi.fn(),
+      verifyMfaCode: vi.fn(),
+      redeemMfaRecoveryCode: vi.fn(),
+      logout: vi.fn(),
+      logoutAll: vi.fn(),
+      revokeSession: vi.fn(),
+      changePassword: vi.fn(),
+      regenerateRecoveryCodes: vi.fn(),
+      invalidateCsrf: vi.fn(),
+    };
+
+    const queryClient = createAppQueryClient();
+    render(
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
+          <PwaProvider enableServiceWorker={false}>
+            <AuthProvider api={mockAuthApi} pollIntervalMs={60_000}>
+              <MemoryRouter initialEntries={[ROUTES.CHANNELS]}>
+                <AppRoutes />
+              </MemoryRouter>
+            </AuthProvider>
+          </PwaProvider>
+        </QueryClientProvider>
+      </ThemeProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Channels" })).toBeInTheDocument();
+
+    // Go offline, expire the session server-side, then come back online
+    await act(async () => {
+      setOnline(false);
+    });
+    sessionExpired = true;
+
+    await act(async () => {
+      setOnline(true);
+    });
+
+    // Reconnection immediately triggers non-extending session revalidation and redirects to /login
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Sign in to ViralFlow" }),
+    ).toBeInTheDocument();
+    expect(mockAuthApi.invalidateCsrf).toHaveBeenCalled();
   });
 });

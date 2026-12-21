@@ -313,13 +313,15 @@ export function AuthProvider({
     return task;
   }, [api, queryClient, transitionToUnauthenticated]);
 
-  // Non-extending session polling: pauses in hidden tabs and revalidates upon returning.
+  // Non-extending session polling: pauses in hidden/offline tabs and revalidates upon returning or reconnecting.
   useEffect(() => {
     if (state.status !== "authenticated" || pollIntervalMs <= 0) {
       return;
     }
 
     let intervalId: ReturnType<typeof globalThis.setInterval> | null = null;
+
+    const isOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
 
     const stopPolling = () => {
       if (intervalId !== null) {
@@ -330,11 +332,11 @@ export function AuthProvider({
 
     const startPolling = () => {
       stopPolling();
-      if (isDocumentHidden()) {
+      if (isDocumentHidden() || isOffline()) {
         return;
       }
       intervalId = globalThis.setInterval(() => {
-        if (!isDocumentHidden()) {
+        if (!isDocumentHidden() && !isOffline()) {
           void revalidateSession();
         }
       }, pollIntervalMs);
@@ -344,6 +346,19 @@ export function AuthProvider({
       if (isDocumentHidden()) {
         stopPolling();
       } else {
+        if (!isOffline()) {
+          void revalidateSession();
+        }
+        startPolling();
+      }
+    };
+
+    const handleOffline = () => {
+      stopPolling();
+    };
+
+    const handleOnline = () => {
+      if (!isDocumentHidden()) {
         void revalidateSession();
         startPolling();
       }
@@ -353,11 +368,19 @@ export function AuthProvider({
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibilityChange);
     }
+    if (typeof window !== "undefined") {
+      window.addEventListener("offline", handleOffline);
+      window.addEventListener("online", handleOnline);
+    }
 
     return () => {
       stopPolling();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("offline", handleOffline);
+        window.removeEventListener("online", handleOnline);
       }
     };
   }, [pollIntervalMs, revalidateSession, state.status]);

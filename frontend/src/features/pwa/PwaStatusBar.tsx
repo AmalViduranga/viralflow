@@ -1,24 +1,35 @@
 import { RefreshCw, Wifi, WifiOff } from "lucide-react";
+import { useLocation } from "react-router";
 
 import { Alert, Button } from "@/components/ui";
 import { usePwa } from "@/hooks/usePwa";
+import { isSensitiveUpdateRoute } from "@/lib/pwaPolicy";
 
 /**
  * Non-intrusive connectivity and controlled app-update bar rendered inside AppShell.
- * Never mounted on /login so login, MFA enrollment, TOTP verification, and one-time
- * recovery-code workflows are never interrupted by update prompts or reloads.
+ * Suppresses update prompts on sensitive routes (/login, /settings) and whenever an
+ * active sensitive security workflow (login, MFA, password change, or recovery-code
+ * regeneration/display) holds a lock so those flows are never interrupted by reloads.
  */
 export function PwaStatusBar() {
+  const location = useLocation();
   const {
     isOnline,
     justReconnected,
     updateAvailable,
     isApplyingUpdate,
+    isSensitiveFlowActive,
     applyUpdate,
     dismissUpdate,
   } = usePwa();
 
-  if (isOnline && !justReconnected && !updateAvailable) {
+  const showUpdateBanner =
+    isOnline &&
+    updateAvailable &&
+    !isSensitiveFlowActive &&
+    !isSensitiveUpdateRoute(location.pathname);
+
+  if (isOnline && !justReconnected && !showUpdateBanner) {
     return null;
   }
 
@@ -45,7 +56,7 @@ export function PwaStatusBar() {
         </Alert>
       )}
 
-      {isOnline && updateAvailable && (
+      {showUpdateBanner && (
         <Alert variant="info" title="Update available">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span>A newer version of ViralFlow is ready. Reload when convenient to update.</span>

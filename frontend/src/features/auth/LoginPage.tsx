@@ -19,9 +19,12 @@ import { LoginForm } from "@/features/auth/LoginForm";
 import { MfaEnrollmentFlow } from "@/features/auth/MfaEnrollmentFlow";
 import { MfaVerificationFlow } from "@/features/auth/MfaVerificationFlow";
 import { useAuth } from "@/hooks/useAuth";
+import { useSensitivePwaLock } from "@/hooks/usePwa";
 import { sanitizeRedirectPath } from "@/lib/redirects";
 
 export function LoginPage() {
+  useSensitivePwaLock(true);
+
   const {
     status,
     pendingChallenge,

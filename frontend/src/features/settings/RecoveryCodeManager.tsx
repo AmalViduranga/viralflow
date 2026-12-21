@@ -26,6 +26,7 @@ import { OTP_CODE_LENGTH } from "@/features/auth/otp";
 import { OtpCodeInput } from "@/features/auth/OtpCodeInput";
 import { useRetryCountdown } from "@/features/auth/useCountdown";
 import { useAuth } from "@/hooks/useAuth";
+import { useSensitivePwaLock } from "@/hooks/usePwa";
 import { isApiError, isAuthFailureError, isBackendUnavailableError } from "@/services/apiError";
 
 export function RecoveryCodeManager() {
@@ -54,6 +55,14 @@ export function RecoveryCodeManager() {
   const ackCheckboxId = useId();
 
   const { remainingSeconds, isCoolingDown, startCountdown, resetCountdown } = useRetryCountdown();
+
+  useSensitivePwaLock(
+    isSubmitting ||
+      confirmOpen ||
+      generatedCodes !== null ||
+      currentPassword.length > 0 ||
+      totpCode.length > 0,
+  );
 
   useEffect(() => {
     return () => {

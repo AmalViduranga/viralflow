@@ -40,6 +40,7 @@ export function PwaProvider({
   const [waitingWorker, setWaitingWorker] = useState<ServiceWorker | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [isApplyingUpdate, setIsApplyingUpdate] = useState(false);
+  const [sensitiveFlowCount, setSensitiveFlowCount] = useState(0);
 
   const [isOnline, setIsOnline] = useState<boolean>(getInitialOnline);
   const [justReconnected, setJustReconnected] = useState(false);
@@ -47,6 +48,7 @@ export function PwaProvider({
   const wasOfflineRef = useRef(!getInitialOnline());
   const reconnectTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const userRequestedReloadRef = useRef(false);
+  const sensitiveFlowCountRef = useRef(0);
   const onReloadRef = useRef(onReload);
 
   useEffect(() => {
@@ -148,8 +150,8 @@ export function PwaProvider({
     let cleanupInstalling: (() => void) | null = null;
 
     const handleControllerChange = () => {
-      // Only reload when the administrator explicitly accepted an update.
-      if (userRequestedReloadRef.current) {
+      // Only reload when the administrator explicitly accepted an update and no sensitive flow is active.
+      if (userRequestedReloadRef.current && sensitiveFlowCountRef.current === 0) {
         userRequestedReloadRef.current = false;
         onReloadRef.current();
       }
@@ -216,8 +218,22 @@ export function PwaProvider({
     }
   }, [deferredPrompt, isInstalled]);
 
+  const registerSensitiveFlow = useCallback(() => {
+    sensitiveFlowCountRef.current += 1;
+    setSensitiveFlowCount(sensitiveFlowCountRef.current);
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      sensitiveFlowCountRef.current = Math.max(0, sensitiveFlowCountRef.current - 1);
+      setSensitiveFlowCount(sensitiveFlowCountRef.current);
+    };
+  }, []);
+
   const applyUpdate = useCallback(() => {
-    if (!waitingWorker || isApplyingUpdate) {
+    if (!waitingWorker || isApplyingUpdate || sensitiveFlowCountRef.current > 0) {
       return;
     }
     setIsApplyingUpdate(true);
@@ -243,6 +259,8 @@ export function PwaProvider({
       isApplyingUpdate,
       applyUpdate,
       dismissUpdate,
+      isSensitiveFlowActive: sensitiveFlowCount > 0,
+      registerSensitiveFlow,
       isOnline,
       justReconnected,
     }),
@@ -258,6 +276,8 @@ export function PwaProvider({
       isPromptingInstall,
       justReconnected,
       promptInstall,
+      registerSensitiveFlow,
+      sensitiveFlowCount,
       updateDismissed,
       waitingWorker,
     ],

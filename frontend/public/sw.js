@@ -31,13 +31,14 @@ const ALLOWLISTED_EXACT_PATHS = new Set(PRECACHE_URLS);
 const STATIC_ASSET_EXT_PATTERN = /^\/assets\/[A-Za-z0-9._-]+\.(?:js|css|woff2|svg|png)$/;
 
 function isForbiddenPath(pathname) {
+  const normalized = pathname.toLowerCase();
   return (
-    pathname === "/api" ||
-    pathname.startsWith("/api/") ||
-    pathname === "/health" ||
-    pathname.startsWith("/health/") ||
-    pathname === "/ready" ||
-    pathname.startsWith("/ready/")
+    normalized === "/api" ||
+    normalized.startsWith("/api/") ||
+    normalized === "/health" ||
+    normalized.startsWith("/health/") ||
+    normalized === "/ready" ||
+    normalized.startsWith("/ready/")
   );
 }
 
@@ -48,7 +49,7 @@ function isAllowlistedStaticUrl(url) {
   if (url.search !== "") {
     return false;
   }
-  if (isForbiddenPath(url.pathname)) {
+  if (url.pathname.includes("..") || isForbiddenPath(url.pathname)) {
     return false;
   }
   return ALLOWLISTED_EXACT_PATHS.has(url.pathname) || STATIC_ASSET_EXT_PATTERN.test(url.pathname);
@@ -76,7 +77,20 @@ function isSafeToCacheResponse(response, pathname) {
 }
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)));
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      for (const precachePath of PRECACHE_URLS) {
+        const response = await fetch(precachePath, {
+          cache: "reload",
+          credentials: "omit",
+        });
+        if (!isSafeToCacheResponse(response, precachePath)) {
+          throw new Error("Unsafe precache response rejected for " + precachePath);
+        }
+        await cache.put(precachePath, response);
+      }
+    }),
+  );
 });
 
 self.addEventListener("activate", (event) => {
@@ -103,8 +117,12 @@ self.addEventListener("message", (event) => {
 self.addEventListener("fetch", (event) => {
   const request = event.request;
 
-  // Never intercept or queue state-changing or non-GET requests.
-  if (request.method !== "GET") {
+  // Never intercept or queue state-changing or non-GET requests, or requests carrying auth headers.
+  if (
+    request.method !== "GET" ||
+    request.headers.has("authorization") ||
+    request.headers.has("x-csrf-token")
+  ) {
     return;
   }
 
@@ -124,7 +142,9 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request).catch(async () => {
-        const fallback = await caches.match(OFFLINE_FALLBACK_URL);
+        const cache = await caches.open(CACHE_NAME);
+        const fallback =
+          (await cache.match(OFFLINE_FALLBACK_URL)) || (await caches.match(OFFLINE_FALLBACK_URL));
         if (fallback) {
           return fallback;
         }

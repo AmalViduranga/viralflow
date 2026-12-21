@@ -19,6 +19,8 @@ export interface PwaContextValue {
   isApplyingUpdate: boolean;
   applyUpdate: () => void;
   dismissUpdate: () => void;
+  isSensitiveFlowActive: boolean;
+  registerSensitiveFlow: () => () => void;
   isOnline: boolean;
   justReconnected: boolean;
 }
