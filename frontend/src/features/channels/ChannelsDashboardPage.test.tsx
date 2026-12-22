@@ -320,6 +320,18 @@ function createMockChannelsApi(overrides?: Partial<ChannelsApiClient>): Channels
   return {
     listChannels: vi.fn(async () => defaultList),
     getChannel: vi.fn(async () => TWISTLOOP_DETAIL),
+    createChannel: vi.fn(async () => TWISTLOOP_DETAIL),
+    updateChannel: vi.fn(async () => TWISTLOOP_DETAIL),
+    getChannelSettings: vi.fn(async () => ({
+      channel_id: TWISTLOOP_DETAIL.id,
+      ...TWISTLOOP_DETAIL.settings!,
+      execution_readiness: TWISTLOOP_SCHEDULE.execution_readiness,
+    })),
+    updateChannelSettings: vi.fn(async () => ({
+      channel_id: TWISTLOOP_DETAIL.id,
+      ...TWISTLOOP_DETAIL.settings!,
+      execution_readiness: TWISTLOOP_SCHEDULE.execution_readiness,
+    })),
     getChannelSchedule: vi.fn(async () => TWISTLOOP_SCHEDULE),
     getNicheCatalog: vi.fn(async () => SYNTHETIC_NICHE_CATALOG),
     activateChannel: vi.fn(),
@@ -387,22 +399,30 @@ describe("VF-033 Channels Dashboard & Detail Experience", () => {
 
     renderChannelsApp(api);
 
-    expect(await screen.findByText("No channels configured yet")).toBeInTheDocument();
+    expect(await screen.findByText("Create your first channel")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /create channel/i }).length).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(screen.queryByText(/channel editor upcoming/i)).not.toBeInTheDocument();
     expect(screen.getByText("0 channels")).toBeInTheDocument();
     expect(window.localStorage.length).toBe(0);
     expect(api.getChannel).not.toHaveBeenCalled();
     expect(api.getChannelSchedule).not.toHaveBeenCalled();
   });
 
-  it("renders populated cards with pending vs connected destination badges without N+1 calls", async () => {
+  it("renders populated cards with All Channels tab, recognizable platform icons, and pending vs connected destination badges without N+1 calls", async () => {
     const api = createMockChannelsApi();
     renderChannelsApp(api);
 
     expect(await screen.findByText("TwistLoop")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /all channels/i })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /active & draft/i })).not.toBeInTheDocument();
     expect(screen.getByText("NightSignal Files")).toBeInTheDocument();
     expect(screen.getByText("2 pending OAuth")).toBeInTheDocument();
     expect(screen.getByText("1 connected")).toBeInTheDocument();
-    expect(screen.getByText("No destinations")).toBeInTheDocument();
+    expect(screen.getByText("Not configured")).toBeInTheDocument();
+    expect(screen.getAllByText("YouTube").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Facebook").length).toBeGreaterThanOrEqual(1);
 
     // Zero per-card detail or schedule fetches on the dashboard list.
     expect(api.getChannel).not.toHaveBeenCalled();

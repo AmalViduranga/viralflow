@@ -6,12 +6,28 @@ import type {
   ChannelListParams,
   ChannelListResponse,
   ChannelScheduleResponse,
+  ChannelSettingsResponse,
+  CreateChannelRequest,
   NicheCatalogResponse,
+  UpdateChannelRequest,
+  UpdateChannelSettingsRequest,
 } from "@/types/channels";
 
 export interface ChannelsApiClient {
   listChannels: (params?: ChannelListParams, signal?: AbortSignal) => Promise<ChannelListResponse>;
   getChannel: (channelId: string, signal?: AbortSignal) => Promise<ChannelDetail>;
+  createChannel: (payload: CreateChannelRequest, signal?: AbortSignal) => Promise<ChannelDetail>;
+  updateChannel: (
+    channelId: string,
+    payload: UpdateChannelRequest,
+    signal?: AbortSignal,
+  ) => Promise<ChannelDetail>;
+  getChannelSettings: (channelId: string, signal?: AbortSignal) => Promise<ChannelSettingsResponse>;
+  updateChannelSettings: (
+    channelId: string,
+    payload: UpdateChannelSettingsRequest,
+    signal?: AbortSignal,
+  ) => Promise<ChannelSettingsResponse>;
   getChannelSchedule: (channelId: string, signal?: AbortSignal) => Promise<ChannelScheduleResponse>;
   getNicheCatalog: (signal?: AbortSignal) => Promise<NicheCatalogResponse>;
   activateChannel: (
@@ -119,6 +135,46 @@ export function createChannelsApi(client: ApiClient = apiClient): ChannelsApiCli
         method: "GET",
         signal,
       });
+    },
+
+    createChannel(payload, signal) {
+      return client.request<ChannelDetail>("/channels", {
+        method: "POST",
+        body: payload,
+        csrfScope: "session",
+        signal,
+      });
+    },
+
+    updateChannel(channelId, payload, signal) {
+      return client.request<ChannelDetail>(`/channels/${encodeSegment(channelId)}`, {
+        method: "PATCH",
+        body: payload,
+        csrfScope: "session",
+        signal,
+      });
+    },
+
+    getChannelSettings(channelId, signal) {
+      return client.request<ChannelSettingsResponse>(
+        `/channels/${encodeSegment(channelId)}/settings`,
+        {
+          method: "GET",
+          signal,
+        },
+      );
+    },
+
+    updateChannelSettings(channelId, payload, signal) {
+      return client.request<ChannelSettingsResponse>(
+        `/channels/${encodeSegment(channelId)}/settings`,
+        {
+          method: "PATCH",
+          body: payload,
+          csrfScope: "session",
+          signal,
+        },
+      );
     },
 
     getChannelSchedule(channelId, signal) {

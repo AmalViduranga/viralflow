@@ -2,7 +2,7 @@
 
 Admin web application for managing ViralFlow channels, editorial workflows, content approvals, publishing schedules, and analytics.
 
-> **Status:** Milestone 03 (`VF-017`–`VF-026`, merged into `dev` via PR #29) and Milestone 04 `VF-033` (Channel Management Dashboard & Lifecycle Controls on `feature/channel-management`) are implemented. Includes frontend tooling, ViralFlow UI Design V1, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, interactive login / MFA enrollment / TOTP verification / recovery interfaces, live Overview system health dashboard, multi-device session & administrator security settings UI, **live `/channels` multi-channel dashboard & `/channels/:channelId` detail workspace with confirmed lifecycle actions (`activate`, `pause`, `resume`, `archive`, `reactivate`)**, secure static-only Progressive Web App (PWA) support, and `.github/workflows/frontend-ci.yml`. Channel creation/editing forms (`VF-034`), live header `ChannelSelector` / Overview channel summaries (`VF-035`), and physical mobile device PWA installation on HTTPS EC2/Caddy remain pending.
+> **Status:** Milestone 03 (`VF-017`–`VF-026`, merged into `dev` via PR #29) and Milestone 04 `VF-033` + `VF-034A` (Channel Management Dashboard, Lifecycle Controls, and Guided Channel Creation & Editing Wizard Steps 1–4 on `feature/channel-management`) are implemented. Includes frontend tooling, ViralFlow UI Design V1, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, interactive login / MFA enrollment / TOTP verification / recovery interfaces, live Overview system health dashboard, multi-device session & administrator security settings UI, **live `/channels`, `/channels/new`, `/channels/:channelId`, and `/channels/:channelId/edit` multi-channel workspace with confirmed lifecycle actions (`activate`, `pause`, `resume`, `archive`, `reactivate`), 4-step creation/editing wizard (General, Audience, Content, Video Style), and route-level lazy loading**, secure static-only Progressive Web App (PWA) support, and `.github/workflows/frontend-ci.yml`. Wizard Steps 5–8 (`VF-034B`: Automation, Schedule, Platforms, Review), live header `ChannelSelector` / Overview channel summaries (`VF-035`), and physical mobile device PWA installation on HTTPS EC2/Caddy remain pending.
 
 ## Implemented Tooling & Stack (`VF-017`–`VF-026`)
 
@@ -61,15 +61,16 @@ frontend/
 │   │   └── ui/                     # Alert, Badge, Button, Card, ConfirmDialog, Input, Logo, Skeleton, ThemeToggle
 │   ├── features/
 │   │   ├── auth/                   # AuthContext, AuthProvider, AuthGuardBoundary, LoginPage, LoginForm, MfaEnrollmentFlow, MfaVerificationFlow, OtpCodeInput
+│   │   ├── channels/               # ChannelsDashboardPage, ChannelCard, PlatformBadges, ChannelDetailPage (lazy), LifecycleActionDialog, wizard/ (ChannelWizardPage lazy, Steps 1–4)
 │   │   ├── dashboard/              # OverviewPage, ChannelsPage, useSystemHealth
 │   │   ├── pwa/                    # PwaContext, PwaProvider, InstallAppCard, PwaStatusBar
 │   │   └── settings/               # SessionsPage, SettingsPage, PasswordChangeForm, RecoveryCodeManager
 │   ├── hooks/                      # useAuth, usePwa, useSensitivePwaLock, useTheme
 │   ├── lib/                        # cn, env, pwaPolicy, redirects, sidebar, theme (+ unit tests)
-│   ├── services/                   # apiClient, apiError, authApi, csrf, healthApi (+ unit tests)
+│   ├── services/                   # apiClient, apiError, authApi, channelsApi, csrf, healthApi (+ unit tests)
 │   ├── styles/index.css            # Tailwind CSS v4 + ViralFlow Dark/Light tokens
 │   ├── test/setup.ts               # Vitest + Testing Library setup
-│   ├── types/                      # auth.ts, env.ts, health.ts
+│   ├── types/                      # auth.ts, channels.ts, env.ts, health.ts
 │   └── main.tsx                    # Entry point (self-hosted fonts + ThemeProvider)
 ├── .env.example                    # Public non-secret config template
 ├── .gitignore                      # Ignores isolated project-local .tools/ Node runtime

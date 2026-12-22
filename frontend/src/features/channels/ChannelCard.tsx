@@ -16,13 +16,12 @@ import { Badge, Button, Card } from "@/components/ui";
 import {
   AUTOMATION_MODE_LABELS,
   CHANNEL_STATUS_META,
-  formatDestinationReadinessLabel,
   formatNicheLabel,
-  formatPlatformLabel,
   getAllowedLifecycleActions,
   getChannelInitials,
   LIFECYCLE_ACTION_META,
 } from "@/features/channels/channelFormatters";
+import { DestinationReadinessRow } from "@/features/channels/PlatformBadges";
 import { cn } from "@/lib/cn";
 import type { ChannelLifecycleAction, ChannelListItem, NicheMetadataItem } from "@/types/channels";
 
@@ -57,7 +56,6 @@ export function ChannelCard({
   onRequestLifecycleAction,
 }: ChannelCardProps) {
   const statusMeta = CHANNEL_STATUS_META[channel.status];
-  const destinationMeta = formatDestinationReadinessLabel(channel.destination_summary);
   const allowedActions = getAllowedLifecycleActions(channel.status);
   const primaryAction = allowedActions[0];
   const secondaryAction = allowedActions[1];
@@ -70,8 +68,6 @@ export function ChannelCard({
   const audienceSummary = `${channel.language.toUpperCase()} · ${visibleRegions}${
     extraRegionCount > 0 ? ` +${extraRegionCount}` : ""
   }`;
-
-  const platforms = channel.destination_summary.platforms;
 
   return (
     <Card
@@ -164,20 +160,13 @@ export function ChannelCard({
             </dd>
           </div>
 
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <dt className="flex items-center gap-1.5 text-foreground-muted">
               <Share2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Platforms</span>
             </dt>
-            <dd className="flex min-w-0 items-center gap-1.5">
-              {platforms.length > 0 && (
-                <span className="truncate text-[11px] text-foreground-secondary">
-                  {platforms.map(formatPlatformLabel).join(", ")}
-                </span>
-              )}
-              <Badge variant={destinationMeta.variant} className="shrink-0 px-2 py-0 text-[11px]">
-                {destinationMeta.label}
-              </Badge>
+            <dd className="min-w-0">
+              <DestinationReadinessRow summary={channel.destination_summary} />
             </dd>
           </div>
         </dl>

@@ -47,7 +47,7 @@ export function ChannelSelector() {
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={menuId}
-        className="min-h-[38px] max-w-[170px] gap-2 px-2.5 sm:max-w-[220px] sm:px-3"
+        className="min-h-[40px] max-w-[132px] gap-1.5 px-2 sm:max-w-[220px] sm:gap-2 sm:px-3"
       >
         <Tv className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
         <span className="truncate text-xs font-medium">No channels</span>

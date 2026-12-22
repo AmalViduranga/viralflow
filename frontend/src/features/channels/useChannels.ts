@@ -4,7 +4,15 @@ import { CHANNELS_QUERY_KEYS } from "@/app/queryClient";
 import { useAuth } from "@/hooks/useAuth";
 import { isApiError, isAuthFailureError } from "@/services/apiError";
 import { channelsApi as defaultChannelsApi, type ChannelsApiClient } from "@/services/channelsApi";
-import type { ChannelDetail, ChannelLifecycleAction, ChannelListParams } from "@/types/channels";
+import type {
+  ChannelDetail,
+  ChannelLifecycleAction,
+  ChannelListParams,
+  ChannelSettingsResponse,
+  CreateChannelRequest,
+  UpdateChannelRequest,
+  UpdateChannelSettingsRequest,
+} from "@/types/channels";
 
 export interface ChannelLifecycleMutationVariables {
   readonly channelId: string;
@@ -82,6 +90,106 @@ export function useChannelDetail(
       }
     },
     staleTime: 0,
+  });
+}
+
+export function useChannelSettings(
+  channelId: string | undefined,
+  enabled: boolean,
+  api: ChannelsApiClient = defaultChannelsApi,
+) {
+  const { handleUnauthorized } = useAuth();
+
+  return useQuery({
+    queryKey: CHANNELS_QUERY_KEYS.settings(channelId ?? ""),
+    enabled: Boolean(channelId) && enabled,
+    queryFn: async ({ signal }) => {
+      try {
+        return await api.getChannelSettings(channelId!, signal);
+      } catch (error) {
+        if (isApiError(error) && isAuthFailureError(error)) {
+          handleUnauthorized(error);
+        }
+        throw error;
+      }
+    },
+    staleTime: 0,
+  });
+}
+
+export function useCreateChannelMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<ChannelDetail, unknown, CreateChannelRequest>({
+    retry: false,
+    mutationFn: (payload) => api.createChannel(payload),
+    onSuccess: async (created) => {
+      queryClient.setQueryData(CHANNELS_QUERY_KEYS.detail(created.id), created);
+      await queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() });
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
+}
+
+export function useUpdateChannelMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    ChannelDetail,
+    unknown,
+    { readonly channelId: string; readonly payload: UpdateChannelRequest }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, payload }) => api.updateChannel(channelId, payload),
+    onSuccess: async (updated) => {
+      queryClient.setQueryData(CHANNELS_QUERY_KEYS.detail(updated.id), updated);
+      await queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() });
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
+}
+
+export function useUpdateChannelSettingsMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    ChannelSettingsResponse,
+    unknown,
+    { readonly channelId: string; readonly payload: UpdateChannelSettingsRequest }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, payload }) => api.updateChannelSettings(channelId, payload),
+    onSuccess: async (updatedSettings) => {
+      queryClient.setQueryData(
+        CHANNELS_QUERY_KEYS.settings(updatedSettings.channel_id),
+        updatedSettings,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.detail(updatedSettings.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.schedule(updatedSettings.channel_id),
+        }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
   });
 }
 

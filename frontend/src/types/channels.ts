@@ -202,3 +202,109 @@ export interface ChannelLifecycleActionRequest {
   version: number;
   reason?: string;
 }
+
+export type ContentStyle =
+  "fast_paced" | "storytelling" | "documentary" | "meme_punchline" | "explainer" | "commentary";
+
+export type ContentTone =
+  "humorous" | "suspenseful" | "informative" | "conversational" | "dramatic" | "energetic";
+
+export type HookStyle =
+  | "curiosity_question"
+  | "bold_statement"
+  | "shock_twist"
+  | "visual_cold_open"
+  | "listicle_countdown";
+
+export type AudienceAgeGroup = "general" | "teens_and_adults" | "adults_18_plus";
+
+export type ContentSafetyLevel = "strict" | "standard";
+
+export type AspectRatio = "9:16";
+
+export type TtsVoiceProfile =
+  | "energetic_neutral"
+  | "calm_narrator"
+  | "dramatic_storyteller"
+  | "conversational_warm"
+  | "deadpan_comedy";
+
+export type NarrationStyle = "single_narrator" | "fast_cuts" | "dialogue_beats";
+
+export type MusicMood = "none" | "upbeat" | "suspense" | "ambient" | "dramatic" | "comedic";
+
+export type SubtitleStyle = "bold_centered" | "minimal_lower" | "karaoke_highlight";
+
+export type VisualStyle =
+  "kinetic_typography" | "illustrated_cards" | "hybrid_stock" | "minimal_motion";
+
+export type WatermarkPosition = "top_left" | "top_right" | "bottom_left" | "bottom_right";
+
+export interface ContentPreferencesPatch {
+  schema_version?: 1;
+  style?: ContentStyle | null;
+  tone?: ContentTone | null;
+  topic_preferences?: string[];
+  excluded_topics?: string[];
+  hook_style?: HookStyle | null;
+  cta_template?: string | null;
+  audience_age_group?: AudienceAgeGroup | null;
+  require_originality_check?: boolean;
+  ai_disclosure_required?: boolean;
+  content_safety_level?: ContentSafetyLevel;
+}
+
+export interface MediaPreferencesPatch {
+  schema_version?: 1;
+  aspect_ratio?: AspectRatio;
+  tts_voice_profile?: TtsVoiceProfile | null;
+  tts_speaking_rate?: number;
+  narration_style?: NarrationStyle | null;
+  music_mood?: MusicMood;
+  music_volume_db?: number;
+  subtitles_enabled?: boolean;
+  subtitle_style?: SubtitleStyle | null;
+  subtitle_highlight_keywords?: boolean;
+  visual_style?: VisualStyle | null;
+  watermark_enabled?: boolean;
+  watermark_position?: WatermarkPosition | null;
+}
+
+export interface CreateChannelRequest {
+  display_name: string;
+  slug: string;
+  description?: string | null;
+  categories?: string[];
+  custom_niches?: CustomNicheDefinition[];
+  language?: string;
+  target_regions?: string[];
+  timezone?: string;
+  branding_config?: ChannelBrandingConfig | null;
+}
+
+export interface UpdateChannelRequest {
+  version: number;
+  display_name?: string;
+  slug?: string;
+  description?: string | null;
+  branding_config?: ChannelBrandingConfig | null;
+}
+
+export interface UpdateChannelSettingsRequest {
+  version: number;
+  language?: string;
+  target_regions?: string[];
+  timezone?: string;
+  categories?: string[];
+  custom_niches?: CustomNicheDefinition[];
+  min_duration_seconds?: number;
+  target_duration_seconds?: number;
+  max_duration_seconds?: number;
+  content_preferences?: ContentPreferencesPatch;
+  media_preferences?: MediaPreferencesPatch;
+}
+
+export interface ChannelSettingsResponse extends ChannelSettingsSummary {
+  channel_id: string;
+  execution_readiness: ExecutionReadiness;
+}

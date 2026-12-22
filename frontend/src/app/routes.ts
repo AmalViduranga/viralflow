@@ -11,13 +11,19 @@ export const ROUTES = {
   LOGIN: "/login",
   OVERVIEW: "/overview",
   CHANNELS: "/channels",
+  CHANNEL_NEW: "/channels/new",
   CHANNEL_DETAIL: "/channels/:channelId",
+  CHANNEL_EDIT: "/channels/:channelId/edit",
   SESSIONS: "/sessions",
   SETTINGS: "/settings",
 } as const;
 
 export function channelDetailPath(channelId: string): string {
   return `${ROUTES.CHANNELS}/${encodeURIComponent(channelId)}`;
+}
+
+export function channelEditPath(channelId: string): string {
+  return `${ROUTES.CHANNELS}/${encodeURIComponent(channelId)}/edit`;
 }
 
 export type AppRoutePath = (typeof ROUTES)[keyof typeof ROUTES];
@@ -98,6 +104,12 @@ export function getRouteTitle(pathname: string): string {
   const matched = NAV_ITEMS.find((item) => item.path === pathname);
   if (matched) {
     return matched.label;
+  }
+  if (pathname === ROUTES.CHANNEL_NEW) {
+    return "Create channel";
+  }
+  if (pathname.startsWith(`${ROUTES.CHANNELS}/`) && pathname.endsWith("/edit")) {
+    return "Edit channel";
   }
   if (pathname.startsWith(`${ROUTES.CHANNELS}/`)) {
     return "Channel details";

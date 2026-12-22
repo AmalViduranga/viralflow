@@ -19,6 +19,7 @@ export const CHANNELS_QUERY_KEYS = {
   list: (params: Record<string, unknown>) => ["channels", "list", params] as const,
   details: () => ["channels", "detail"] as const,
   detail: (channelId: string) => ["channels", "detail", channelId] as const,
+  settings: (channelId: string) => ["channels", "settings", channelId] as const,
   schedule: (channelId: string) => ["channels", "schedule", channelId] as const,
 };
 

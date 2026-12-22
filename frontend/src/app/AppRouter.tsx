@@ -1,14 +1,40 @@
+import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router";
 
 import { ROUTES } from "@/app/routes";
 import { AppShell, NotFoundPage } from "@/components/layout";
+import { PageContainer } from "@/components/layout/PageContainer";
+import { Skeleton } from "@/components/ui";
 import { AuthGuardBoundary } from "@/features/auth/AuthGuardBoundary";
 import { LoginPage } from "@/features/auth/LoginPage";
-import { ChannelDetailPage } from "@/features/channels/ChannelDetailPage";
 import { ChannelsPage } from "@/features/dashboard/ChannelsPage";
 import { OverviewPage } from "@/features/dashboard/OverviewPage";
 import { SessionsPage } from "@/features/settings/SessionsPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
+
+// Route-level code splitting keeps heavy channel creation/editing forms and detail
+// modules out of the initial login and overview bundles.
+const ChannelDetailPage = lazy(() =>
+  import("@/features/channels/ChannelDetailPage").then((mod) => ({
+    default: mod.ChannelDetailPage,
+  })),
+);
+const ChannelWizardPage = lazy(() =>
+  import("@/features/channels/wizard/ChannelWizardPage").then((mod) => ({
+    default: mod.ChannelWizardPage,
+  })),
+);
+
+function RouteLoadingFallback() {
+  return (
+    <PageContainer title="Loading workspace" description="Preparing channel configuration view.">
+      <div className="space-y-4" aria-busy="true">
+        <Skeleton className="h-24 w-full rounded-2xl" />
+        <Skeleton className="h-56 w-full rounded-2xl" />
+      </div>
+    </PageContainer>
+  );
+}
 
 export function AppRoutes() {
   return (
@@ -22,7 +48,30 @@ export function AppRoutes() {
         <Route element={<AppShell />}>
           <Route path={ROUTES.OVERVIEW} element={<OverviewPage />} />
           <Route path={ROUTES.CHANNELS} element={<ChannelsPage />} />
-          <Route path={ROUTES.CHANNEL_DETAIL} element={<ChannelDetailPage />} />
+          <Route
+            path={ROUTES.CHANNEL_NEW}
+            element={
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <ChannelWizardPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path={ROUTES.CHANNEL_DETAIL}
+            element={
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <ChannelDetailPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path={ROUTES.CHANNEL_EDIT}
+            element={
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <ChannelWizardPage />
+              </Suspense>
+            }
+          />
           <Route path={ROUTES.SESSIONS} element={<SessionsPage />} />
           <Route path={ROUTES.SETTINGS} element={<SettingsPage />} />
         </Route>

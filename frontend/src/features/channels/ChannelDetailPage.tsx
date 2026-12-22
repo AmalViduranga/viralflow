@@ -6,18 +6,18 @@ import {
   Lock,
   Palette,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
   Share2,
   ShieldAlert,
-  SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 
-import { ROUTES } from "@/app/routes";
+import { channelEditPath, ROUTES } from "@/app/routes";
 import { PageContainer } from "@/components/layout/PageContainer";
 import {
   Alert,
@@ -318,11 +318,20 @@ export function ChannelDetailPage({ api = defaultChannelsApi }: ChannelDetailPag
               </div>
             </div>
 
-            {/* Context-aware lifecycle controls */}
+            {/* Context-aware lifecycle & edit controls */}
             <div
               className="flex flex-wrap items-center gap-2 lg:shrink-0"
               aria-label="Channel lifecycle actions"
             >
+              {channel.status !== "archived" && (
+                <Link
+                  to={channelEditPath(channel.id)}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-border bg-surface-secondary px-4 text-sm font-medium text-foreground transition-colors hover:border-accent/50 hover:bg-accent-surface hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+                >
+                  <Pencil className="h-4 w-4" aria-hidden="true" />
+                  <span>{channel.status === "draft" ? "Resume setup" : "Edit settings"}</span>
+                </Link>
+              )}
               {allowedActions.map((action, index) => {
                 const meta = LIFECYCLE_ACTION_META[action];
                 return (
@@ -725,16 +734,27 @@ export function ChannelDetailPage({ api = defaultChannelsApi }: ChannelDetailPag
               )}
             </dl>
 
-            <div className="rounded-xl border border-border bg-surface-secondary/50 p-3 text-foreground-secondary">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <SlidersHorizontal className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                <span>Configuration editing</span>
+            {channel.status === "archived" ? (
+              <div className="rounded-xl border border-border bg-surface-secondary/50 p-3 text-foreground-secondary">
+                <p className="font-medium text-foreground">Editing locked while archived</p>
+                <p className="mt-1 leading-relaxed">
+                  Reactivate this channel to Paused before modifying branding, audience, content, or
+                  video preferences.
+                </p>
               </div>
-              <p className="mt-1 leading-relaxed">
-                Channel creation and full settings, schedule, and destination editors are scheduled
-                for the next workspace update.
-              </p>
-            </div>
+            ) : (
+              <Link
+                to={channelEditPath(channel.id)}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-border bg-surface-secondary px-4 text-xs font-medium text-foreground transition-colors hover:border-accent/50 hover:bg-accent-surface hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {channel.status === "draft"
+                    ? "Continue channel setup"
+                    : "Edit general, audience, content & video"}
+                </span>
+              </Link>
+            )}
           </CardContent>
         </Card>
       </div>

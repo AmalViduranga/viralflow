@@ -124,4 +124,69 @@ describe("channelsApi client", () => {
         err instanceof ApiError && err.status === 409 && err.code === "channel_archived",
     );
   });
+
+  it("supports channel creation, general update, and settings get/patch with session CSRF", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/auth/csrf") {
+        return jsonResponse({ csrf_token: "wizard-csrf-token" });
+      }
+      if (url === "/api/v1/channels" && init?.method === "POST") {
+        return jsonResponse(
+          { id: "ch-new", slug: "fresh-draft", version: 1, status: "draft" },
+          201,
+        );
+      }
+      if (url === "/api/v1/channels/ch-new" && init?.method === "PATCH") {
+        return jsonResponse(
+          { detail: { code: "slug_already_exists", message: "Slug already exists." } },
+          409,
+        );
+      }
+      if (url === "/api/v1/channels/ch-new/settings" && init?.method === "GET") {
+        return jsonResponse({ channel_id: "ch-new", language: "en", version: 1 });
+      }
+      if (url === "/api/v1/channels/ch-new/settings" && init?.method === "PATCH") {
+        return jsonResponse({ channel_id: "ch-new", language: "es", version: 2 });
+      }
+      throw new Error(`Unexpected call: ${init?.method} ${url}`);
+    });
+
+    const client = new ApiClient({ baseUrl: "/api/v1", fetchImpl: fetchMock });
+    const api = createChannelsApi(client);
+
+    const created = await api.createChannel({
+      display_name: "Fresh Draft",
+      slug: "fresh-draft",
+    });
+    expect(created.id).toBe("ch-new");
+
+    await expect(
+      api.updateChannel("ch-new", { version: 1, slug: "duplicate-slug" }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError && err.status === 409 && err.code === "slug_already_exists",
+    );
+
+    const settings = await api.getChannelSettings("ch-new");
+    expect(settings.language).toBe("en");
+
+    const updated = await api.updateChannelSettings("ch-new", {
+      version: 1,
+      language: "es",
+    });
+    expect(updated.version).toBe(2);
+
+    const postCall = fetchMock.mock.calls.find(
+      ([u, i]) => u === "/api/v1/channels" && i?.method === "POST",
+    );
+    expect((postCall?.[1]?.headers as Headers).get("X-CSRF-Token")).toBe("wizard-csrf-token");
+
+    const patchSettingsCall = fetchMock.mock.calls.find(
+      ([u, i]) => u === "/api/v1/channels/ch-new/settings" && i?.method === "PATCH",
+    );
+    expect((patchSettingsCall?.[1]?.headers as Headers).get("X-CSRF-Token")).toBe(
+      "wizard-csrf-token",
+    );
+  });
 });

@@ -188,13 +188,13 @@ export function formatDestinationReadinessLabel(summary: DestinationSummary): {
   variant: BadgeVariant;
 } {
   if (summary.total === 0) {
-    return { label: "No destinations", variant: "outline" };
+    return { label: "Not configured", variant: "outline" };
   }
   if (summary.active > 0) {
     return {
       label:
         summary.pending > 0
-          ? `${summary.active} connected · ${summary.pending} pending`
+          ? `${summary.active} connected · ${summary.pending} pending OAuth`
           : `${summary.active} connected`,
       variant: "success",
     };
@@ -206,7 +206,7 @@ export function formatDestinationReadinessLabel(summary: DestinationSummary): {
     };
   }
   return {
-    label: `${summary.total} inactive`,
+    label: `${summary.total} disconnected`,
     variant: "default",
   };
 }
