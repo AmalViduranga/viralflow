@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app import APP_DESCRIPTION, APP_TITLE, APP_VERSION
 from app.api.routes.auth import AUTH_ROUTER_PREFIX, NO_STORE_HEADERS, router as auth_router
+from app.api.routes.channels import CHANNELS_ROUTER_PREFIX, router as channels_router
 from app.api.routes.health import router as health_router
 from app.auth.cookies import AuthCookieConfig
 from app.auth.sessions import SessionService
@@ -88,7 +89,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
         headers = (
             dict(NO_STORE_HEADERS)
-            if request.url.path.startswith(AUTH_ROUTER_PREFIX)
+            if request.url.path.startswith(
+                (AUTH_ROUTER_PREFIX, CHANNELS_ROUTER_PREFIX)
+            )
             else None
         )
         return JSONResponse(
@@ -99,6 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(health_router)
     application.include_router(auth_router)
+    application.include_router(channels_router)
 
     logger.info(
         "Initialized %s v%s (env=%s, docs_enabled=%s)",

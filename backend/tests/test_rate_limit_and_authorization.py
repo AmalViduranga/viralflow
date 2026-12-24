@@ -157,7 +157,13 @@ def _create_sqlite_session_factory() -> tuple[sessionmaker[Session], object]:
                 display_name TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'draft',
                 created_at TIMESTAMP NOT NULL,
-                updated_at TIMESTAMP NOT NULL
+                updated_at TIMESTAMP NOT NULL,
+                description TEXT,
+                branding_config TEXT NOT NULL DEFAULT '{}',
+                activated_at TIMESTAMP,
+                paused_at TIMESTAMP,
+                archived_at TIMESTAMP,
+                version INTEGER NOT NULL DEFAULT 1
             )
             """
         )

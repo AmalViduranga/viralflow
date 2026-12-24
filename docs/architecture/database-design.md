@@ -1,6 +1,11 @@
 # ViralFlow Database Design
 
-> **Status:** Approved database specification (`22` total planned tables: `10` application tables + `alembic_version` implemented, PostgreSQL 17 CI-verified, and applied with zero drift to the Neon development database — `4` core tables in `VF-008`/`VF-008.1` via `c6706b1eb6ae`, and `5` authentication tables + `audit_logs` + `ux_users_single_admin` in `VF-010`–`VF-016` via additive revision `41b22b63caf2`; `12` remaining domain tables planned for later milestones). Administrator bootstrap, frontend UI, AI worker, and production deployment remain pending. See [Authentication Architecture](authentication-design.md), [Database ER Diagrams](database-erd.md), [ADR-0001](../decisions/0001-database-architecture.md), and [ADR-0002](../decisions/0002-authentication-architecture.md).
+> **Status:** Approved database specification (`11` implemented, PostgreSQL 17 CI-verified, and Neon-dev-applied application tables + `alembic_version`, with `12` remaining domain tables planned for later milestones):
+> - `4` core tables in `VF-008`/`VF-008.1` via revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`),
+> - `6` authentication & audit tables + `ux_users_single_admin` in `VF-010`–`VF-016` via revision `41b22b63caf2` (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`, `audit_logs`),
+> - Milestone 04 multi-channel schema extensions (`channels`, `channel_settings`, `social_accounts` columns/constraints/safe non-publishing defaults) plus normalized `channel_schedule_slots` in `VF-028` via revision `7e3c9b4d1a2f` (applied with zero drift to the Neon development database).
+>
+> Real OAuth integrations, the remaining `12` domain tables (`trends`..`api_usage`), AI worker, rendering, autonomous scheduling/publishing, analytics, and production AWS EC2/Caddy deployment remain pending. See [Authentication Architecture](authentication-design.md), [Channel Management Architecture](channel-management-design.md), [Database ER Diagrams](database-erd.md), [ADR-0001](../decisions/0001-database-architecture.md), [ADR-0002](../decisions/0002-authentication-architecture.md), and [ADR-0003](../decisions/0003-channel-management-architecture.md).
 
 ## 1. Current Repository Baseline vs. Planned Schema
 
@@ -12,9 +17,11 @@
 | Alembic migration framework (`alembic==1.20.1`) & initial revision `c6706b1eb6ae` (`users`, `channels`, `channel_settings`, `social_accounts`) | Implemented, CI-verified on PostgreSQL 17, and applied to the development database (`backend/alembic/versions/c6706b1eb6ae_create_initial_core_tables.py`) — VF-008.1 |
 | Core SQLAlchemy 2.x ORM models (`users`, `channels`, `channel_settings`, `social_accounts`) & offline DDL tests | Implemented (`backend/app/models/`, `backend/app/db/models.py`) — VF-008 |
 | Disposable PostgreSQL 17 CI migration, constraint & concurrency workflow + Linux ARM64 runtime CI | Implemented & verified (`.github/workflows/backend-migrations.yml`, `verify_ci_migrations.py`, `verify_ci_auth_concurrency.py`, `verify_ci_arm64_runtime.py`) — `VF-008.1`, `VF-015`, `VF-016A` |
-| Authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`), `audit_logs`, & `ux_users_single_admin` (`41b22b63caf2`) | Implemented, CI-verified on PostgreSQL 17, and applied with zero drift to the Neon development database (`VF-010`–`VF-016B`; 0 admin rows, bootstrap pending) |
+| Authentication tables (`auth_sessions`, `auth_challenges`, `auth_totp_credentials`, `auth_recovery_codes`, `auth_rate_limits`), `audit_logs`, & `ux_users_single_admin` (`41b22b63caf2`) | Implemented, CI-verified on PostgreSQL 17, and applied with zero drift to the Neon development database (`VF-010`–`VF-016B`; single administrator & MFA bootstrapped and verified in `VF-022`/`VF-024`) |
 | Authentication, MFA, CSRF, PostgreSQL rate limiting, channel-ownership authz, & admin CLI | Implemented & verified (`backend/app/auth/`, `backend/app/api/routes/auth.py`, `backend/app/cli/auth.py`) — `VF-011`–`VF-016` |
-| Remaining 12 domain tables (`trends`..`api_usage`), scheduler, AI worker, quota reservations, publishing, media cleanup, frontend UI, & production deployment | **Planned (Future Milestones)** |
+| Milestone 04 multi-channel schema extensions (`channels`, `channel_settings`, `social_accounts` safe defaults/versioning/constraints) & normalized `channel_schedule_slots` (`7e3c9b4d1a2f`) | Implemented, CI-verified on PostgreSQL 17 & Linux ARM64, and applied with zero drift to the Neon development database (`VF-028`–`VF-036`; 11 application tables + `alembic_version`, 129 columns, 85 constraints) |
+| Multi-channel CRUD, lifecycle, settings, schedule & pre-OAuth destination APIs (`/api/v1/channels`) + React Admin Dashboard (`frontend/`) | Implemented & CI-verified (`VF-017`–`VF-026`, `VF-029`–`VF-036`); real Google/Meta OAuth not yet enabled |
+| Remaining 12 domain tables (`trends`..`api_usage`), real OAuth token flows, scheduler/AI/rendering/publishing workers, analytics ingestion, & AWS EC2/Caddy production deployment | **Planned (Future Milestones — Not Operational Yet)** |
 
 ## 2. Product Decisions Governing the Schema
 

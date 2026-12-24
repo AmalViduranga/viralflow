@@ -58,6 +58,7 @@ EXPECTED_CORE_TABLES: tuple[str, ...] = (
     "users",
     "channels",
     "channel_settings",
+    "channel_schedule_slots",
     "social_accounts",
 )
 EXPECTED_AUTH_TABLES: tuple[str, ...] = (
@@ -101,8 +102,8 @@ def _compile_table_ddl(table_name: str) -> str:
     return "\n".join(statements)
 
 
-def test_all_six_auth_models_registered_and_metadata_has_ten_tables() -> None:
-    """Central model hub registers all 6 auth/audit models for 10 total tables."""
+def test_all_six_auth_models_registered_and_metadata_has_expected_tables() -> None:
+    """Central model hub registers all 6 auth/audit models alongside core/channel tables."""
     assert db_models.Base is Base
     auth_models = (
         AuthSession,
@@ -118,11 +119,11 @@ def test_all_six_auth_models_registered_and_metadata_has_ten_tables() -> None:
         assert hasattr(db_models, model_cls.__name__)
 
     assert set(Base.metadata.tables.keys()) == EXPECTED_ALL_TABLES
-    assert len(Base.metadata.tables) == 10
+    assert len(Base.metadata.tables) == len(EXPECTED_ALL_TABLES)
 
     # Verify topological FK order places every parent before its children.
     sorted_names = [t.name for t in Base.metadata.sorted_tables]
-    assert len(sorted_names) == 10
+    assert len(sorted_names) == len(EXPECTED_ALL_TABLES)
     assert sorted_names.index("users") < sorted_names.index("auth_sessions")
     assert sorted_names.index("users") < sorted_names.index("auth_challenges")
     assert sorted_names.index("auth_challenges") < sorted_names.index(

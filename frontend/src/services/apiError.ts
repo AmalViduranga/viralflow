@@ -12,6 +12,16 @@ const KNOWN_API_ERROR_CODES = new Set<string>([
   "forbidden",
   "session_not_found",
   "channel_not_found",
+  "slug_already_exists",
+  "version_conflict",
+  "invalid_state_transition",
+  "slug_immutable_after_activation",
+  "channel_archived",
+  "duplicate_schedule_slot",
+  "destination_not_found",
+  "destination_platform_exists",
+  "oauth_connection_required",
+  "service_unavailable",
   "weak_password",
   "validation_error",
   "rate_limited",
@@ -160,6 +170,8 @@ function defaultMessageForStatus(status: number, retryAfterSeconds: number | nul
       return "You do not have permission to perform this action.";
     case 404:
       return "The requested resource was not found.";
+    case 409:
+      return "This resource changed elsewhere. Refresh and try again.";
     case 422:
       return "The submitted request could not be validated.";
     case 429:

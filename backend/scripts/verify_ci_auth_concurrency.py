@@ -12,8 +12,8 @@ Safety & isolation guarantees:
   (``threading.Barrier``, ``threading.Event``, and ``pg_stat_activity`` lock
   waiter inspection), bounded timeouts, and explicit assertions—never flaky
   blind sleeps.
-- Leaves all 10 application tables cleanly truncated on exit while preserving
-  ``alembic_version`` at head.
+- Leaves all registered application tables cleanly truncated on exit while
+  preserving ``alembic_version`` at head.
 """
 
 from __future__ import annotations
@@ -64,6 +64,34 @@ from app.auth.sessions import (
     SessionService,
 )
 from app.auth.totp import generate_totp_code, totp_time_step
+from app.channels.exceptions import (
+    ChannelArchivedError,
+    ChannelSlugConflictError,
+    ChannelVersionConflictError,
+    DestinationPlatformConflictError,
+)
+from app.channels.schemas import (
+    ChannelLifecycleActionRequest,
+    ContentPreferencesInput,
+    CreateChannelDestinationRequest,
+    CreateChannelRequest,
+    DisconnectChannelDestinationRequest,
+    ReplaceChannelScheduleRequest,
+    ScheduleSlotInput,
+    UpdateChannelDestinationRequest,
+    UpdateChannelRequest,
+    UpdateChannelSettingsRequest,
+)
+from app.channels.service import (
+    create_channel,
+    create_channel_destination,
+    disconnect_channel_destination,
+    replace_channel_schedule,
+    transition_channel_lifecycle,
+    update_channel,
+    update_channel_destination,
+    update_channel_settings,
+)
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
 from app.models.auth_rate_limit import AuthRateLimit, AuthRateLimitScope
@@ -71,6 +99,8 @@ from app.models.auth_recovery_code import AuthRecoveryCode
 from app.models.auth_session import AuthSession, AuthSessionRevokeReason
 from app.models.auth_totp_credential import AuthTotpCredential, TotpCredentialStatus
 from app.models.channel import Channel, ChannelStatus
+from app.models.channel_settings import AutomationMode, ChannelSettings
+from app.models.social_account import SocialAccount, SocialAccountStatus
 from app.models.user import User
 from scripts.verify_ci_migrations import (
     EXPECTED_HEAD_APP_TABLES,
@@ -106,7 +136,7 @@ def _assert(condition: bool, message: str) -> None:
 
 
 def _truncate_app_tables(engine: Engine) -> None:
-    """Reset all 10 application tables while preserving alembic_version."""
+    """Reset all registered head application tables while preserving alembic_version."""
     with engine.begin() as conn:
         conn.execute(text(_TRUNCATE_TABLES_SQL))
 
@@ -1477,6 +1507,629 @@ def scenario_transaction_rollback_and_db_constraints(
         )
 
 
+def scenario_concurrent_channel_slug_and_version_conflicts(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify exactly-once concurrent slug creation and row-locked version conflicts on PG 17."""
+    now = datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    # 1. Two independent connections race to create the same normalized slug.
+    barrier_create = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_create(slug_variant: str) -> str:
+        with factory() as db:
+            barrier_create.wait()
+            try:
+                ch = create_channel(
+                    db,
+                    owner_id=owner_id,
+                    payload=CreateChannelRequest(
+                        display_name="TwistLoop Race",
+                        slug=slug_variant,
+                    ),
+                    now=now,
+                )
+                db.commit()
+                return f"created:{ch.id}"
+            except ChannelSlugConflictError:
+                db.rollback()
+                return "slug_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_create, "twistloop-race")
+        f2 = pool.submit(_race_create, "TwistLoop-Race")
+        outcomes_create = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    created_outcomes = [o for o in outcomes_create if o.startswith("created:")]
+    conflict_outcomes = [o for o in outcomes_create if o == "slug_conflict"]
+    _assert(
+        len(created_outcomes) == 1 and len(conflict_outcomes) == 1,
+        f"Expected exactly 1 created and 1 slug_conflict, got {outcomes_create!r}.",
+    )
+    created_channel_id = uuid.UUID(created_outcomes[0].split(":", 1)[1])
+
+    # 2. Two independent connections race update + activate with identical version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_update() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=created_channel_id,
+                    payload=UpdateChannelRequest(
+                        version=1,
+                        display_name="TwistLoop Updated",
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "updated"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    def _race_activate() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                transition_channel_lifecycle(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=created_channel_id,
+                    action="activate",
+                    payload=ChannelLifecycleActionRequest(version=1),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "activated"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fu = pool.submit(_race_update)
+        fa = pool.submit(_race_activate)
+        outcomes_ver = [
+            fu.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fa.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes_ver.count("version_conflict") == 1
+        and len([o for o in outcomes_ver if o in {"updated", "activated"}]) == 1,
+        f"Expected exactly 1 winner and 1 version_conflict, got {outcomes_ver!r}.",
+    )
+
+    with factory() as check_db:
+        ch_after = check_db.get(Channel, created_channel_id)
+        _assert(
+            ch_after is not None and ch_after.version == 2,
+            "Winner must advance version to 2.",
+        )
+
+
+def scenario_concurrent_channel_settings_and_archive_races(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 settings version conflicts, archive-vs-settings lock ordering, and draft->archive->reactivate->resume."""
+    now = datetime(2026, 12, 21, 17, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    # 1. Verify Draft -> Archive -> Reactivate -> Resume satisfies ck_channels_active_requires_activated_at on PG 17.
+    with factory() as db:
+        draft_ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Draft Resume Guard",
+                slug="draft-resume-guard",
+            ),
+            now=now,
+        )
+        draft_id = draft_ch.id
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="archive",
+            payload=ChannelLifecycleActionRequest(version=1),
+            now=now + timedelta(seconds=10),
+        )
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="reactivate",
+            payload=ChannelLifecycleActionRequest(version=2),
+            now=now + timedelta(seconds=20),
+        )
+        resumed = transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=draft_id,
+            action="resume",
+            payload=ChannelLifecycleActionRequest(version=3),
+            now=now + timedelta(seconds=30),
+        )
+        db.commit()
+        _assert(
+            resumed.status == ChannelStatus.ACTIVE.value
+            and resumed.activated_at is not None,
+            "Draft -> Archive -> Reactivate -> Resume must set activated_at cleanly.",
+        )
+
+    # 2. Two independent connections race PATCH /settings with identical version=1.
+    barrier_settings = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_settings(tz: str) -> str:
+        with factory() as db:
+            barrier_settings.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=draft_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=1,
+                        timezone=tz,
+                    ),
+                    now=now + timedelta(seconds=40),
+                )
+                db.commit()
+                return f"updated:{tz}"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_settings, "America/New_York")
+        f2 = pool.submit(_race_settings, "Asia/Colombo")
+        outcomes_s = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes_s.count("version_conflict") == 1
+        and len([o for o in outcomes_s if o.startswith("updated:")]) == 1,
+        f"Expected 1 settings winner and 1 version_conflict, got {outcomes_s!r}.",
+    )
+
+    # 3. Simulate enabled automation and race archive vs stale/concurrent settings update (zero deadlocks).
+    with factory() as db:
+        cs = db.get(ChannelSettings, draft_id)
+        _assert(cs is not None and cs.version == 2, "Settings version must be 2.")
+        cs.automation_mode = AutomationMode.FULL_AUTO.value
+        cs.auto_generate = True
+        cs.auto_publish = True
+        cs.require_manual_review = False
+        db.commit()
+
+    barrier_arch = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            transition_channel_lifecycle(
+                db,
+                owner_id=owner_id,
+                channel_id=draft_id,
+                action="archive",
+                payload=ChannelLifecycleActionRequest(version=4),
+                now=now + timedelta(seconds=50),
+            )
+            db.commit()
+            return "archived"
+
+    def _race_settings_vs_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=draft_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=2,
+                        content_preferences=ContentPreferencesInput(tone="suspenseful"),
+                    ),
+                    now=now + timedelta(seconds=50),
+                )
+                db.commit()
+                return "updated_before_archive"
+            except ChannelArchivedError:
+                db.rollback()
+                return "blocked_archived"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_race_archive)
+        fs = pool.submit(_race_settings_vs_archive)
+        arch_res = fa.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        set_res = fs.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(
+        arch_res == "archived"
+        and set_res in {"updated_before_archive", "blocked_archived"},
+        f"Unexpected archive-vs-settings race outcome: arch={arch_res!r}, set={set_res!r}.",
+    )
+
+    with factory() as check_db:
+        ch_final = check_db.get(Channel, draft_id)
+        cs_final = check_db.get(ChannelSettings, draft_id)
+        _assert(
+            ch_final is not None
+            and ch_final.status == ChannelStatus.ARCHIVED.value
+            and cs_final is not None
+            and cs_final.automation_mode == AutomationMode.MANUAL.value
+            and cs_final.auto_generate is False
+            and cs_final.auto_publish is False
+            and cs_final.require_manual_review is True
+            and cs_final.version >= 3,
+            "Archive must always leave channel archived with automation disabled and bumped settings version.",
+        )
+
+        # Post-archive stale settings update must ALWAYS fail ChannelArchivedError.
+        try:
+            update_channel_settings(
+                check_db,
+                owner_id=owner_id,
+                channel_id=draft_id,
+                payload=UpdateChannelSettingsRequest(
+                    version=2,
+                    timezone="UTC",
+                ),
+                now=now + timedelta(seconds=60),
+            )
+            raise AssertionError("Archived channel settings update must fail.")
+        except ChannelArchivedError:
+            check_db.rollback()
+
+
+def scenario_concurrent_schedule_automation_and_archive_races(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 schedule-vs-automation version conflicts and archive-vs-full_auto lock safety."""
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    with factory() as db:
+        ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Schedule Race Channel",
+                slug="schedule-race-channel",
+            ),
+            now=now,
+        )
+        ch_id = ch.id
+        transition_channel_lifecycle(
+            db,
+            owner_id=owner_id,
+            channel_id=ch_id,
+            action="activate",
+            payload=ChannelLifecycleActionRequest(version=1),
+            now=now + timedelta(seconds=5),
+        )
+        db.commit()
+
+    # 1. Race PUT /schedule vs PATCH /settings (automation) sharing settings.version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_schedule() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                replace_channel_schedule(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=ReplaceChannelScheduleRequest(
+                        version=1,
+                        slots=[
+                            ScheduleSlotInput(
+                                day_of_week=0, slot_time_local="12:00", enabled=True
+                            ),
+                            ScheduleSlotInput(
+                                day_of_week=2, slot_time_local="18:30", enabled=True
+                            ),
+                        ],
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "schedule_won"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    def _race_automation() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=1,
+                        automation_mode="semi_auto",
+                        auto_generate=True,
+                        auto_publish=False,
+                        require_manual_review=True,
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "automation_won"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "version_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fs = pool.submit(_race_schedule)
+        fa = pool.submit(_race_automation)
+        outcomes = [
+            fs.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fa.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    _assert(
+        outcomes.count("version_conflict") == 1
+        and len([o for o in outcomes if o in {"schedule_won", "automation_won"}]) == 1,
+        f"Expected 1 winner and 1 version_conflict between schedule & automation, got {outcomes!r}.",
+    )
+
+    # 2. Race archive vs full_auto auto_publish=True update; archive must ALWAYS leave automation disabled.
+    barrier_arch = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_archive() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            transition_channel_lifecycle(
+                db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                action="archive",
+                payload=ChannelLifecycleActionRequest(version=2),
+                now=now + timedelta(seconds=20),
+            )
+            db.commit()
+            return "archived"
+
+    def _race_enable_full_auto() -> str:
+        with factory() as db:
+            barrier_arch.wait()
+            try:
+                update_channel_settings(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=UpdateChannelSettingsRequest(
+                        version=2,
+                        automation_mode="full_auto",
+                        auto_generate=True,
+                        auto_publish=True,
+                        require_manual_review=False,
+                    ),
+                    now=now + timedelta(seconds=20),
+                )
+                db.commit()
+                return "full_auto_before_archive"
+            except ChannelArchivedError:
+                db.rollback()
+                return "blocked_archived"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_arch = pool.submit(_race_archive)
+        f_auto = pool.submit(_race_enable_full_auto)
+        arch_outcome = f_arch.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        auto_outcome = f_auto.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(
+        arch_outcome == "archived"
+        and auto_outcome in {"full_auto_before_archive", "blocked_archived"},
+        f"Unexpected archive-vs-full_auto race outcome: {arch_outcome!r}, {auto_outcome!r}.",
+    )
+
+    with factory() as check_db:
+        ch_final = check_db.get(Channel, ch_id)
+        cs_final = check_db.get(ChannelSettings, ch_id)
+        _assert(
+            ch_final is not None
+            and ch_final.status == ChannelStatus.ARCHIVED.value
+            and cs_final is not None
+            and cs_final.automation_mode == AutomationMode.MANUAL.value
+            and cs_final.auto_generate is False
+            and cs_final.auto_publish is False
+            and cs_final.require_manual_review is True,
+            "Archived channel must NEVER remain auto_publish=True or auto_generate=True after race.",
+        )
+
+        # Post-archive schedule replacement must ALWAYS fail ChannelArchivedError.
+        try:
+            replace_channel_schedule(
+                check_db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                payload=ReplaceChannelScheduleRequest(version=cs_final.version, slots=[]),
+                now=now + timedelta(seconds=30),
+            )
+            raise AssertionError("Archived channel schedule replacement must fail.")
+        except ChannelArchivedError:
+            check_db.rollback()
+
+
+def scenario_concurrent_destination_creation_and_version_conflicts(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify PG 17 exactly-once pending destination creation and destination version conflicts."""
+    now = datetime(2026, 12, 21, 19, 0, 0, tzinfo=UTC)
+    owner_id = _seed_admin(factory, now=now)
+
+    with factory() as db:
+        ch = create_channel(
+            db,
+            owner_id=owner_id,
+            payload=CreateChannelRequest(
+                display_name="Dest Race Channel",
+                slug="dest-race-channel",
+            ),
+            now=now,
+        )
+        ch_id = ch.id
+        db.commit()
+
+    # 1. Two independent connections race to register a pending YouTube destination on the same channel.
+    barrier_create = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_create_dest(label: str) -> str:
+        with factory() as db:
+            barrier_create.wait()
+            try:
+                acct = create_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    payload=CreateChannelDestinationRequest(
+                        platform="youtube",
+                        display_name=label,
+                    ),
+                    now=now + timedelta(seconds=5),
+                )
+                db.commit()
+                return f"created:{acct.id}"
+            except DestinationPlatformConflictError:
+                db.rollback()
+                return "platform_conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_create_dest, "YT Dest A")
+        f2 = pool.submit(_race_create_dest, "YT Dest B")
+        outcomes_create = [
+            f1.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            f2.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    created_list = [o for o in outcomes_create if o.startswith("created:")]
+    _assert(
+        len(created_list) == 1 and outcomes_create.count("platform_conflict") == 1,
+        f"Expected 1 created and 1 platform_conflict, got {outcomes_create!r}.",
+    )
+    dest_id = uuid.UUID(created_list[0].split(":", 1)[1])
+
+    # 2. Race update vs disconnect with identical version=1.
+    barrier_ver = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _race_patch() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                update_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    destination_id=dest_id,
+                    payload=UpdateChannelDestinationRequest(
+                        version=1,
+                        display_name="YT Renamed",
+                    ),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "updated"
+            except (ChannelVersionConflictError, Exception) as exc:
+                db.rollback()
+                return type(exc).__name__
+
+    def _race_disconnect() -> str:
+        with factory() as db:
+            barrier_ver.wait()
+            try:
+                disconnect_channel_destination(
+                    db,
+                    owner_id=owner_id,
+                    channel_id=ch_id,
+                    destination_id=dest_id,
+                    payload=DisconnectChannelDestinationRequest(version=1),
+                    now=now + timedelta(seconds=10),
+                )
+                db.commit()
+                return "disconnected"
+            except ChannelVersionConflictError:
+                db.rollback()
+                return "ChannelVersionConflictError"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fp = pool.submit(_race_patch)
+        fd = pool.submit(_race_disconnect)
+        outcomes_ver = [
+            fp.result(timeout=_THREAD_TIMEOUT_SECONDS),
+            fd.result(timeout=_THREAD_TIMEOUT_SECONDS),
+        ]
+
+    winners = [o for o in outcomes_ver if o in {"updated", "disconnected"}]
+    losers = [
+        o
+        for o in outcomes_ver
+        if o in {"ChannelVersionConflictError", "ChannelInvalidTransitionError"}
+    ]
+    _assert(
+        len(winners) == 1 and len(losers) == 1,
+        f"Expected 1 winner and 1 conflict loser, got {outcomes_ver!r}.",
+    )
+
+    # 3. Ensure disconnected destination allows fresh replacement while preserving historical row.
+    with factory() as db:
+        acct_cur = db.get(SocialAccount, dest_id)
+        _assert(acct_cur is not None and acct_cur.version == 2, "Version must advance to 2.")
+        if acct_cur.status != SocialAccountStatus.DISCONNECTED.value:
+            disconnect_channel_destination(
+                db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                destination_id=dest_id,
+                payload=DisconnectChannelDestinationRequest(version=acct_cur.version),
+                now=now + timedelta(seconds=15),
+            )
+            db.commit()
+
+        replacement = create_channel_destination(
+            db,
+            owner_id=owner_id,
+            channel_id=ch_id,
+            payload=CreateChannelDestinationRequest(
+                platform="youtube",
+                display_name="YT Replacement",
+            ),
+            now=now + timedelta(seconds=20),
+        )
+        db.commit()
+        _assert(
+            replacement.id != dest_id
+            and replacement.status == SocialAccountStatus.PENDING.value,
+            "Replacement pending destination must preserve historical disconnected row.",
+        )
+        total_yt = db.execute(
+            select(func.count(SocialAccount.id)).where(
+                SocialAccount.channel_id == ch_id,
+                SocialAccount.platform == "youtube",
+            )
+        ).scalar_one()
+        _assert(int(total_yt) == 2, f"Expected 2 preserved rows (1 disconnected + 1 pending), got {total_yt}.")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     ("schema_and_migration_consistency", scenario_schema_and_migration_consistency),
     (
@@ -1523,6 +2176,22 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
         "transaction_rollback_and_db_constraints",
         scenario_transaction_rollback_and_db_constraints,
     ),
+    (
+        "concurrent_channel_slug_and_version_conflicts",
+        scenario_concurrent_channel_slug_and_version_conflicts,
+    ),
+    (
+        "concurrent_channel_settings_and_archive_races",
+        scenario_concurrent_channel_settings_and_archive_races,
+    ),
+    (
+        "concurrent_schedule_automation_and_archive_races",
+        scenario_concurrent_schedule_automation_and_archive_races,
+    ),
+    (
+        "concurrent_destination_creation_and_version_conflicts",
+        scenario_concurrent_destination_creation_and_version_conflicts,
+    ),
 )
 
 
@@ -1558,7 +2227,10 @@ def main() -> int:
             )
         _verify_all_app_tables_empty(engine)
         cleanup_authorized = True
-        print("OK: Verified migrated disposable PostgreSQL 17 CI target (all 10 tables empty).")
+        print(
+            "OK: Verified migrated disposable PostgreSQL 17 CI target "
+            f"(all {len(EXPECTED_HEAD_APP_TABLES)} tables empty)."
+        )
 
         total = len(SCENARIOS)
         _assert(total > 0, "Scenario registry must not be empty.")

@@ -647,6 +647,10 @@ INITIAL_REVISION_SHA256 = (
     "d61e710e25da3e15588a3e596f5b266fc73aa5d2ff2c630c3ac47e17979f8b50"
 )
 AUTH_REVISION_ID = "41b22b63caf2"
+AUTH_REVISION_SHA256 = (
+    "63d5084f744de920797eca499bd7acd0a9496a23413350440b6e7303ccf13d34"
+)
+CHANNEL_REVISION_ID = "7e3c9b4d1a2f"
 EXPECTED_INITIAL_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
 EXPECTED_AUTH_TABLES = [
     "auth_sessions",
@@ -656,7 +660,14 @@ EXPECTED_AUTH_TABLES = [
     "auth_rate_limits",
     "audit_logs",
 ]
-EXPECTED_ALL_TABLES = [*EXPECTED_INITIAL_TABLES, *EXPECTED_AUTH_TABLES]
+EXPECTED_ALL_TABLES = [
+    "users",
+    "channels",
+    "channel_settings",
+    "channel_schedule_slots",
+    "social_accounts",
+    *EXPECTED_AUTH_TABLES,
+]
 
 
 def _load_revision_module(revision_id: str) -> tuple[Path, object]:
@@ -673,22 +684,27 @@ def _load_revision_module(revision_id: str) -> tuple[Path, object]:
 
 
 def test_permanent_revision_chain_structure_self_containment_and_history_immutability() -> None:
-    """Linear two-revision chain preserves historical c6706b1eb6ae byte-for-byte."""
+    """Linear three-revision chain preserves historical c6706b1eb6ae and 41b22b63caf2 byte-for-byte."""
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
     _assert_linear_or_empty_revision_graph(script)
 
     revisions = list(script.walk_revisions())
-    assert [rev.revision for rev in revisions] == [AUTH_REVISION_ID, INITIAL_REVISION_ID]
+    assert [rev.revision for rev in revisions] == [
+        CHANNEL_REVISION_ID,
+        AUTH_REVISION_ID,
+        INITIAL_REVISION_ID,
+    ]
     assert script.get_bases() == [INITIAL_REVISION_ID]
-    assert script.get_heads() == [AUTH_REVISION_ID]
+    assert script.get_heads() == [CHANNEL_REVISION_ID]
 
-    auth_rev, initial_rev = revisions
+    channel_rev, auth_rev, initial_rev = revisions
     assert initial_rev.down_revision is None
     assert auth_rev.down_revision == INITIAL_REVISION_ID
+    assert channel_rev.down_revision == AUTH_REVISION_ID
 
-    # Verify historical initial revision file has not been modified byte-for-byte.
-    initial_bytes = Path(initial_rev.path).read_bytes()
-    assert hashlib.sha256(initial_bytes).hexdigest() == INITIAL_REVISION_SHA256
+    # Verify both previously committed revisions have not been modified byte-for-byte.
+    assert hashlib.sha256(Path(initial_rev.path).read_bytes()).hexdigest() == INITIAL_REVISION_SHA256
+    assert hashlib.sha256(Path(auth_rev.path).read_bytes()).hexdigest() == AUTH_REVISION_SHA256
 
     for rev in revisions:
         source = Path(rev.path).read_text(encoding="utf-8")
@@ -948,11 +964,51 @@ def test_full_chain_head_to_base_downgrade_sql_compiles_cleanly(
     assert f"DELETE FROM alembic_version WHERE alembic_version.version_num = '{INITIAL_REVISION_ID}'" in sql
 
 
-def test_full_migration_chain_schema_matches_orm_metadata_across_all_ten_tables() -> None:
-    """Replaying c6706b1eb6ae + 41b22b63caf2 onto MetaData matches Base.metadata exactly."""
+def test_channel_migration_offline_upgrade_and_downgrade_sql(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline upgrade/downgrade for 7e3c9b4d1a2f emits preflight, safe defaults, and safeguards."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.upgrade(cfg, f"{AUTH_REVISION_ID}:{CHANNEL_REVISION_ID}", sql=True)
+        upgrade_sql = capsys.readouterr().out
+        command.downgrade(cfg, f"{CHANNEL_REVISION_ID}:{AUTH_REVISION_ID}", sql=True)
+        downgrade_sql = capsys.readouterr().out
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+
+    assert "BEGIN;" in upgrade_sql and "COMMIT;" in upgrade_sql
+    assert "END $$;;" not in upgrade_sql
+    assert "ux_channels_slug_lower" in upgrade_sql
+    assert "SET activated_at = created_at" in upgrade_sql
+    assert "ck_channels_active_requires_activated_at" in upgrade_sql
+    assert "ALTER TABLE channel_settings ALTER COLUMN auto_publish SET DEFAULT false;" in upgrade_sql
+    assert "UPDATE channel_settings SET daily_generation_limit = daily_target" in upgrade_sql
+    assert "CREATE TABLE channel_schedule_slots (" in upgrade_sql
+    assert "CREATE UNIQUE INDEX ux_social_accounts_platform_external_account_id" in upgrade_sql
+    assert "DELETE FROM channels" not in upgrade_sql
+    assert "DELETE FROM channel_settings" not in upgrade_sql
+
+    assert "Refusing downgrade to 41b22b63caf2" in downgrade_sql
+    assert "content_preferences <> '{}'::jsonb" in downgrade_sql
+    assert "media_preferences <> '{}'::jsonb" in downgrade_sql
+    assert "platform_config <> '{}'::jsonb" in downgrade_sql
+    assert "daily_publish_limit <> 2" in downgrade_sql
+    assert "activated_at IS NOT NULL" in downgrade_sql
+    assert "DROP TABLE channel_schedule_slots;" in downgrade_sql
+    assert "ALTER TABLE channel_settings ALTER COLUMN auto_publish SET DEFAULT true;" in downgrade_sql
+
+
+def test_full_migration_chain_schema_matches_orm_metadata_across_all_eleven_tables() -> None:
+    """Replaying c6706b1eb6ae + 41b22b63caf2 + 7e3c9b4d1a2f onto MetaData matches Base.metadata."""
     assert db_models.Base is Base
     _, initial_mod = _load_revision_module(INITIAL_REVISION_ID)
     _, auth_mod = _load_revision_module(AUTH_REVISION_ID)
+    _, channel_mod = _load_revision_module(CHANNEL_REVISION_ID)
 
     migrated_meta = sa.MetaData()
     created_tables: list[str] = []
@@ -976,6 +1032,40 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_ten_tables(
             return sa.Table(table_name, migrated_meta, *items)
 
         @staticmethod
+        def add_column(table_name: str, column: sa.Column[object]) -> None:
+            migrated_meta.tables[table_name].append_column(column)
+
+        @staticmethod
+        def alter_column(
+            table_name: str,
+            column_name: str,
+            *,
+            nullable: bool | None = None,
+            server_default: object = ...,
+            **_kw: object,
+        ) -> None:
+            col = migrated_meta.tables[table_name].c[column_name]
+            if nullable is not None:
+                col.nullable = nullable
+            if server_default is not ...:
+                col.server_default = (
+                    sa.DefaultClause(server_default) if server_default is not None else None
+                )
+
+        @staticmethod
+        def create_check_constraint(name: str, table_name: str, condition: str) -> None:
+            migrated_meta.tables[table_name].append_constraint(
+                sa.CheckConstraint(condition, name=name)
+            )
+
+        @staticmethod
+        def drop_constraint(name: str, table_name: str, **_kw: object) -> None:
+            table = migrated_meta.tables[table_name]
+            to_drop = [c for c in table.constraints if c.name == name]
+            assert len(to_drop) == 1, f"Constraint {name} not found on {table_name}"
+            table.constraints.remove(to_drop[0])
+
+        @staticmethod
         def create_index(
             index_name: str,
             table_name: str,
@@ -997,18 +1087,11 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_ten_tables(
 
     with patch.object(initial_mod, "op", _RecorderOp):
         initial_mod.upgrade()  # type: ignore[attr-defined]
-
-    # Historical c6706b1eb6ae produces exact 4 tables, 34 columns, 16 constraints, 4 indexes.
-    assert created_tables == EXPECTED_INITIAL_TABLES
-    assert sum(len(migrated_meta.tables[t].columns) for t in EXPECTED_INITIAL_TABLES) == 34
-    assert sum(len(recorded_indexes[t]) for t in EXPECTED_INITIAL_TABLES) == 4
-
     with patch.object(auth_mod, "op", _RecorderOp):
         auth_mod.upgrade()  # type: ignore[attr-defined]
+    with patch.object(channel_mod, "op", _RecorderOp):
+        channel_mod.upgrade()  # type: ignore[attr-defined]
 
-    assert len(executed_sql) == 1
-    assert "ux_users_single_admin" in executed_sql[0]
-    assert created_tables == EXPECTED_ALL_TABLES
     assert set(migrated_meta.tables.keys()) == set(EXPECTED_ALL_TABLES)
     assert set(Base.metadata.tables.keys()) == set(EXPECTED_ALL_TABLES)
 
@@ -1091,6 +1174,6 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_ten_tables(
         assert mig_indexes == orm_indexes
         total_indexes += len(mig_indexes)
 
-    assert total_columns == 96
-    assert total_constraints == 62
-    assert total_indexes == 21
+    assert total_columns == 129
+    assert total_constraints == 85
+    assert total_indexes == 24

@@ -83,7 +83,12 @@ export function AccountMenu() {
               </Badge>
             </div>
             {user?.email && (
-              <p className="mt-1 truncate text-[11px] text-foreground-muted">{user.email}</p>
+              <p
+                title={user.email}
+                className="mt-1 break-all text-[11px] leading-snug text-foreground-muted"
+              >
+                {user.email}
+              </p>
             )}
           </div>
 

@@ -2,7 +2,7 @@
 
 Admin web application for managing ViralFlow channels, editorial workflows, content approvals, publishing schedules, and analytics.
 
-> **Status:** Milestone 03 (`VF-017`–`VF-026`) is implemented on `feature/frontend-foundation`: frontend tooling, ViralFlow UI Design V1, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, interactive login / MFA enrollment / TOTP verification / recovery interfaces, live Overview system health dashboard, multi-device session & administrator security settings UI, secure static-only Progressive Web App (PWA) support, and `.github/workflows/frontend-ci.yml` (pending live GitHub Actions execution upon push). Owner-confirmed live development testing (`VF-022` & `VF-024`) verified `bootstrap-admin`, password login, local QR MFA enrollment, TOTP verification, protected dashboard access, multi-session logout isolation, mobile viewport emulation, recovery-code regeneration, single-use recovery-code login, and remote session revocation against FastAPI + Neon (`AUTH_COOKIE_SECURE=true` via `http://127.0.0.1:5173`). Live password-change and `logout-all` flows remain automated-tested only, and physical mobile device PWA installation awaits HTTPS deployment on EC2/Caddy.
+> **Status:** Milestone 03 (`VF-017`–`VF-026`, merged into `dev` via PR #29) and **Milestone 04 (`VF-033`–`VF-036`: Channel Management Dashboard, Lifecycle Controls, Complete 8-Step Guided Channel Wizard, Global Channel Selector, Live Overview Integration, and Hardening/CI Verification on `feature/channel-management`)** are implemented and verified. Includes frontend tooling, ViralFlow UI Design V1, responsive application shell, typed backend API client, CSRF lifecycle manager, TanStack Query server-state layer, cookie-based protected routing, interactive login / MFA enrollment / TOTP verification / recovery interfaces, **live Overview system health + channel/readiness summaries (workspace-wide and selected-channel modes with explicit browser/channel/UTC timezone labels and loaded-page vs. full-workspace counts)**, **owner-scoped Global Channel Selector with debounced server search across >50 channels, bounded pagination, route sync, archived handling, and unsaved-wizard guard**, multi-device session & administrator security settings UI, **live `/channels`, `/channels/new`, `/channels/:channelId`, and `/channels/:channelId/edit` multi-channel workspace with confirmed lifecycle actions and 8-step wizard**, route-level lazy loading, secure static-only Progressive Web App (PWA) support, and GitHub Actions Frontend CI (**17** suites / **92** tests passing, production build, PWA artifact verification, `0` high/critical audit vulnerabilities). Real Google/Meta OAuth connection flows, AI content generation, video rendering, autonomous scheduling/publishing workers, platform analytics, and physical mobile device PWA installation on HTTPS EC2/Caddy are not operational yet.
 
 ## Implemented Tooling & Stack (`VF-017`–`VF-026`)
 
@@ -61,15 +61,16 @@ frontend/
 │   │   └── ui/                     # Alert, Badge, Button, Card, ConfirmDialog, Input, Logo, Skeleton, ThemeToggle
 │   ├── features/
 │   │   ├── auth/                   # AuthContext, AuthProvider, AuthGuardBoundary, LoginPage, LoginForm, MfaEnrollmentFlow, MfaVerificationFlow, OtpCodeInput
+│   │   ├── channels/               # ActiveChannelProvider, ChannelsDashboardPage, ChannelCard, PlatformBadges, ChannelDetailPage (lazy), LifecycleActionDialog, wizard/ (ChannelWizardPage lazy, Steps 1–8)
 │   │   ├── dashboard/              # OverviewPage, ChannelsPage, useSystemHealth
 │   │   ├── pwa/                    # PwaContext, PwaProvider, InstallAppCard, PwaStatusBar
 │   │   └── settings/               # SessionsPage, SettingsPage, PasswordChangeForm, RecoveryCodeManager
-│   ├── hooks/                      # useAuth, usePwa, useSensitivePwaLock, useTheme
+│   ├── hooks/                      # useActiveChannel, useAuth, usePwa, useSensitivePwaLock, useTheme
 │   ├── lib/                        # cn, env, pwaPolicy, redirects, sidebar, theme (+ unit tests)
-│   ├── services/                   # apiClient, apiError, authApi, csrf, healthApi (+ unit tests)
+│   ├── services/                   # apiClient, apiError, authApi, channelsApi, csrf, healthApi (+ unit tests)
 │   ├── styles/index.css            # Tailwind CSS v4 + ViralFlow Dark/Light tokens
 │   ├── test/setup.ts               # Vitest + Testing Library setup
-│   ├── types/                      # auth.ts, env.ts, health.ts
+│   ├── types/                      # auth.ts, channels.ts, env.ts, health.ts
 │   └── main.tsx                    # Entry point (self-hosted fonts + ThemeProvider)
 ├── .env.example                    # Public non-secret config template
 ├── .gitignore                      # Ignores isolated project-local .tools/ Node runtime
@@ -130,6 +131,11 @@ npm ci
   - Triggers on pushes to `feature/**`, `dev`, and `main`, pull requests targeting `dev` and `main` (path-filtered to `frontend/**` and `.github/workflows/frontend-ci.yml`), and manual `workflow_dispatch`.
   - Runs on `ubuntu-latest` with least-privilege `contents: read`, `persist-credentials: false`, bounded 10-minute timeout, concurrency cancellation, Node pinned via `frontend/.nvmrc`, and npm lockfile caching.
   - Executes `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test:run -- --maxWorkers=2`, `npm run build`, `node scripts/verify-pwa-build.mjs`, and `npm audit --audit-level=high` with zero secrets or external database dependencies.
+- **Multi-Channel Workspace, 8-Step Guided Wizard & Global Channel Selector (`VF-033`–`VF-036` — `src/features/channels/`, `src/services/channelsApi.ts`, `ChannelSelector.tsx`, `OverviewPage.tsx`):**
+  - Integrates all 19 `/api/v1/channels` endpoints via typed `channelsApi` + TanStack Query with CSRF protection, optimistic `version` conflict recovery (`409`), and zero private channel state stored in `localStorage`/`sessionStorage`.
+  - Provides `/channels` dashboard with status tabs (`All Channels`, `Active`, `Draft`, `Paused`, `Archived`), debounced search, niche filter, bounded server-side pagination, and confirmed non-destructive lifecycle transitions (`Activate`, `Pause`, `Resume`, `Archive`, `Reactivate`), plus route-lazy `/channels/:channelId` detail and 8-step `/channels/new` & `/channels/:channelId/edit` wizard (General, Audience, Content, Video Style, Automation, Schedule with DST-safe UTC preview, pre-OAuth YouTube Shorts & Facebook Reels Platforms, and Review/Execution Readiness).
+  - Header `ChannelSelector` supports All Channels vs. Selected Channel Overview modes, abortable server-side search and load-more pagination beyond 50 channels, and unsaved-edit navigation protection.
 - **Remaining Limitations & Deployment Requirements:**
+  - Real Google/YouTube and Meta/Facebook OAuth token linking, AI content generation, TTS/FFmpeg video rendering, autonomous scheduling/publishing workers, and platform analytics are not operational yet.
   - Production deployment requires HTTPS same-origin hosting (Caddy reverse proxy on AWS EC2 serving both the built frontend and `/api/v1` with `TRUSTED_ORIGINS` matched to the HTTPS origin) so `__Host-*` `Secure` cookies and standalone PWA installation work across all devices.
-  - Physical mobile device PWA installation (Android Chrome / iOS Safari) and live password-change / `logout-all` manual flows remain pending until tested on target HTTPS hardware/environments. Live GitHub Actions execution of `.github/workflows/frontend-ci.yml` is pending commit and push.
+  - Physical mobile device PWA installation (Android Chrome / iOS Safari) and live password-change / `logout-all` manual flows remain pending until tested on target HTTPS hardware/environments. Live Neon verification confirmed TwistLoop 8-step wizard creation and activation (`active`, 14 schedule slots, 2 pending destinations); post-activation lifecycle transitions (`update`, `pause`, `resume`, `archive`, `reactivate`) are verified via automated backend/frontend suites and real PostgreSQL 17 CI concurrency tests.
