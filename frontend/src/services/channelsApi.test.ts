@@ -189,4 +189,84 @@ describe("channelsApi client", () => {
       "wizard-csrf-token",
     );
   });
+
+  it("supports schedule PUT and destination list/create/patch/disconnect with session CSRF", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/auth/csrf") {
+        return jsonResponse({ csrf_token: "dest-csrf-token" });
+      }
+      if (url === "/api/v1/channels/ch-1/schedule" && init?.method === "PUT") {
+        return jsonResponse({ channel_id: "ch-1", version: 3, slots: [] });
+      }
+      if (
+        url === "/api/v1/channels/ch-1/destinations?include_disconnected=true" &&
+        init?.method === "GET"
+      ) {
+        return jsonResponse({ items: [], total: 0 });
+      }
+      if (url === "/api/v1/channels/ch-1/destinations" && init?.method === "POST") {
+        return jsonResponse(
+          { id: "dest-yt", platform: "youtube", status: "pending", version: 1 },
+          201,
+        );
+      }
+      if (url === "/api/v1/channels/ch-1/destinations/dest-yt" && init?.method === "PATCH") {
+        return jsonResponse({ id: "dest-yt", platform: "youtube", status: "disabled", version: 2 });
+      }
+      if (
+        url === "/api/v1/channels/ch-1/destinations/dest-yt/disconnect" &&
+        init?.method === "POST"
+      ) {
+        return jsonResponse({
+          id: "dest-yt",
+          platform: "youtube",
+          status: "disconnected",
+          provider_disconnect_performed: false,
+          disconnect_scope: "local_configuration_only",
+          version: 3,
+        });
+      }
+      throw new Error(`Unexpected call: ${init?.method} ${url}`);
+    });
+
+    const client = new ApiClient({ baseUrl: "/api/v1", fetchImpl: fetchMock });
+    const api = createChannelsApi(client);
+
+    const sched = await api.replaceChannelSchedule("ch-1", {
+      version: 2,
+      slots: [{ day_of_week: 0, slot_time_local: "12:00", enabled: true }],
+    });
+    expect(sched.version).toBe(3);
+
+    const listed = await api.listChannelDestinations("ch-1");
+    expect(listed.total).toBe(0);
+
+    const created = await api.createChannelDestination("ch-1", {
+      platform: "youtube",
+      display_name: "TwistLoop YouTube",
+      daily_publish_limit: 2,
+      platform_config: {
+        schema_version: 1,
+        default_privacy: "private",
+        made_for_kids: false,
+        allow_comments: true,
+        notify_subscribers: true,
+      },
+    });
+    expect(created.status).toBe("pending");
+
+    const patched = await api.updateChannelDestination("ch-1", "dest-yt", {
+      version: 1,
+      status: "disabled",
+    });
+    expect(patched.status).toBe("disabled");
+
+    const disconnected = await api.disconnectChannelDestination("ch-1", "dest-yt", {
+      version: 2,
+      reason: "Switching account",
+    });
+    expect(disconnected.disconnect_scope).toBe("local_configuration_only");
+    expect(disconnected.provider_disconnect_performed).toBe(false);
+  });
 });

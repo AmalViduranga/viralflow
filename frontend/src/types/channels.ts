@@ -302,9 +302,111 @@ export interface UpdateChannelSettingsRequest {
   max_duration_seconds?: number;
   content_preferences?: ContentPreferencesPatch;
   media_preferences?: MediaPreferencesPatch;
+  automation_mode?: AutomationMode;
+  auto_generate?: boolean;
+  auto_publish?: boolean;
+  require_manual_review?: boolean;
+  daily_target?: number;
+  daily_generation_limit?: number;
+  schedule_optimization_enabled?: boolean;
 }
 
 export interface ChannelSettingsResponse extends ChannelSettingsSummary {
   channel_id: string;
   execution_readiness: ExecutionReadiness;
+}
+
+export interface ScheduleSlotInput {
+  day_of_week: number;
+  slot_time_local: string;
+  enabled: boolean;
+}
+
+export interface ReplaceChannelScheduleRequest {
+  version: number;
+  slots: ScheduleSlotInput[];
+  schedule_optimization_enabled?: boolean;
+}
+
+export type SupportedPlatform = "youtube" | "facebook";
+
+export type YouTubePrivacy = "private" | "unlisted" | "public";
+export type FacebookPrivacy = "private" | "public";
+export type YouTubeCategoryId = "22" | "23" | "24" | "27" | "28";
+
+export interface YouTubePlatformConfig {
+  schema_version?: 1;
+  auto_publish?: boolean;
+  daily_publish_limit?: number;
+  default_privacy?: YouTubePrivacy;
+  made_for_kids?: boolean;
+  notify_subscribers?: boolean;
+  allow_comments?: boolean;
+  default_category_id?: YouTubeCategoryId | null;
+}
+
+export interface FacebookPlatformConfig {
+  schema_version?: 1;
+  auto_publish?: boolean;
+  daily_publish_limit?: number;
+  default_privacy?: FacebookPrivacy;
+  allow_comments?: boolean;
+  allow_remix?: boolean;
+  crosspost_to_feed?: boolean;
+}
+
+export type PlatformConfigInput = YouTubePlatformConfig | FacebookPlatformConfig;
+
+export interface ChannelDestinationResponse {
+  id: string;
+  channel_id: string;
+  platform: string;
+  platform_label: string;
+  display_name: string;
+  external_handle: string | null;
+  external_account_id: string | null;
+  status: string;
+  oauth_connected: boolean;
+  publishing_eligible: boolean;
+  can_publish_now: boolean;
+  daily_publish_limit: number;
+  token_expires_at: string | null;
+  last_verified_at: string | null;
+  last_error_code: string | null;
+  platform_config: Record<string, unknown>;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChannelDestinationListResponse {
+  items: ChannelDestinationResponse[];
+  total: number;
+}
+
+export interface DestinationDisconnectResponse extends ChannelDestinationResponse {
+  provider_disconnect_performed: boolean;
+  disconnect_scope: "local_configuration_only";
+}
+
+export interface CreateChannelDestinationRequest {
+  platform: SupportedPlatform;
+  display_name: string;
+  external_handle?: string | null;
+  daily_publish_limit?: number;
+  platform_config?: PlatformConfigInput;
+}
+
+export interface UpdateChannelDestinationRequest {
+  version: number;
+  display_name?: string;
+  external_handle?: string | null;
+  daily_publish_limit?: number;
+  status?: "pending" | "disabled" | "active";
+  platform_config?: PlatformConfigInput;
+}
+
+export interface DisconnectChannelDestinationRequest {
+  version: number;
+  reason?: string;
 }

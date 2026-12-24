@@ -5,11 +5,18 @@ import { useAuth } from "@/hooks/useAuth";
 import { isApiError, isAuthFailureError } from "@/services/apiError";
 import { channelsApi as defaultChannelsApi, type ChannelsApiClient } from "@/services/channelsApi";
 import type {
+  ChannelDestinationResponse,
   ChannelDetail,
   ChannelLifecycleAction,
   ChannelListParams,
+  ChannelScheduleResponse,
   ChannelSettingsResponse,
+  CreateChannelDestinationRequest,
   CreateChannelRequest,
+  DestinationDisconnectResponse,
+  DisconnectChannelDestinationRequest,
+  ReplaceChannelScheduleRequest,
+  UpdateChannelDestinationRequest,
   UpdateChannelRequest,
   UpdateChannelSettingsRequest,
 } from "@/types/channels";
@@ -214,6 +221,178 @@ export function useChannelSchedulePreview(
       }
     },
     staleTime: 0,
+  });
+}
+
+export function useReplaceChannelScheduleMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    ChannelScheduleResponse,
+    unknown,
+    { readonly channelId: string; readonly payload: ReplaceChannelScheduleRequest }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, payload }) => api.replaceChannelSchedule(channelId, payload),
+    onSuccess: async (updatedSchedule) => {
+      queryClient.setQueryData(
+        CHANNELS_QUERY_KEYS.schedule(updatedSchedule.channel_id),
+        updatedSchedule,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.detail(updatedSchedule.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.settings(updatedSchedule.channel_id),
+        }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
+}
+
+export function useChannelDestinations(
+  channelId: string | undefined,
+  enabled: boolean,
+  api: ChannelsApiClient = defaultChannelsApi,
+) {
+  const { handleUnauthorized } = useAuth();
+
+  return useQuery({
+    queryKey: CHANNELS_QUERY_KEYS.destinations(channelId ?? ""),
+    enabled: Boolean(channelId) && enabled,
+    queryFn: async ({ signal }) => {
+      try {
+        return await api.listChannelDestinations(channelId!, true, signal);
+      } catch (error) {
+        if (isApiError(error) && isAuthFailureError(error)) {
+          handleUnauthorized(error);
+        }
+        throw error;
+      }
+    },
+    staleTime: 0,
+  });
+}
+
+export function useCreateDestinationMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    ChannelDestinationResponse,
+    unknown,
+    { readonly channelId: string; readonly payload: CreateChannelDestinationRequest }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, payload }) => api.createChannelDestination(channelId, payload),
+    onSuccess: async (created) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.detail(created.channel_id) }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.destinations(created.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.schedule(created.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.settings(created.channel_id),
+        }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
+}
+
+export function useUpdateDestinationMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    ChannelDestinationResponse,
+    unknown,
+    {
+      readonly channelId: string;
+      readonly destinationId: string;
+      readonly payload: UpdateChannelDestinationRequest;
+    }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, destinationId, payload }) =>
+      api.updateChannelDestination(channelId, destinationId, payload),
+    onSuccess: async (updated) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.detail(updated.channel_id) }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.destinations(updated.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.schedule(updated.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.settings(updated.channel_id),
+        }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
+}
+
+export function useDisconnectDestinationMutation(api: ChannelsApiClient = defaultChannelsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<
+    DestinationDisconnectResponse,
+    unknown,
+    {
+      readonly channelId: string;
+      readonly destinationId: string;
+      readonly payload: DisconnectChannelDestinationRequest;
+    }
+  >({
+    retry: false,
+    mutationFn: ({ channelId, destinationId, payload }) =>
+      api.disconnectChannelDestination(channelId, destinationId, payload),
+    onSuccess: async (disconnected) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.detail(disconnected.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.destinations(disconnected.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.schedule(disconnected.channel_id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: CHANNELS_QUERY_KEYS.settings(disconnected.channel_id),
+        }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
   });
 }
 

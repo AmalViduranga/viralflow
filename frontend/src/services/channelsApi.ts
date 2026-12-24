@@ -1,5 +1,7 @@
 import { apiClient, type ApiClient } from "@/services/apiClient";
 import type {
+  ChannelDestinationListResponse,
+  ChannelDestinationResponse,
   ChannelDetail,
   ChannelLifecycleAction,
   ChannelLifecycleActionRequest,
@@ -7,8 +9,13 @@ import type {
   ChannelListResponse,
   ChannelScheduleResponse,
   ChannelSettingsResponse,
+  CreateChannelDestinationRequest,
   CreateChannelRequest,
+  DestinationDisconnectResponse,
+  DisconnectChannelDestinationRequest,
   NicheCatalogResponse,
+  ReplaceChannelScheduleRequest,
+  UpdateChannelDestinationRequest,
   UpdateChannelRequest,
   UpdateChannelSettingsRequest,
 } from "@/types/channels";
@@ -29,6 +36,33 @@ export interface ChannelsApiClient {
     signal?: AbortSignal,
   ) => Promise<ChannelSettingsResponse>;
   getChannelSchedule: (channelId: string, signal?: AbortSignal) => Promise<ChannelScheduleResponse>;
+  replaceChannelSchedule: (
+    channelId: string,
+    payload: ReplaceChannelScheduleRequest,
+    signal?: AbortSignal,
+  ) => Promise<ChannelScheduleResponse>;
+  listChannelDestinations: (
+    channelId: string,
+    includeDisconnected?: boolean,
+    signal?: AbortSignal,
+  ) => Promise<ChannelDestinationListResponse>;
+  createChannelDestination: (
+    channelId: string,
+    payload: CreateChannelDestinationRequest,
+    signal?: AbortSignal,
+  ) => Promise<ChannelDestinationResponse>;
+  updateChannelDestination: (
+    channelId: string,
+    destinationId: string,
+    payload: UpdateChannelDestinationRequest,
+    signal?: AbortSignal,
+  ) => Promise<ChannelDestinationResponse>;
+  disconnectChannelDestination: (
+    channelId: string,
+    destinationId: string,
+    payload: DisconnectChannelDestinationRequest,
+    signal?: AbortSignal,
+  ) => Promise<DestinationDisconnectResponse>;
   getNicheCatalog: (signal?: AbortSignal) => Promise<NicheCatalogResponse>;
   activateChannel: (
     channelId: string,
@@ -182,6 +216,69 @@ export function createChannelsApi(client: ApiClient = apiClient): ChannelsApiCli
         `/channels/${encodeSegment(channelId)}/schedule`,
         {
           method: "GET",
+          signal,
+        },
+      );
+    },
+
+    replaceChannelSchedule(channelId, payload, signal) {
+      return client.request<ChannelScheduleResponse>(
+        `/channels/${encodeSegment(channelId)}/schedule`,
+        {
+          method: "PUT",
+          body: payload,
+          csrfScope: "session",
+          signal,
+        },
+      );
+    },
+
+    listChannelDestinations(channelId, includeDisconnected = true, signal) {
+      const qs = includeDisconnected ? "?include_disconnected=true" : "?include_disconnected=false";
+      return client.request<ChannelDestinationListResponse>(
+        `/channels/${encodeSegment(channelId)}/destinations${qs}`,
+        {
+          method: "GET",
+          signal,
+        },
+      );
+    },
+
+    createChannelDestination(channelId, payload, signal) {
+      return client.request<ChannelDestinationResponse>(
+        `/channels/${encodeSegment(channelId)}/destinations`,
+        {
+          method: "POST",
+          body: payload,
+          csrfScope: "session",
+          signal,
+        },
+      );
+    },
+
+    updateChannelDestination(channelId, destinationId, payload, signal) {
+      return client.request<ChannelDestinationResponse>(
+        `/channels/${encodeSegment(channelId)}/destinations/${encodeSegment(destinationId)}`,
+        {
+          method: "PATCH",
+          body: payload,
+          csrfScope: "session",
+          signal,
+        },
+      );
+    },
+
+    disconnectChannelDestination(channelId, destinationId, payload, signal) {
+      const trimmedReason = payload.reason?.trim();
+      const body = trimmedReason
+        ? { version: payload.version, reason: trimmedReason }
+        : { version: payload.version };
+      return client.request<DestinationDisconnectResponse>(
+        `/channels/${encodeSegment(channelId)}/destinations/${encodeSegment(destinationId)}/disconnect`,
+        {
+          method: "POST",
+          body,
+          csrfScope: "session",
           signal,
         },
       );

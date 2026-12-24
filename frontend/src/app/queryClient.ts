@@ -21,6 +21,7 @@ export const CHANNELS_QUERY_KEYS = {
   detail: (channelId: string) => ["channels", "detail", channelId] as const,
   settings: (channelId: string) => ["channels", "settings", channelId] as const,
   schedule: (channelId: string) => ["channels", "schedule", channelId] as const,
+  destinations: (channelId: string) => ["channels", "destinations", channelId] as const,
 };
 
 /**

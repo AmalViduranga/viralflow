@@ -1,12 +1,16 @@
 import type {
   AspectRatio,
   AudienceAgeGroup,
+  AutomationMode,
+  ChannelDestinationResponse,
   ChannelDetail,
+  ChannelScheduleResponse,
   ChannelSettingsSummary,
   ContentSafetyLevel,
   ContentStyle,
   ContentTone,
   CustomNicheDefinition,
+  FacebookPrivacy,
   HookStyle,
   MusicMood,
   NarrationStyle,
@@ -14,12 +18,12 @@ import type {
   TtsVoiceProfile,
   VisualStyle,
   WatermarkPosition,
+  YouTubeCategoryId,
+  YouTubePrivacy,
 } from "@/types/channels";
 
 /**
- * Full 8-step logical wizard architecture.
- * Steps 1-4 are implemented in VF-034A; steps 5-8 are registered cleanly for VF-034B
- * without rendering broken or inactive navigation links.
+ * Full 8-step logical wizard architecture (VF-034A Steps 1-4 + VF-034B Steps 5-8).
  */
 export type WizardStepId =
   | "general"
@@ -31,7 +35,7 @@ export type WizardStepId =
   | "platforms"
   | "review";
 
-export type ActiveWizardStepId = "general" | "audience" | "content" | "video_style";
+export type ActiveWizardStepId = WizardStepId;
 
 export interface WizardStepDefinition {
   readonly id: WizardStepId;
@@ -80,8 +84,8 @@ export const ALL_WIZARD_STEPS: readonly WizardStepDefinition[] = [
     stepNumber: 5,
     title: "Automation",
     shortTitle: "Automation",
-    description: "Generation limits, review guardrails, and operating mode.",
-    implemented: false,
+    description: "Operating mode, daily quotas, and review guardrails.",
+    implemented: true,
   },
   {
     id: "schedule",
@@ -89,7 +93,7 @@ export const ALL_WIZARD_STEPS: readonly WizardStepDefinition[] = [
     title: "Schedule",
     shortTitle: "Schedule",
     description: "Weekly publishing days, local time slots, and UTC preview.",
-    implemented: false,
+    implemented: true,
   },
   {
     id: "platforms",
@@ -97,7 +101,7 @@ export const ALL_WIZARD_STEPS: readonly WizardStepDefinition[] = [
     title: "Platforms",
     shortTitle: "Platforms",
     description: "YouTube Shorts and Facebook Reels destination preferences.",
-    implemented: false,
+    implemented: true,
   },
   {
     id: "review",
@@ -105,7 +109,7 @@ export const ALL_WIZARD_STEPS: readonly WizardStepDefinition[] = [
     title: "Review",
     shortTitle: "Review",
     description: "Final configuration summary and activation readiness.",
-    implemented: false,
+    implemented: true,
   },
 ];
 
@@ -164,11 +168,70 @@ export interface VideoStyleFormState {
   watermark_position: WatermarkPosition;
 }
 
+export interface AutomationFormState {
+  automation_mode: AutomationMode;
+  auto_generate: boolean;
+  auto_publish: boolean;
+  require_manual_review: boolean;
+  daily_target: number;
+  daily_generation_limit: number;
+  schedule_optimization_enabled: boolean;
+}
+
+export interface ScheduleSlotDraft {
+  /** Local stable UI key (never sent to backend). */
+  localId: string;
+  day_of_week: number;
+  slot_time_local: string;
+  enabled: boolean;
+}
+
+export interface ScheduleFormState {
+  slots: ScheduleSlotDraft[];
+}
+
+export interface YouTubeDestinationFormState {
+  destinationId: string | null;
+  version: number;
+  status: string | null;
+  oauth_connected: boolean;
+  last_error_code: string | null;
+  enabled: boolean;
+  display_name: string;
+  external_handle: string;
+  daily_publish_limit: number;
+  auto_publish: boolean;
+  default_privacy: YouTubePrivacy;
+  made_for_kids: boolean;
+  notify_subscribers: boolean;
+  allow_comments: boolean;
+  default_category_id: YouTubeCategoryId | "";
+}
+
+export interface FacebookDestinationFormState {
+  destinationId: string | null;
+  version: number;
+  status: string | null;
+  oauth_connected: boolean;
+  last_error_code: string | null;
+  enabled: boolean;
+  display_name: string;
+  external_handle: string;
+  daily_publish_limit: number;
+  auto_publish: boolean;
+  default_privacy: FacebookPrivacy;
+  allow_comments: boolean;
+  allow_remix: boolean;
+  crosspost_to_feed: boolean;
+}
+
 export interface ChannelWizardFormState {
   general: GeneralFormState;
   audience: AudienceFormState;
   content: ContentFormState;
   video_style: VideoStyleFormState;
+  automation: AutomationFormState;
+  schedule: ScheduleFormState;
 }
 
 export const INITIAL_WIZARD_STATE: ChannelWizardFormState = {
@@ -217,7 +280,111 @@ export const INITIAL_WIZARD_STATE: ChannelWizardFormState = {
     watermark_enabled: false,
     watermark_position: "bottom_right",
   },
+  automation: {
+    automation_mode: "manual",
+    auto_generate: false,
+    auto_publish: false,
+    require_manual_review: true,
+    daily_target: 2,
+    daily_generation_limit: 3,
+    schedule_optimization_enabled: false,
+  },
+  schedule: {
+    slots: [],
+  },
 };
+
+export function createInitialYouTubeDraft(channelName = ""): YouTubeDestinationFormState {
+  return {
+    destinationId: null,
+    version: 1,
+    status: null,
+    oauth_connected: false,
+    last_error_code: null,
+    enabled: true,
+    display_name: channelName ? `${channelName} YouTube Shorts` : "YouTube Shorts",
+    external_handle: "",
+    daily_publish_limit: 2,
+    auto_publish: false,
+    default_privacy: "private",
+    made_for_kids: false,
+    notify_subscribers: true,
+    allow_comments: true,
+    default_category_id: "24",
+  };
+}
+
+export function createInitialFacebookDraft(channelName = ""): FacebookDestinationFormState {
+  return {
+    destinationId: null,
+    version: 1,
+    status: null,
+    oauth_connected: false,
+    last_error_code: null,
+    enabled: true,
+    display_name: channelName ? `${channelName} Facebook Reels` : "Facebook Reels",
+    external_handle: "",
+    daily_publish_limit: 2,
+    auto_publish: false,
+    default_privacy: "private",
+    allow_comments: true,
+    allow_remix: true,
+    crosspost_to_feed: false,
+  };
+}
+
+export function hydrateYouTubeDestination(
+  dest: ChannelDestinationResponse | undefined,
+  channelName: string,
+): YouTubeDestinationFormState {
+  if (!dest) {
+    return createInitialYouTubeDraft(channelName);
+  }
+  const cfg = dest.platform_config ?? {};
+  return {
+    destinationId: dest.id,
+    version: dest.version,
+    status: dest.status,
+    oauth_connected: dest.oauth_connected,
+    last_error_code: dest.last_error_code,
+    enabled: dest.status !== "disabled",
+    display_name: dest.display_name,
+    external_handle: dest.external_handle ?? "",
+    daily_publish_limit: dest.daily_publish_limit,
+    auto_publish: readBool(cfg, "auto_publish", false),
+    default_privacy: (readString(cfg, "default_privacy") as YouTubePrivacy) || "private",
+    made_for_kids: readBool(cfg, "made_for_kids", false),
+    notify_subscribers: readBool(cfg, "notify_subscribers", true),
+    allow_comments: readBool(cfg, "allow_comments", true),
+    default_category_id: (readString(cfg, "default_category_id") as YouTubeCategoryId | "") || "",
+  };
+}
+
+export function hydrateFacebookDestination(
+  dest: ChannelDestinationResponse | undefined,
+  channelName: string,
+): FacebookDestinationFormState {
+  if (!dest) {
+    return createInitialFacebookDraft(channelName);
+  }
+  const cfg = dest.platform_config ?? {};
+  return {
+    destinationId: dest.id,
+    version: dest.version,
+    status: dest.status,
+    oauth_connected: dest.oauth_connected,
+    last_error_code: dest.last_error_code,
+    enabled: dest.status !== "disabled",
+    display_name: dest.display_name,
+    external_handle: dest.external_handle ?? "",
+    daily_publish_limit: dest.daily_publish_limit,
+    auto_publish: readBool(cfg, "auto_publish", false),
+    default_privacy: (readString(cfg, "default_privacy") as FacebookPrivacy) || "private",
+    allow_comments: readBool(cfg, "allow_comments", true),
+    allow_remix: readBool(cfg, "allow_remix", true),
+    crosspost_to_feed: readBool(cfg, "crosspost_to_feed", false),
+  };
+}
 
 function readString(obj: Record<string, unknown>, key: string): string {
   const val = obj[key];
@@ -243,6 +410,7 @@ function readStringArray(obj: Record<string, unknown>, key: string): string[] {
 export function hydrateWizardStateFromServer(
   channel: ChannelDetail,
   settings: ChannelSettingsSummary | null,
+  schedule?: ChannelScheduleResponse | null,
 ): ChannelWizardFormState {
   const cp = settings?.content_preferences ?? {};
   const mp = settings?.media_preferences ?? {};
@@ -294,6 +462,23 @@ export function hydrateWizardStateFromServer(
       watermark_enabled: readBool(mp, "watermark_enabled", false),
       watermark_position:
         (readString(mp, "watermark_position") as WatermarkPosition) || "bottom_right",
+    },
+    automation: {
+      automation_mode: settings?.automation_mode ?? "manual",
+      auto_generate: settings?.auto_generate ?? false,
+      auto_publish: settings?.auto_publish ?? false,
+      require_manual_review: settings?.require_manual_review ?? true,
+      daily_target: settings?.daily_target ?? 2,
+      daily_generation_limit: settings?.daily_generation_limit ?? 3,
+      schedule_optimization_enabled: settings?.schedule_optimization_enabled ?? false,
+    },
+    schedule: {
+      slots: (schedule?.slots ?? []).map((slot) => ({
+        localId: slot.id,
+        day_of_week: slot.day_of_week,
+        slot_time_local: slot.slot_time_local,
+        enabled: slot.enabled,
+      })),
     },
   };
 }
@@ -399,6 +584,106 @@ export function validateVideoStyleStep(state: VideoStyleFormState): FieldErrorMa
   }
   if (state.music_mood !== "none" && (state.music_volume_db < -30 || state.music_volume_db > -10)) {
     errors.music_volume_db = "Background music volume must be between -30 dB and -10 dB.";
+  }
+  return errors;
+}
+
+export function validateAutomationStep(state: AutomationFormState): FieldErrorMap {
+  const errors: FieldErrorMap = {};
+
+  if (state.automation_mode === "manual") {
+    if (state.auto_generate || state.auto_publish) {
+      errors.automation_combination =
+        "Manual mode cannot enable automatic generation or automatic publishing.";
+    }
+  } else if (state.automation_mode === "semi_auto") {
+    if (state.auto_publish) {
+      errors.automation_combination =
+        "Semi-Automatic mode cannot enable automatic publishing. Switch to Fully Automatic for auto-publish.";
+    } else if (!state.require_manual_review) {
+      errors.automation_combination =
+        "Semi-Automatic mode requires manual approval before publishing.";
+    }
+  } else if (state.automation_mode === "full_auto") {
+    if (state.auto_publish && !state.auto_generate) {
+      errors.automation_combination =
+        "Automatic publishing requires automatic generation to be enabled.";
+    } else if (state.auto_publish && state.require_manual_review) {
+      errors.automation_combination =
+        "Automatic publishing cannot be enabled while manual approval is required.";
+    }
+  }
+
+  if (!Number.isInteger(state.daily_target) || state.daily_target < 1 || state.daily_target > 10) {
+    errors.daily_target = "Daily video target must be between 1 and 10.";
+  }
+  if (
+    !Number.isInteger(state.daily_generation_limit) ||
+    state.daily_generation_limit < state.daily_target ||
+    state.daily_generation_limit > 15
+  ) {
+    errors.daily_generation_limit = `Daily generation limit must be between daily target (${state.daily_target}) and 15.`;
+  }
+
+  return errors;
+}
+
+const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function validateScheduleStep(state: ScheduleFormState): FieldErrorMap {
+  const errors: FieldErrorMap = {};
+  if (state.slots.length > 70) {
+    errors.slots = "Weekly schedules may contain at most 70 slots across all days.";
+    return errors;
+  }
+
+  const perDayCounts = new Map<number, number>();
+  const seenKeys = new Set<string>();
+  for (const slot of state.slots) {
+    if (!Number.isInteger(slot.day_of_week) || slot.day_of_week < 0 || slot.day_of_week > 6) {
+      errors.slots = "Each slot must belong to a valid weekday (Monday through Sunday).";
+      return errors;
+    }
+    if (!HHMM_REGEX.test(slot.slot_time_local)) {
+      errors.slots = "All publishing slot times must use valid 24-hour HH:MM format (00:00–23:59).";
+      return errors;
+    }
+    const dayCount = (perDayCounts.get(slot.day_of_week) ?? 0) + 1;
+    if (dayCount > 10) {
+      errors.slots = "Each weekday may contain at most 10 publishing slots.";
+      return errors;
+    }
+    perDayCounts.set(slot.day_of_week, dayCount);
+
+    const key = `${slot.day_of_week}:${slot.slot_time_local}`;
+    if (seenKeys.has(key)) {
+      errors.slots = `Duplicate publishing slot detected at ${slot.slot_time_local}. Remove duplicate times before saving.`;
+      return errors;
+    }
+    seenKeys.add(key);
+  }
+  return errors;
+}
+
+export function validateDestinationForm(
+  displayName: string,
+  externalHandle: string,
+  dailyLimit: number,
+): FieldErrorMap {
+  const errors: FieldErrorMap = {};
+  const trimmedName = displayName.trim();
+  if (trimmedName.length < 2 || trimmedName.length > 100) {
+    errors.display_name = "Destination display name must be between 2 and 100 characters.";
+  } else if (CONTROL_CHAR_REGEX.test(trimmedName)) {
+    errors.display_name = "Destination display name must not contain control characters.";
+  }
+  if (externalHandle.trim().length > 100) {
+    errors.external_handle = "Handle must be at most 100 characters.";
+  } else if (CONTROL_CHAR_REGEX.test(externalHandle)) {
+    errors.external_handle = "Handle must not contain control characters.";
+  }
+  if (!Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 10) {
+    errors.daily_publish_limit = "Daily publishing limit must be between 1 and 10.";
   }
   return errors;
 }
