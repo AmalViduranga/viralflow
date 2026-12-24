@@ -1,0 +1,125 @@
+name: Backend Migrations (PostgreSQL 17)
+
+on:
+  push:
+    branches:
+      - feature/database-foundation
+      - feature/authentication-access-control
+      - feature/channel-management
+    paths:
+      - "backend/alembic.ini"
+      - "backend/alembic/**"
+      - "backend/app/**"
+      - "backend/scripts/**"
+      - "backend/tests/**"
+      - "backend/requirements.txt"
+      - "backend/requirements-dev.txt"
+      - ".github/workflows/backend-migrations.yml"
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - "backend/alembic.ini"
+      - "backend/alembic/**"
+      - "backend/app/**"
+      - "backend/scripts/**"
+      - "backend/tests/**"
+      - "backend/requirements.txt"
+      - "backend/requirements-dev.txt"
+      - ".github/workflows/backend-migrations.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-backend-migrations:
+    name: Verify Offline Tests & PostgreSQL 17 Migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: viralflow_ci_test
+          POSTGRES_PASSWORD: viralflow_ci_ephemeral_password
+          POSTGRES_DB: viralflow_ci_test
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U viralflow_ci_test -d viralflow_ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dependencies and check consistency
+        working-directory: backend
+        run: |
+          python -m pip install --no-cache-dir -r requirements-dev.txt
+          python -m pip check
+
+      - name: Run offline backend test suite
+        working-directory: backend
+        run: python -W error -m pytest -v
+
+      - name: Verify Alembic migrations and constraints on PostgreSQL 17
+        working-directory: backend
+        env:
+          VIRALFLOW_ALLOW_CI_MIGRATION_TEST: "1"
+          VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: python scripts/verify_ci_migrations.py
+
+      - name: Verify PostgreSQL 17 auth integration and concurrency
+        working-directory: backend
+        env:
+          VIRALFLOW_ALLOW_CI_MIGRATION_TEST: "1"
+          VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: python scripts/verify_ci_auth_concurrency.py
+
+  verify-linux-arm64-runtime:
+    name: Verify Linux ARM64 Runtime & Offline Tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pinned backend dependencies and check consistency
+        working-directory: backend
+        run: |
+          python -m pip install --no-cache-dir -r requirements-dev.txt
+          python -m pip check
+
+      - name: Verify Linux ARM64 architecture and runtime compatibility
+        working-directory: backend
+        run: python scripts/verify_ci_arm64_runtime.py
+
+      - name: Run offline backend test suite on Linux ARM64
+        working-directory: backend
+        run: python -W error -m pytest -v

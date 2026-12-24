@@ -1,0 +1,391 @@
+# ==============================================================================
+# ViralFlow Monorepo .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Secrets, Credentials & Environment Files
+# ------------------------------------------------------------------------------
+.env
+.env.*
+*.env
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
+
+*.local.json
+*.local.yml
+*.local.yaml
+*.local.toml
+
+# Local secret directories
+secrets/
+.secrets/
+credentials/
+.credentials/
+
+# Cloud & SSH credentials
+.aws/
+aws_credentials
+aws-credentials
+*aws_credentials*.json
+*aws_credentials*.txt
+*aws_credentials*.csv
+*aws_credentials*.ini
+*aws_credentials*.cfg
+*aws_credentials*.yaml
+*aws_credentials*.yml
+*aws_credentials*.toml
+*aws-credentials*.json
+*aws-credentials*.txt
+*aws-credentials*.csv
+*aws-credentials*.ini
+*aws-credentials*.cfg
+*aws-credentials*.yaml
+*aws-credentials*.yml
+*aws-credentials*.toml
+rootkey.csv
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+id_dsa
+id_dsa.*
+!*.pub
+
+# Keys, certificates & keystores
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+*.priv
+
+# OAuth, API tokens & service accounts
+credentials.json
+credentials.yaml
+credentials.yml
+secrets.json
+secrets.yaml
+secrets.yml
+client_secret*.json
+client_secrets*.json
+oauth_credentials*.json
+*service-account*.json
+*service_account*.json
+google-credentials*.json
+gcp-credentials*.json
+application_default_credentials.json
+youtube_credentials*.json
+facebook_credentials*.json
+meta_credentials*.json
+
+# Token data files (narrowly scoped so auth source/test/migration code stays trackable)
+token.json
+tokens.json
+token.pickle
+token.pkl
+token.txt
+token.bin
+token.dat
+token.yaml
+token.yml
+.token
+.tokens
+access_token
+refresh_token
+oauth_token
+access-token
+refresh-token
+oauth-token
+*_access_token
+*_refresh_token
+*-access-token
+*-refresh-token
+*_oauth_token
+*-oauth-token
+*access_token*.json
+*access_token*.txt
+*access_token*.pickle
+*access_token*.pkl
+*access_token*.bin
+*access_token*.dat
+*access_token*.yaml
+*access_token*.yml
+*access-token*.json
+*access-token*.txt
+*access-token*.pickle
+*access-token*.pkl
+*access-token*.bin
+*access-token*.dat
+*access-token*.yaml
+*access-token*.yml
+*refresh_token*.json
+*refresh_token*.txt
+*refresh_token*.pickle
+*refresh-token*.pkl
+*refresh_token*.bin
+*refresh-token*.dat
+*refresh_token*.yaml
+*refresh-token*.yml
+*refresh-token*.json
+*refresh-token*.txt
+*refresh-token*.pickle
+*refresh-token*.pkl
+*refresh-token*.bin
+*refresh-token*.dat
+*refresh-token*.yaml
+*refresh-token*.yml
+*oauth_token*.json
+*oauth_token*.txt
+*oauth_token*.pickle
+*oauth_token*.pkl
+*oauth_token*.bin
+*oauth_token*.dat
+*oauth_token*.yaml
+*oauth_token*.yml
+*oauth-token*.json
+*oauth-token*.txt
+*oauth-token*.pickle
+*oauth-token*.pkl
+*oauth-token*.bin
+*oauth-token*.dat
+*oauth-token*.yaml
+*oauth-token*.yml
+
+# ------------------------------------------------------------------------------
+# Python
+# ------------------------------------------------------------------------------
+# Virtual environments
+.venv/
+venv/
+/env/
+/ENV/
+/backend/env/
+/ai-worker/env/
+.virtualenv/
+
+# Byte-compiled & cached files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Testing, linting & type-checking caches
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+
+# Coverage reports
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+*.py,cover
+
+# Packaging & build artifacts
+build/
+dist/
+sdist/
+wheels/
+eggs/
+.eggs/
+*.egg-info/
+*.egg
+*.whl
+*.manifest
+*.spec
+pip-wheel-metadata/
+.python-version
+
+# ------------------------------------------------------------------------------
+# Node.js / Frontend
+# ------------------------------------------------------------------------------
+node_modules/
+.vite/
+dist-ssr/
+.parcel-cache/
+.turbo/
+.eslintcache
+.stylelintcache
+*.tsbuildinfo
+*.timestamp-*.mjs
+*.timestamp-*.cjs
+
+# Package manager caches & debug logs
+.npm/
+.pnp
+.pnp.*
+.yarn/cache/
+.yarn/unplugged/
+.yarn/build-state.yml
+.yarn/install-state.gz
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ------------------------------------------------------------------------------
+# Infrastructure (Terraform & Docker)
+# ------------------------------------------------------------------------------
+# Terraform working directories & state (keep .terraform.lock.hcl tracked)
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Sensitive Terraform variable files (keep examples tracked)
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+!*.tfvars.json.example
+
+# Local Docker & database volume data
+docker-data/
+.docker-data/
+volumes/
+pgdata/
+postgres-data/
+postgres_data/
+db-data/
+db_data/
+deploy-artifacts/
+.deploy/
+
+# ------------------------------------------------------------------------------
+# AI & Media Processing (Directory-based rules preserve approved repo assets)
+# ------------------------------------------------------------------------------
+generated/
+rendered/
+renders/
+/output/
+/outputs/
+/ai-worker/output/
+/ai-worker/outputs/
+media-cache/
+media_cache/
+stock-media/
+stock_media/
+downloaded-media/
+downloaded_media/
+tts-output/
+tts_output/
+audio-cache/
+audio_cache/
+tmp-media/
+tmp_media/
+/storage/
+/ai-worker/storage/
+scratch/
+
+# Worker runtime directories
+ai-worker/cache/
+ai-worker/downloads/
+ai-worker/media/
+
+# Model weights & checkpoints
+/models/
+/ai-worker/models/
+model-weights/
+model_weights/
+checkpoints/
+weights/
+*.ckpt
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.tflite
+*.h5
+
+# ------------------------------------------------------------------------------
+# Databases & Backups (Keep SQL migrations tracked)
+# ------------------------------------------------------------------------------
+backups/
+db-backups/
+db_backups/
+dumps/
+*.dump
+*.pgdump
+*.sql.gz
+*.sql.bz2
+*.sql.xz
+*.sql.zst
+dump.sql
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# ------------------------------------------------------------------------------
+# General, OS, Editors, Logs & Temp Files
+# ------------------------------------------------------------------------------
+# OS artifacts
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editor & IDE local files
+.vscode/
+.idea/
+.fleet/
+.zed/
+*.iml
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+/logs/
+/backend/logs/
+/ai-worker/logs/
+/frontend/logs/
+/infrastructure/logs/
+*.log
+tmp/
+temp/
+.tmp/
+.cache/
+*.tmp
+*.temp
+*.bak
+*.backup
+*.orig
+*.rej
+*.part
+*.crdownload
