@@ -75,7 +75,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                 onChange={(e) =>
                   onChange({ ...value, min_duration_seconds: Number(e.target.value) })
                 }
-                className="w-full accent-[var(--vf-primary)]"
+                className="w-full accent-primary"
               />
             </div>
 
@@ -99,7 +99,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                 onChange={(e) =>
                   onChange({ ...value, target_duration_seconds: Number(e.target.value) })
                 }
-                className="w-full accent-[var(--vf-primary)]"
+                className="w-full accent-primary"
               />
             </div>
 
@@ -123,7 +123,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                 onChange={(e) =>
                   onChange({ ...value, max_duration_seconds: Number(e.target.value) })
                 }
-                className="w-full accent-[var(--vf-primary)]"
+                className="w-full accent-primary"
               />
             </div>
           </div>
@@ -150,7 +150,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                     checked={value.aspect_ratio === option.value}
                     disabled={disabled}
                     onChange={() => onChange({ ...value, aspect_ratio: option.value })}
-                    className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                    className="mt-0.5 h-4 w-4 accent-primary"
                   />
                   <div>
                     <span className="block text-sm font-semibold text-foreground">
@@ -250,7 +250,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
               disabled={disabled}
               value={value.tts_speaking_rate}
               onChange={(e) => onChange({ ...value, tts_speaking_rate: Number(e.target.value) })}
-              className="w-full accent-[var(--vf-primary)]"
+              className="w-full accent-primary"
             />
             {errors.tts_speaking_rate && (
               <p className="text-xs text-[var(--vf-error-fg)]">{errors.tts_speaking_rate}</p>
@@ -307,7 +307,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                   disabled={disabled}
                   value={value.music_volume_db}
                   onChange={(e) => onChange({ ...value, music_volume_db: Number(e.target.value) })}
-                  className="w-full accent-[var(--vf-primary)]"
+                  className="w-full accent-primary"
                 />
                 {errors.music_volume_db && (
                   <p className="text-xs text-[var(--vf-error-fg)]">{errors.music_volume_db}</p>
@@ -331,7 +331,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                 checked={value.subtitles_enabled}
                 disabled={disabled}
                 onChange={(e) => onChange({ ...value, subtitles_enabled: e.target.checked })}
-                className="h-4 w-4 accent-[var(--vf-primary)]"
+                className="h-4 w-4 accent-primary"
               />
               <span className="text-sm font-medium text-foreground">Burn-in captions enabled</span>
             </label>
@@ -374,7 +374,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
                     onChange={(e) =>
                       onChange({ ...value, subtitle_highlight_keywords: e.target.checked })
                     }
-                    className="h-4 w-4 accent-[var(--vf-primary)]"
+                    className="h-4 w-4 accent-primary"
                   />
                   <span className="text-sm text-foreground">Highlight key spoken words</span>
                 </label>
@@ -424,7 +424,7 @@ export function VideoStyleStepForm({ value, errors, disabled, onChange }: VideoS
               checked={value.watermark_enabled}
               disabled={disabled}
               onChange={(e) => onChange({ ...value, watermark_enabled: e.target.checked })}
-              className="h-4 w-4 accent-[var(--vf-primary)]"
+              className="h-4 w-4 accent-primary"
             />
             <span className="text-sm font-medium text-foreground">
               Display channel watermark overlay

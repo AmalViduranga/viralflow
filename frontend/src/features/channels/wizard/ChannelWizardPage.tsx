@@ -1,6 +1,16 @@
-import { ArrowLeft, ArrowRight, Check, Loader2, RefreshCw, Rocket, Save } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  Rocket,
+  Save,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { channelDetailPath, channelEditPath, ROUTES } from "@/app/routes";
 import { PageContainer } from "@/components/layout/PageContainer";
@@ -54,6 +64,7 @@ import {
   validateVideoStyleStep,
   type YouTubeDestinationFormState,
 } from "@/features/channels/wizard/wizardConfig";
+import { useActiveChannel } from "@/hooks/useActiveChannel";
 import { useSensitivePwaLock } from "@/hooks/usePwa";
 import { cn } from "@/lib/cn";
 import { isApiError, isAuthFailureError } from "@/services/apiError";
@@ -138,6 +149,7 @@ function ChannelWizardWorkspace({
   onReloadFromServer,
 }: WizardWorkspaceProps) {
   const navigate = useNavigate();
+  const { registerUnsavedGuard } = useActiveChannel();
   const nicheCatalogQuery = useNicheCatalog(api);
   const createMutation = useCreateChannelMutation(api);
   const updateChannelMutation = useUpdateChannelMutation(api);
@@ -248,6 +260,7 @@ function ChannelWizardWorkspace({
   >(null);
 
   const savingRef = useRef(false);
+  const readinessReqIdRef = useRef(0);
 
   // Derive live schedule, readiness, and destinations cleanly without setState in useEffect.
   const effectiveServerSchedule = serverSchedule ?? liveScheduleQuery.data ?? null;
@@ -278,6 +291,16 @@ function ChannelWizardWorkspace({
 
   // Protect dirty forms and active saves from PWA Service Worker update reloads.
   useSensitivePwaLock(isDirty || isSaving);
+
+  // Register unsaved-changes guard so global ChannelSelector cannot silently discard wizard edits.
+  const isDirtyRef = useRef(isDirty);
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
+
+  useEffect(() => {
+    return registerUnsavedGuard(() => isDirtyRef.current);
+  }, [registerUnsavedGuard]);
 
   useEffect(() => {
     if (!isDirty) return;
@@ -340,11 +363,13 @@ function ChannelWizardWorkspace({
   }
 
   async function refreshScheduleAndReadiness(channelId: string) {
+    const reqId = ++readinessReqIdRef.current;
     try {
       const fresh = await api.getChannelSchedule(channelId);
+      if (reqId !== readinessReqIdRef.current) return;
       setServerSchedule(fresh);
       setServerReadiness(fresh.execution_readiness);
-      setSettingsVersion(fresh.version);
+      setSettingsVersion((prev) => Math.max(prev, fresh.version));
     } catch {
       // Non-fatal background readiness refresh; explicit mutations already succeeded.
     }
@@ -793,6 +818,9 @@ function ChannelWizardWorkspace({
       setSettingsVersion(savedSettings.version);
       setServerReadiness(savedSettings.execution_readiness);
       setDirtySteps((prev) => ({ ...prev, [currentStep.id]: false }));
+      if (currentStep.id === "audience" || currentStep.id === "automation") {
+        void refreshScheduleAndReadiness(activeChannelId);
+      }
       if (currentStep.id === "audience") {
         savedSnapshotRef.current.audience = {
           ...formState.audience,
@@ -1031,9 +1059,24 @@ function ChannelWizardWorkspace({
       )}
 
       {saveNotice && !saveError && (
-        <Alert variant="success" title="Saved">
-          {saveNotice}
-        </Alert>
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--vf-success-border)] bg-[var(--vf-success-bg)] px-3.5 py-2 text-xs font-medium text-[var(--vf-success-fg)]"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{saveNotice}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss saved notice"
+            onClick={() => setSaveNotice(null)}
+            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
       )}
 
       {saveError && (
@@ -1405,14 +1448,20 @@ function ChannelWizardWorkspace({
 
 export function ChannelWizardPage({ api = defaultChannelsApi }: ChannelWizardPageProps) {
   const { channelId } = useParams<{ channelId: string }>();
-  const [createdDraftId, setCreatedDraftId] = useState<string | null>(null);
+  const { key: locationKey } = useLocation();
+  const [createdDraftState, setCreatedDraftState] = useState<{
+    id: string;
+    newRouteKey: string;
+  } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [resumeTarget, setResumeTarget] = useState<{
     channelId: string | undefined;
     stepIndex: number;
   }>({ channelId: undefined, stepIndex: 0 });
 
-  const isOwnNewDraft = Boolean(channelId && createdDraftId && channelId === createdDraftId);
+  const isOwnNewDraft = Boolean(
+    channelId && createdDraftState && channelId === createdDraftState.id,
+  );
   const shouldFetchFromServer = Boolean(channelId) && !isOwnNewDraft;
   const detailQuery = useChannelDetail(shouldFetchFromServer ? channelId : undefined, api);
   const settingsQuery = useChannelSettings(channelId, shouldFetchFromServer, api);
@@ -1467,8 +1516,13 @@ export function ChannelWizardPage({ api = defaultChannelsApi }: ChannelWizardPag
     );
   }
 
-  const workspaceKey =
-    !channelId || isOwnNewDraft ? `new:${reloadNonce}` : `edit:${channelId}:${reloadNonce}`;
+  // Keep workspace mounted seamlessly during `/channels/new` -> `/channels/:id/edit` replace,
+  // while forcing a fresh clean workspace if navigating to `/channels/new` again later.
+  const workspaceKey = isOwnNewDraft
+    ? `new:${createdDraftState!.newRouteKey}:${reloadNonce}`
+    : !channelId
+      ? `new:${locationKey}:${reloadNonce}`
+      : `edit:${channelId}:${reloadNonce}`;
   const effectiveInitialStepIndex =
     resumeTarget.channelId === channelId ? resumeTarget.stepIndex : 0;
 
@@ -1489,12 +1543,12 @@ export function ChannelWizardPage({ api = defaultChannelsApi }: ChannelWizardPag
       }
       initialStepIndex={effectiveInitialStepIndex}
       onDraftCreated={(id) => {
-        setCreatedDraftId(id);
+        setCreatedDraftState({ id, newRouteKey: locationKey });
       }}
       onReloadFromServer={(currentIdx) => {
         setResumeTarget({ channelId, stepIndex: currentIdx });
         if (isOwnNewDraft) {
-          setCreatedDraftId(null);
+          setCreatedDraftState(null);
           setReloadNonce((n) => n + 1);
           return;
         }

@@ -140,7 +140,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                             value={opt.mode}
                             checked={selected}
                             onChange={() => handleModeSelect(opt.mode)}
-                            className="h-4 w-4 accent-[var(--vf-primary)]"
+                            className="h-4 w-4 accent-primary"
                           />
                           <span className="font-display text-sm font-semibold text-foreground">
                             {opt.title}
@@ -170,7 +170,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                   checked={value.auto_generate}
                   disabled={disabled}
                   onChange={(e) => onChange({ ...value, auto_generate: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                  className="mt-0.5 h-4 w-4 accent-primary"
                 />
                 <div>
                   <span className="block text-sm font-medium text-foreground">
@@ -188,7 +188,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                   checked={value.require_manual_review}
                   disabled={disabled}
                   onChange={(e) => onChange({ ...value, require_manual_review: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                  className="mt-0.5 h-4 w-4 accent-primary"
                 />
                 <div>
                   <span className="block text-sm font-medium text-foreground">
@@ -206,7 +206,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                   checked={value.auto_publish}
                   disabled={disabled}
                   onChange={(e) => onChange({ ...value, auto_publish: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                  className="mt-0.5 h-4 w-4 accent-primary"
                 />
                 <div>
                   <span className="block text-sm font-medium text-foreground">
@@ -288,7 +288,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                     daily_generation_limit: Math.max(value.daily_generation_limit, nextTarget),
                   });
                 }}
-                className="w-full accent-[var(--vf-primary)]"
+                className="w-full accent-primary"
               />
               <p className="text-xs text-foreground-muted">
                 Target number of finished short-form videos to produce each day (1–10, default 2).
@@ -316,7 +316,7 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
                 onChange={(e) =>
                   onChange({ ...value, daily_generation_limit: Number(e.target.value) })
                 }
-                className="w-full accent-[var(--vf-primary)]"
+                className="w-full accent-primary"
               />
               <p className="text-xs text-foreground-muted">
                 Hard daily cap including retries or regenerated drafts (must be &ge; daily target,
@@ -363,18 +363,18 @@ export function AutomationStepForm({ value, errors, disabled, onChange }: Automa
       </Card>
 
       {/* Honest Runtime Boundary Notice */}
-      <Alert variant="warning" title="Configuration only — workers and OAuth not yet deployed">
+      <Alert variant="warning" title="Preferences saved for future automation">
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <div className="space-y-1 text-xs">
             <p>
-              Saving automation settings stores your channel preferences cleanly in PostgreSQL, but
-              AI generation workers, scheduled execution, and official YouTube/Facebook OAuth
-              integrations are not yet operational.
+              Saving these settings stores your channel automation preferences safely. Automated
+              video generation, scheduled execution, and platform account connections are not active
+              yet.
             </p>
             <p className="flex items-center gap-1.5 text-foreground-secondary">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
-              No videos will be generated or published automatically during Milestone 04.
+              No videos will be generated or published automatically.
             </p>
           </div>
         </div>

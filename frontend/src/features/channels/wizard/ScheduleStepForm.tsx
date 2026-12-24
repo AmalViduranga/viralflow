@@ -220,171 +220,175 @@ export function ScheduleStepForm({
     const isCopyOpen = copySourceDay === day;
 
     return (
-      <div className="space-y-3">
-        {daySlots.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-border/80 bg-surface-secondary/20 px-3 py-2.5 text-xs text-foreground-muted">
-            No slots scheduled on {dayName}.
-          </p>
-        ) : (
-          <ul className="space-y-2">
-            {daySlots.map((slot) => (
-              <li
-                key={slot.localId}
-                className={cn(
-                  "flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2",
-                  slot.enabled
-                    ? "border-border bg-background"
-                    : "border-border/60 bg-surface-secondary/40 opacity-75",
-                )}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <input
-                    type="checkbox"
-                    aria-label={`Enable ${dayName} ${slot.slot_time_local} slot`}
-                    checked={slot.enabled}
-                    disabled={disabled}
-                    onChange={() => handleToggleSlot(slot.localId)}
-                    className="h-4 w-4 shrink-0 accent-[var(--vf-primary)]"
-                  />
-                  <input
-                    type="time"
-                    aria-label={`${dayName} slot time ${slot.slot_time_local}`}
-                    value={slot.slot_time_local}
-                    disabled={disabled}
-                    onChange={(e) => handleUpdateSlotTime(slot.localId, day, e.target.value)}
-                    className="h-8 rounded-lg border border-border bg-card px-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
-                  />
-                </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  disabled={disabled}
-                  aria-label={`Remove ${dayName} ${slot.slot_time_local} slot`}
-                  onClick={() => handleRemoveSlot(slot.localId)}
-                  className="h-8 w-8 shrink-0 text-foreground-muted hover:text-[var(--vf-error-fg)]"
+      <div className="flex flex-1 flex-col justify-between gap-3">
+        <div className="space-y-2">
+          {daySlots.length === 0 ? (
+            <p className="flex min-h-[44px] items-center rounded-lg border border-dashed border-border/80 bg-surface-secondary/20 px-3 py-2 text-xs text-foreground-muted">
+              No slots scheduled
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {daySlots.map((slot) => (
+                <li
+                  key={slot.localId}
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2",
+                    slot.enabled
+                      ? "border-border bg-background"
+                      : "border-border/60 bg-surface-secondary/40 opacity-75",
+                  )}
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </Button>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {/* Add slot row */}
-        <div className="flex items-center gap-2">
-          <input
-            type="time"
-            aria-label={`New publishing time for ${dayName}`}
-            value={newTimeByDay[day] ?? "12:00"}
-            disabled={disabled || daySlots.length >= MAX_SLOTS_PER_DAY}
-            onChange={(e) => setNewTimeByDay((prev) => ({ ...prev, [day]: e.target.value }))}
-            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
-          />
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            aria-label={`Add slot to ${dayName}`}
-            disabled={disabled || daySlots.length >= MAX_SLOTS_PER_DAY}
-            onClick={() => handleAddSlot(day)}
-            className="h-9 shrink-0 px-2.5"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Add</span>
-          </Button>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Enable ${dayName} ${slot.slot_time_local} slot`}
+                      checked={slot.enabled}
+                      disabled={disabled}
+                      onChange={() => handleToggleSlot(slot.localId)}
+                      className="h-4 w-4 shrink-0 accent-primary"
+                    />
+                    <input
+                      type="time"
+                      aria-label={`${dayName} slot time ${slot.slot_time_local}`}
+                      value={slot.slot_time_local}
+                      disabled={disabled}
+                      onChange={(e) => handleUpdateSlotTime(slot.localId, day, e.target.value)}
+                      className="h-8 rounded-lg border border-border bg-card px-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    disabled={disabled}
+                    aria-label={`Remove ${dayName} ${slot.slot_time_local} slot`}
+                    onClick={() => handleRemoveSlot(slot.localId)}
+                    className="h-8 w-8 shrink-0 text-foreground-muted hover:text-[var(--vf-error-fg)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
 
-        {/* Copy actions */}
-        {daySlots.length > 0 && !disabled && (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
-            <button
+        <div className="space-y-2.5">
+          {/* Add slot row */}
+          <div className="flex items-center gap-2">
+            <input
+              type="time"
+              aria-label={`New publishing time for ${dayName}`}
+              value={newTimeByDay[day] ?? "12:00"}
+              disabled={disabled || daySlots.length >= MAX_SLOTS_PER_DAY}
+              onChange={(e) => setNewTimeByDay((prev) => ({ ...prev, [day]: e.target.value }))}
+              className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+            />
+            <Button
               type="button"
-              onClick={() => {
-                if (isCopyOpen) {
-                  setCopySourceDay(null);
-                  setCopyTargets([]);
-                } else {
-                  setCopySourceDay(day);
-                  setCopyTargets([]);
-                }
-              }}
-              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground-secondary hover:bg-surface-secondary hover:text-foreground"
+              variant="secondary"
+              size="sm"
+              aria-label={`Add slot to ${dayName}`}
+              disabled={disabled || daySlots.length >= MAX_SLOTS_PER_DAY}
+              onClick={() => handleAddSlot(day)}
+              className="h-9 shrink-0 px-2.5"
             >
-              <Copy className="h-3 w-3" aria-hidden="true" />
-              <span>Copy to days</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleApplyToAllDays(day)}
-              aria-label={`Apply ${dayName} schedule to all days`}
-              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground-secondary hover:bg-surface-secondary hover:text-foreground"
-            >
-              <CopyCheck className="h-3 w-3" aria-hidden="true" />
-              <span>Apply to all</span>
-            </button>
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add</span>
+            </Button>
           </div>
-        )}
 
-        {isCopyOpen && (
-          <div className="space-y-2 rounded-xl border border-accent/35 bg-accent-surface/50 p-2.5">
-            <p className="text-[11px] font-medium text-foreground">
-              Copy {dayName}&apos;s {daySlots.length} slot(s) to:
-            </p>
-            <div className="flex flex-wrap gap-1">
-              {WEEKDAY_SHORT_LABELS.map((shortLabel, targetIdx) => {
-                if (targetIdx === day) return null;
-                const checked = copyTargets.includes(targetIdx);
-                return (
-                  <button
-                    key={shortLabel}
-                    type="button"
-                    aria-pressed={checked}
-                    onClick={() =>
-                      setCopyTargets((prev) =>
-                        prev.includes(targetIdx)
-                          ? prev.filter((d) => d !== targetIdx)
-                          : [...prev, targetIdx],
-                      )
-                    }
-                    className={cn(
-                      "min-h-[28px] cursor-pointer rounded-md border px-2 text-[11px] font-medium",
-                      checked
-                        ? "border-accent bg-primary text-primary-foreground"
-                        : "border-border bg-card text-foreground-secondary",
-                    )}
-                  >
-                    {shortLabel}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
+          {/* Copy actions */}
+          {daySlots.length > 0 && !disabled && (
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+              <button
                 type="button"
-                size="sm"
-                variant="primary"
-                disabled={copyTargets.length === 0}
-                onClick={() => applyDaySlotsToTargets(day, copyTargets)}
-                className="h-8 text-xs"
-              >
-                Apply copy
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
                 onClick={() => {
-                  setCopySourceDay(null);
-                  setCopyTargets([]);
+                  if (isCopyOpen) {
+                    setCopySourceDay(null);
+                    setCopyTargets([]);
+                  } else {
+                    setCopySourceDay(day);
+                    setCopyTargets([]);
+                  }
                 }}
-                className="h-8 text-xs"
+                className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground-secondary hover:bg-surface-secondary hover:text-foreground"
               >
-                Cancel
-              </Button>
+                <Copy className="h-3 w-3" aria-hidden="true" />
+                <span>Copy to days</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyToAllDays(day)}
+                aria-label={`Apply ${dayName} schedule to all days`}
+                className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground-secondary hover:bg-surface-secondary hover:text-foreground"
+              >
+                <CopyCheck className="h-3 w-3" aria-hidden="true" />
+                <span>Apply to all</span>
+              </button>
             </div>
-          </div>
-        )}
+          )}
+
+          {isCopyOpen && (
+            <div className="space-y-2 rounded-xl border border-accent/35 bg-accent-surface/50 p-2.5">
+              <p className="text-[11px] font-medium text-foreground">
+                Copy {dayName}&apos;s {daySlots.length} slot(s) to:
+              </p>
+              <div className="flex flex-wrap gap-1">
+                {WEEKDAY_SHORT_LABELS.map((shortLabel, targetIdx) => {
+                  if (targetIdx === day) return null;
+                  const checked = copyTargets.includes(targetIdx);
+                  return (
+                    <button
+                      key={shortLabel}
+                      type="button"
+                      aria-pressed={checked}
+                      onClick={() =>
+                        setCopyTargets((prev) =>
+                          prev.includes(targetIdx)
+                            ? prev.filter((d) => d !== targetIdx)
+                            : [...prev, targetIdx],
+                        )
+                      }
+                      className={cn(
+                        "min-h-[28px] cursor-pointer rounded-md border px-2 text-[11px] font-medium",
+                        checked
+                          ? "border-accent bg-primary text-primary-foreground"
+                          : "border-border bg-card text-foreground-secondary",
+                      )}
+                    >
+                      {shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  disabled={copyTargets.length === 0}
+                  onClick={() => applyDaySlotsToTargets(day, copyTargets)}
+                  className="h-8 text-xs"
+                >
+                  Apply copy
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setCopySourceDay(null);
+                    setCopyTargets([]);
+                  }}
+                  className="h-8 text-xs"
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -477,8 +481,8 @@ export function ScheduleStepForm({
 
                   <div
                     className={cn(
-                      "border-t border-border/70 p-3.5 md:border-t-0 md:p-0",
-                      isOpen ? "block" : "hidden md:block",
+                      "flex flex-1 flex-col border-t border-border/70 p-3.5 md:border-t-0 md:p-0",
+                      isOpen ? "flex" : "hidden md:flex",
                     )}
                   >
                     {renderDayEditorBody(dayIdx)}

@@ -424,8 +424,7 @@ export function ReviewStepForm({
             </Badge>
           </div>
           <CardDescription>
-            Server-verified 5-gate publishing safety evaluation separating saved preferences from
-            live execution capability.
+            Current automation and publishing readiness based on your saved channel configuration.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">

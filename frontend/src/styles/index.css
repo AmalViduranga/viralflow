@@ -148,6 +148,30 @@
     background-color: var(--vf-accent-surface);
     color: var(--vf-accent);
   }
+
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: var(--vf-primary-action);
+  }
+
+  .light input,
+  .light select,
+  .light textarea,
+  [data-theme="light"] input,
+  [data-theme="light"] select,
+  [data-theme="light"] textarea {
+    color-scheme: light;
+  }
+
+  .dark input,
+  .dark select,
+  .dark textarea,
+  [data-theme="dark"] input,
+  [data-theme="dark"] select,
+  [data-theme="dark"] textarea {
+    color-scheme: dark;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

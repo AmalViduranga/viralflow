@@ -592,7 +592,7 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
     );
 
     // Step 7: Platforms — configure YouTube Shorts (pending, never connected) and advance to Review.
-    expect(await screen.findByText("Pre-OAuth destination configuration")).toBeInTheDocument();
+    expect(await screen.findByText("Platform publishing defaults")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /configure youtube shorts/i }));
     await user.click(screen.getByRole("button", { name: /add youtube shorts/i }));
     await waitFor(() =>

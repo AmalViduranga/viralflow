@@ -143,14 +143,14 @@ export function PlatformsStepForm({
   return (
     <div className="space-y-6">
       {/* Honest Pre-OAuth Safety Banner */}
-      <Alert variant="info" title="Pre-OAuth destination configuration">
+      <Alert variant="info" title="Platform publishing defaults">
         <div className="flex items-start gap-2">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="text-xs leading-relaxed">
-            Configure non-sensitive publishing preferences for YouTube Shorts and Facebook Reels
-            independently. Official OAuth authorization is not yet enabled—new destinations are
-            saved strictly in <strong>Pending authorization</strong> status without requesting
-            tokens or connecting external accounts.
+            Configure publishing defaults for YouTube Shorts and Facebook Reels independently.
+            Account OAuth authorization is not enabled yet—saved destinations remain in{" "}
+            <strong>Pending authorization</strong> status without connecting external accounts or
+            storing tokens.
           </span>
         </div>
       </Alert>
@@ -282,7 +282,7 @@ export function PlatformsStepForm({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <label
                       htmlFor={ytLimitId}
@@ -324,38 +324,38 @@ export function PlatformsStepForm({
                           default_privacy: e.target.value as YouTubePrivacy,
                         })
                       }
-                      className="h-10 w-full cursor-pointer rounded-xl border border-border bg-background px-2.5 text-xs text-foreground"
+                      className="h-10 w-full cursor-pointer rounded-xl border border-border bg-background px-3 text-xs text-foreground"
                     >
                       <option value="private">Private (safest)</option>
                       <option value="unlisted">Unlisted</option>
                       <option value="public">Public</option>
                     </select>
                   </div>
+                </div>
 
-                  <div className="space-y-1.5">
-                    <label htmlFor={ytCatId} className="block text-xs font-medium text-foreground">
-                      Category
-                    </label>
-                    <select
-                      id={ytCatId}
-                      value={youtube.default_category_id}
-                      disabled={disabled || youtubeState.saving}
-                      onChange={(e) =>
-                        onChangeYouTube({
-                          ...youtube,
-                          default_category_id: e.target.value as YouTubeCategoryId | "",
-                        })
-                      }
-                      className="h-10 w-full cursor-pointer rounded-xl border border-border bg-background px-2.5 text-xs text-foreground"
-                    >
-                      <option value="">Default</option>
-                      {YOUTUBE_CATEGORY_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div className="space-y-1.5">
+                  <label htmlFor={ytCatId} className="block text-xs font-medium text-foreground">
+                    Default YouTube category
+                  </label>
+                  <select
+                    id={ytCatId}
+                    value={youtube.default_category_id}
+                    disabled={disabled || youtubeState.saving}
+                    onChange={(e) =>
+                      onChangeYouTube({
+                        ...youtube,
+                        default_category_id: e.target.value as YouTubeCategoryId | "",
+                      })
+                    }
+                    className="h-10 w-full cursor-pointer rounded-xl border border-border bg-background px-3 text-xs text-foreground"
+                  >
+                    <option value="">Default</option>
+                    {YOUTUBE_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 {/* YouTube-specific toggles */}
@@ -367,7 +367,7 @@ export function PlatformsStepForm({
                         checked={youtube.enabled}
                         disabled={disabled || youtubeState.saving}
                         onChange={(e) => onChangeYouTube({ ...youtube, enabled: e.target.checked })}
-                        className="h-4 w-4 accent-[var(--vf-primary)]"
+                        className="h-4 w-4 accent-primary"
                       />
                       <span>Destination enabled</span>
                     </label>
@@ -383,7 +383,7 @@ export function PlatformsStepForm({
                       }
                       className="h-4 w-4 accent-[var(--vf-primary)]"
                     />
-                    <span>Allow auto-publish (post-OAuth)</span>
+                    <span>Auto-publish once connected</span>
                   </label>
 
                   <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground">
@@ -442,7 +442,7 @@ export function PlatformsStepForm({
                     </Button>
                   ) : (
                     <span className="text-[11px] text-foreground-muted">
-                      OAuth connection available in a future milestone
+                      Account connection will be available in a future update
                     </span>
                   )}
 
@@ -658,7 +658,7 @@ export function PlatformsStepForm({
                         onChange={(e) =>
                           onChangeFacebook({ ...facebook, enabled: e.target.checked })
                         }
-                        className="h-4 w-4 accent-[var(--vf-primary)]"
+                        className="h-4 w-4 accent-primary"
                       />
                       <span>Destination enabled</span>
                     </label>
@@ -674,7 +674,7 @@ export function PlatformsStepForm({
                       }
                       className="h-4 w-4 accent-[var(--vf-primary)]"
                     />
-                    <span>Allow auto-publish (post-OAuth)</span>
+                    <span>Auto-publish once connected</span>
                   </label>
 
                   <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground">
@@ -733,7 +733,7 @@ export function PlatformsStepForm({
                     </Button>
                   ) : (
                     <span className="text-[11px] text-foreground-muted">
-                      OAuth connection available in a future milestone
+                      Account connection will be available in a future update
                     </span>
                   )}
 

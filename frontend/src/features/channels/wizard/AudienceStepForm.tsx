@@ -304,7 +304,7 @@ export function AudienceStepForm({ value, errors, disabled, onChange }: Audience
                         value={option.value}
                         checked={selected}
                         onChange={() => onChange({ ...value, audience_age_group: option.value })}
-                        className="h-4 w-4 accent-[var(--vf-primary)]"
+                        className="h-4 w-4 accent-primary"
                       />
                       <span className="text-sm font-medium text-foreground">{option.label}</span>
                     </div>

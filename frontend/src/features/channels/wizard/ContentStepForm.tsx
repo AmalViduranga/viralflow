@@ -615,7 +615,7 @@ export function ContentStepForm({
                 onChange={(e) =>
                   onChange({ ...value, require_originality_check: e.target.checked })
                 }
-                className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                className="mt-0.5 h-4 w-4 accent-primary"
               />
               <div>
                 <span className="block text-sm font-medium text-foreground">
@@ -633,7 +633,7 @@ export function ContentStepForm({
                 checked={value.ai_disclosure_required}
                 disabled={disabled}
                 onChange={(e) => onChange({ ...value, ai_disclosure_required: e.target.checked })}
-                className="mt-0.5 h-4 w-4 accent-[var(--vf-primary)]"
+                className="mt-0.5 h-4 w-4 accent-primary"
               />
               <div>
                 <span className="block text-sm font-medium text-foreground">
@@ -668,7 +668,7 @@ export function ContentStepForm({
                         value={option.value}
                         checked={selected}
                         onChange={() => onChange({ ...value, content_safety_level: option.value })}
-                        className="h-4 w-4 accent-[var(--vf-primary)]"
+                        className="h-4 w-4 accent-primary"
                       />
                       <span className="text-sm font-medium text-foreground">{option.label}</span>
                     </div>
