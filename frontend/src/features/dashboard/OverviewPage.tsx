@@ -59,6 +59,26 @@ export interface OverviewPageProps {
   readonly pollIntervalMs?: number;
 }
 
+function getBrowserTimezoneName(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Browser local";
+  } catch {
+    return "Browser local";
+  }
+}
+
+function formatDestinationBreakdown(active: number, pending: number, total: number): string {
+  if (total === 0) {
+    return "0 configured";
+  }
+  const inactive = Math.max(0, total - active - pending);
+  const parts = [`${active} connected`, `${pending} pending OAuth`];
+  if (inactive > 0) {
+    parts.push(`${inactive} inactive`);
+  }
+  return parts.join(" · ");
+}
+
 function formatTimestamp(iso: string | null | undefined): string {
   if (!iso) {
     return "Not available";
@@ -154,12 +174,15 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
     channels,
     statusCounts,
     totalChannelsCount,
+    hasMoreChannels,
     isLoading: isChannelsLoading,
+    isLoadingMore,
     isError: isChannelsError,
     errorMessage: channelsErrorMessage,
     selectionNotice,
     selectChannel,
     clearSelectionNotice,
+    loadMoreChannels,
     refreshChannels,
   } = useActiveChannel();
 
@@ -200,8 +223,10 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
 
   const recoveryCodesCount = user?.remaining_recovery_codes ?? 0;
   const lowRecoveryCodes = recoveryCodesCount <= 2;
+  const browserTimezone = getBrowserTimezoneName();
 
-  // Workspace aggregates computed purely from loaded channel summaries (zero N+1 queries).
+  // Workspace aggregates computed from loaded channel summaries (zero N+1 queries).
+  // When `hasMoreChannels` is true, UI explicitly scopes these totals to loaded channels only.
   const nonArchivedChannels = channels.filter((c) => c.status !== "archived");
   const workspaceDailyTargetSum = nonArchivedChannels.reduce((acc, ch) => acc + ch.daily_target, 0);
   const workspaceDestinations = nonArchivedChannels.reduce(
@@ -211,6 +236,10 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
       pending: acc.pending + ch.destination_summary.pending,
     }),
     { total: 0, active: 0, pending: 0 },
+  );
+  const workspaceInactiveDestinations = Math.max(
+    0,
+    workspaceDestinations.total - workspaceDestinations.active - workspaceDestinations.pending,
   );
 
   const selectedReadiness = selectedSchedule?.execution_readiness ?? null;
@@ -397,7 +426,12 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
             </div>
           </CardHeader>
           <CardContent className="space-y-1">
-            <p className="truncate font-display text-lg font-semibold tracking-tight text-foreground">
+            <p
+              title={user?.email ?? undefined}
+              tabIndex={user?.email ? 0 : undefined}
+              aria-label={user?.email ? `Administrator email: ${user.email}` : undefined}
+              className="truncate rounded-sm font-display text-lg font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)]"
+            >
               {user?.email ?? "Authenticated"}
             </p>
             <p
@@ -427,7 +461,7 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
               {session?.device_label ?? "Current browser"}
             </p>
             <p className="truncate text-xs text-foreground-muted">
-              Idle timeout: {formatTimestamp(session?.idle_expires_at)}
+              Idle timeout ({browserTimezone}): {formatTimestamp(session?.idle_expires_at)}
             </p>
           </CardContent>
         </Card>
@@ -557,8 +591,16 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                     </div>
                     <p className="mt-1.5 text-xs text-foreground-secondary">
                       {selectedReadiness
-                        ? `${selectedReadiness.connected_destinations} connected · ${selectedReadiness.pending_authorization_destinations} pending OAuth`
-                        : `${selectedChannel.destination_summary.active} connected · ${selectedChannel.destination_summary.pending} pending OAuth`}
+                        ? formatDestinationBreakdown(
+                            selectedReadiness.connected_destinations,
+                            selectedReadiness.pending_authorization_destinations,
+                            selectedChannel.destination_summary.total,
+                          )
+                        : formatDestinationBreakdown(
+                            selectedChannel.destination_summary.active,
+                            selectedChannel.destination_summary.pending,
+                            selectedChannel.destination_summary.total,
+                          )}
                     </p>
                   </div>
 
@@ -598,7 +640,7 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                       <span>Upcoming scheduled slots</span>
                     </span>
                     <span className="font-mono text-[11px] text-foreground-muted">
-                      {selectedChannel.timezone}
+                      Channel local: {selectedChannel.timezone}
                     </span>
                   </div>
                   {selectedScheduleQuery.isLoading && !selectedSchedule ? (
@@ -610,7 +652,7 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                           key={`${preview.scheduled_utc}-${preview.day_of_week}-${preview.slot_time_local}`}
                           className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
                         >
-                          <span className="flex items-center gap-2">
+                          <span className="flex flex-wrap items-center gap-2">
                             <Badge variant="outline">
                               {WEEKDAY_SHORT_LABELS[preview.day_of_week] ??
                                 `Day ${preview.day_of_week}`}
@@ -618,6 +660,16 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                             <span className="font-mono font-medium text-foreground">
                               {preview.slot_time_local}
                             </span>
+                            <span className="text-[11px] text-foreground-muted">
+                              (channel local)
+                            </span>
+                            {preview.dst_adjustment !== "none" && (
+                              <Badge variant="warning">
+                                {preview.dst_adjustment === "spring_forward_shifted"
+                                  ? "DST shifted"
+                                  : "DST 1st"}
+                              </Badge>
+                            )}
                           </span>
                           <span className="font-mono text-foreground-muted">
                             {formatUtcInstant(preview.scheduled_utc)}
@@ -793,42 +845,94 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                     </div>
 
                     {/* Workspace quotas & platform readiness */}
+                    {hasMoreChannels && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--vf-info-border)] bg-[var(--vf-info-bg)] px-3.5 py-2.5 text-xs text-[var(--vf-info-fg)]">
+                        <span>
+                          Status counts above cover all {totalChannelsCount} channels. Daily target
+                          and destination summaries below reflect the {channels.length} loaded
+                          channels.
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={isLoadingMore}
+                          onClick={() => void loadMoreChannels()}
+                          className="h-8 text-xs"
+                        >
+                          {isLoadingMore ? "Loading…" : "Load more channels"}
+                        </Button>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="rounded-xl border border-border bg-background p-3.5">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                          <Bot className="h-4 w-4 text-accent" aria-hidden="true" />
-                          <span>Configured daily target</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                            <Bot className="h-4 w-4 text-accent" aria-hidden="true" />
+                            <span>
+                              {hasMoreChannels
+                                ? "Daily target (loaded channels)"
+                                : "Configured daily target"}
+                            </span>
+                          </span>
+                          {hasMoreChannels && (
+                            <Badge variant="outline">
+                              {channels.length} of {totalChannelsCount}
+                            </Badge>
+                          )}
                         </div>
                         <p className="mt-1.5 font-display text-lg font-semibold text-foreground">
                           {workspaceDailyTargetSum} video{workspaceDailyTargetSum === 1 ? "" : "s"}{" "}
                           / day
                         </p>
                         <p className="mt-0.5 text-xs text-foreground-secondary">
-                          Across {nonArchivedChannels.length} non-archived channel
+                          Across {nonArchivedChannels.length} loaded non-archived channel
                           {nonArchivedChannels.length === 1 ? "" : "s"}. Automated workers are not
                           active yet.
                         </p>
                       </div>
 
                       <div className="rounded-xl border border-border bg-background p-3.5">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                          {workspaceDestinations.active > 0 ? (
-                            <CheckCircle2
-                              className="h-4 w-4 text-[var(--vf-success-fg)]"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <XCircle className="h-4 w-4 text-foreground-muted" aria-hidden="true" />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                            {workspaceDestinations.active > 0 ? (
+                              <CheckCircle2
+                                className="h-4 w-4 text-[var(--vf-success-fg)]"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <XCircle
+                                className="h-4 w-4 text-foreground-muted"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>
+                              {hasMoreChannels
+                                ? "Destinations (loaded channels)"
+                                : "Publishing destinations"}
+                            </span>
+                          </span>
+                          {hasMoreChannels && (
+                            <Badge variant="outline">
+                              {channels.length} of {totalChannelsCount}
+                            </Badge>
                           )}
-                          <span>Publishing destinations</span>
                         </div>
                         <p className="mt-1.5 font-display text-lg font-semibold text-foreground">
-                          {workspaceDestinations.active} connected · {workspaceDestinations.pending}{" "}
-                          pending OAuth
+                          {formatDestinationBreakdown(
+                            workspaceDestinations.active,
+                            workspaceDestinations.pending,
+                            workspaceDestinations.total,
+                          )}
                         </p>
                         <p className="mt-0.5 text-xs text-foreground-secondary">
-                          {workspaceDestinations.total} total configured across workspace. OAuth
-                          authorization is not enabled yet.
+                          {workspaceDestinations.total} total across{" "}
+                          {hasMoreChannels ? "loaded channels" : "workspace"}
+                          {workspaceInactiveDestinations > 0
+                            ? ` (${workspaceInactiveDestinations} disabled or disconnected)`
+                            : ""}
+                          . OAuth authorization is not enabled yet.
                         </p>
                       </div>
                     </div>
@@ -908,7 +1012,9 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
               <CardTitle>Monitoring &amp; Session</CardTitle>
               <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
             </div>
-            <CardDescription>Live health polling and session expiry timings.</CardDescription>
+            <CardDescription>
+              Live health polling and session expiry timings (browser time: {browserTimezone}).
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <dl className="space-y-2.5 text-xs">

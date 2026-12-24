@@ -533,8 +533,8 @@ export function ScheduleStepForm({
                       <span className="font-mono text-xs font-semibold text-foreground">
                         {preview.slot_time_local}
                       </span>
-                      <span className="text-xs text-foreground-muted">
-                        ({preview.local_resolved_iso})
+                      <span className="text-[11px] text-foreground-muted">
+                        channel local ({preview.local_resolved_iso})
                       </span>
                       {dstBadge && <Badge variant={dstBadge.variant}>{dstBadge.label}</Badge>}
                     </div>

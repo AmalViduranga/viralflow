@@ -543,4 +543,72 @@ describe("VF-035 Global Channel Selector & Live Overview Dashboard", () => {
     await waitFor(() => expect(authApi.logout).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("heading", { level: 1, name: /sign in/i })).toBeInTheDocument();
   });
+
+  it("handles >50 channels cleanly without mislabeling partial totals, supports server search across pages, shows inactive destinations, and exposes full admin email", async () => {
+    const user = userEvent.setup();
+    const page1: ChannelListItem[] = Array.from({ length: 50 }, (_, idx) => ({
+      ...CH_TWISTLOOP,
+      id: `10000000-0000-0000-0000-${String(idx + 1).padStart(12, "0")}`,
+      slug: `brand-${idx + 1}`,
+      display_name: `Brand ${idx + 1}`,
+      daily_target: 1,
+      destination_summary:
+        idx === 0
+          ? { total: 3, active: 0, pending: 2, platforms: ["facebook", "youtube"] }
+          : { total: 0, active: 0, pending: 0, platforms: [] },
+    }));
+    const page2: ChannelListItem[] = Array.from({ length: 5 }, (_, idx) => ({
+      ...CH_SIGNAL,
+      id: `20000000-0000-0000-0000-${String(idx + 51).padStart(12, "0")}`,
+      slug: `omega-channel-${idx + 51}`,
+      display_name: `Omega Channel ${idx + 51}`,
+      daily_target: 2,
+      destination_summary: { total: 0, active: 0, pending: 0, platforms: [] },
+    }));
+
+    const listMock = vi.fn(async (params) => {
+      if (params?.search) {
+        const q = params.search.toLowerCase();
+        const matches = [...page1, ...page2].filter(
+          (c) => c.display_name.toLowerCase().includes(q) || c.slug.includes(q),
+        );
+        return {
+          items: matches,
+          pagination: { total: matches.length, limit: 50, offset: 0 },
+          counts_by_status: { active: 50, draft: 5, paused: 0, archived: 0 },
+        };
+      }
+      const offset = params?.offset ?? 0;
+      return {
+        items: offset === 0 ? page1 : page2,
+        pagination: { total: 55, limit: 50, offset },
+        counts_by_status: { active: 50, draft: 5, paused: 0, archived: 0 },
+      };
+    });
+
+    const api = createMockChannelsApi([], { listChannels: listMock });
+    renderWorkspace(api, ROUTES.OVERVIEW);
+
+    // Exact workspace status total is 55, while partial-page summaries are explicitly scoped to 50 of 55!
+    expect(await screen.findByText("55 channels")).toBeInTheDocument();
+    expect(screen.getByText(/daily target \(loaded channels\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/destinations \(loaded channels\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/0 connected · 2 pending OAuth · 1 inactive/i)).toBeInTheDocument();
+
+    // Accessible administrator email tooltip & aria-label.
+    const emailEl = screen.getByLabelText("Administrator email: admin@example.invalid");
+    expect(emailEl).toHaveAttribute("title", "admin@example.invalid");
+
+    // Server-side search in ChannelSelector finds channel #55 on page 2!
+    await user.click(screen.getByRole("button", { name: /channel selector: all channels/i }));
+    const menu = screen.getByRole("menu", { name: "Channel selector" });
+    await user.type(within(menu).getByLabelText(/search workspace channels/i), "omega-channel-55");
+    expect(await within(menu).findByText("Omega Channel 55")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Clicking Load more channels loads page 2 so all 55 channels are included!
+    await user.click(screen.getByRole("button", { name: "Load more channels" }));
+    expect(await screen.findByText("60 videos / day")).toBeInTheDocument();
+    expect(screen.queryByText(/daily target \(loaded channels\)/i)).not.toBeInTheDocument();
+  });
 });

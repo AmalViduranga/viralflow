@@ -28,6 +28,8 @@ export interface ActiveChannelContextValue {
   readonly selectChannel: (channelId: string | null) => void;
   readonly clearSelectionNotice: () => void;
   readonly loadMoreChannels: () => Promise<void>;
+  /** Bounded server-side search across all pages when `hasMoreChannels` is true. */
+  readonly searchChannels: (query: string, signal?: AbortSignal) => Promise<ChannelListItem[]>;
   readonly refreshChannels: () => Promise<void>;
   /** Register an unsaved-changes guard (e.g. from ChannelWizardPage). Returns unregister fn. */
   readonly registerUnsavedGuard: (guard: NavigationGuardFn) => () => void;

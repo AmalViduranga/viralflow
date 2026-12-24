@@ -38,6 +38,7 @@ export function ChannelSelector() {
     errorMessage,
     selectChannel,
     loadMoreChannels,
+    searchChannels,
     refreshChannels,
     hasUnsavedChanges,
   } = useActiveChannel();
@@ -47,6 +48,11 @@ export function ChannelSelector() {
 
   const [open, setOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
+  const [serverSearchState, setServerSearchState] = useState<{
+    query: string;
+    items: readonly ChannelListItem[];
+    loading: boolean;
+  }>({ query: "", items: [], loading: false });
   const [showArchived, setShowArchived] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
 
@@ -82,8 +88,40 @@ export function ChannelSelector() {
   }, [open]);
 
   const normalizedSearch = searchTerm.trim().toLowerCase();
+  const shouldServerSearch = open && hasMoreChannels && normalizedSearch.length > 0;
 
-  const { primaryChannels, archivedChannels } = useMemo(() => {
+  useEffect(() => {
+    if (!shouldServerSearch) return;
+    const controller = new AbortController();
+    const currentQuery = normalizedSearch;
+    const timer = window.setTimeout(() => {
+      setServerSearchState({ query: currentQuery, items: [], loading: true });
+      void searchChannels(currentQuery, controller.signal)
+        .then((items) => {
+          if (!controller.signal.aborted) {
+            setServerSearchState({ query: currentQuery, items, loading: false });
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setServerSearchState({ query: currentQuery, items: [], loading: false });
+          }
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [normalizedSearch, searchChannels, shouldServerSearch]);
+
+  const { primaryChannels, archivedChannels, isSearchingServer } = useMemo(() => {
+    if (shouldServerSearch && serverSearchState.query === normalizedSearch) {
+      return {
+        primaryChannels: serverSearchState.items.filter((ch) => ch.status !== "archived"),
+        archivedChannels: serverSearchState.items.filter((ch) => ch.status === "archived"),
+        isSearchingServer: serverSearchState.loading,
+      };
+    }
     const filtered = normalizedSearch
       ? channels.filter(
           (ch) =>
@@ -95,8 +133,9 @@ export function ChannelSelector() {
     return {
       primaryChannels: filtered.filter((ch) => ch.status !== "archived"),
       archivedChannels: filtered.filter((ch) => ch.status === "archived"),
+      isSearchingServer: shouldServerSearch,
     };
-  }, [channels, normalizedSearch]);
+  }, [channels, normalizedSearch, serverSearchState, shouldServerSearch]);
 
   function executeAction(action: PendingAction) {
     setOpen(false);
@@ -326,13 +365,20 @@ export function ChannelSelector() {
                   );
                 })}
 
-                {primaryChannels.length === 0 &&
+                {isSearchingServer ? (
+                  <div className="flex items-center justify-center gap-2 py-3 text-xs text-foreground-muted">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden="true" />
+                    <span>Searching all channels…</span>
+                  </div>
+                ) : (
+                  primaryChannels.length === 0 &&
                   archivedChannels.length === 0 &&
                   normalizedSearch && (
                     <p className="py-3 text-center text-xs text-foreground-muted">
                       No channels match &ldquo;{searchTerm.trim()}&rdquo;.
                     </p>
-                  )}
+                  )
+                )}
 
                 {/* Explicit Archived section */}
                 {archivedChannels.length > 0 && (
@@ -393,7 +439,7 @@ export function ChannelSelector() {
                 )}
 
                 {/* Bounded pagination loader */}
-                {hasMoreChannels && (
+                {hasMoreChannels && !normalizedSearch && (
                   <button
                     type="button"
                     disabled={isLoadingMore}
@@ -401,7 +447,11 @@ export function ChannelSelector() {
                     className="mt-1 flex min-h-[36px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-secondary/50 text-xs font-medium text-foreground-secondary hover:bg-surface-secondary hover:text-foreground disabled:opacity-50"
                   >
                     {isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>{isLoadingMore ? "Loading more…" : "Load more channels"}</span>
+                    <span>
+                      {isLoadingMore
+                        ? "Loading more…"
+                        : `Load more (${channels.length} of ${totalChannelsCount})`}
+                    </span>
                   </button>
                 )}
               </div>

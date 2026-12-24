@@ -21,6 +21,7 @@ const FALLBACK_STATE: ActiveChannelContextValue = {
   selectChannel: () => undefined,
   clearSelectionNotice: () => undefined,
   loadMoreChannels: async () => undefined,
+  searchChannels: async () => [],
   refreshChannels: async () => undefined,
   registerUnsavedGuard: () => () => undefined,
   hasUnsavedChanges: () => false,

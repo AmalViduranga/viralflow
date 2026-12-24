@@ -178,6 +178,32 @@ function ActiveChannelStateBoundary({
     pageLimit,
   ]);
 
+  const searchChannels = useCallback(
+    async (query: string, signal?: AbortSignal): Promise<ChannelListItem[]> => {
+      if (!isAuthenticated) return [];
+      const trimmed = query.trim();
+      if (!trimmed) return [];
+      try {
+        const res = await api.listChannels(
+          {
+            include_archived: true,
+            search: trimmed,
+            limit: pageLimit,
+            offset: 0,
+          },
+          signal,
+        );
+        return res.items;
+      } catch (error) {
+        if (isApiError(error) && isAuthFailureError(error)) {
+          handleUnauthorized(error);
+        }
+        throw error;
+      }
+    },
+    [api, handleUnauthorized, isAuthenticated, pageLimit],
+  );
+
   const refreshChannels = useCallback(async () => {
     setExtraPages([]);
     await queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.lists() });
@@ -216,6 +242,7 @@ function ActiveChannelStateBoundary({
       selectChannel,
       clearSelectionNotice,
       loadMoreChannels,
+      searchChannels,
       refreshChannels,
       registerUnsavedGuard,
       hasUnsavedChanges,
@@ -232,6 +259,7 @@ function ActiveChannelStateBoundary({
       hasUnsavedChanges,
       isLoadingMore,
       loadMoreChannels,
+      searchChannels,
       refreshChannels,
       registerUnsavedGuard,
       safeSelectedChannel,
