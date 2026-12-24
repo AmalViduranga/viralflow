@@ -1,8 +1,8 @@
 # Channel Management REST API Contract (`/api/v1/channels`)
 
-> **Status:** Milestone 04 API specification (**VF-027**).
-> - **Implemented (`VF-029`–`VF-032`):** All 19 backend `/api/v1/channels` endpoints — channel CRUD & lifecycle (`VF-029`), curated niche catalog & content/audience/media settings (`VF-030`), automation controls, quotas & weekly schedule (`VF-031`), and pre-OAuth publishing destination management (`VF-032`).
-> - **Planned (Future Milestones):** Real YouTube Data API / Meta Graph API OAuth flows, AI generation worker, FFmpeg rendering, autonomous scheduling/publishing execution, and frontend channel workspace (`VF-033`–`VF-035`).
+> **Status:** Milestone 04 API specification (**VF-027**), implemented and verified across **`VF-029`–`VF-036`**.
+> - **Implemented & Verified (`VF-029`–`VF-036`):** All 19 backend `/api/v1/channels` endpoints — channel CRUD & lifecycle (`VF-029`), curated niche catalog & content/audience/media settings (`VF-030`), automation controls, quotas & weekly schedule (`VF-031`), pre-OAuth publishing destination management (`VF-032`), and full React frontend integration (`VF-033`–`VF-035`: `/channels`, `/channels/new`, `/channels/:channelId`, `/channels/:channelId/edit`, Global Channel Selector, Overview readiness). Verified via offline backend (`568`) and frontend (`92`) automated tests, PostgreSQL 17 CI migrations & `16` concurrency scenarios, Linux ARM64 CI, and read-only Neon development checks.
+> - **Not Operational Yet (Future Milestones):** Real Google/YouTube Data API and Meta/Facebook Graph API OAuth flows, AI generation worker (`ai-worker`), TTS/FFmpeg rendering, autonomous scheduling/publishing execution, and platform analytics ingestion.
 
 ## 1. Common Security, Ownership & Error Conventions
 
@@ -11,7 +11,7 @@ All `/api/v1/channels/*` endpoints reuse the Milestone 02 authentication and sec
 - **Authentication:** Requires an active administrator session cookie (`__Host-vf_session`) with active MFA enrollment (`require_authenticated_admin`). Unauthenticated or expired requests return `401` (`unauthenticated` / `session_expired`).
 - **CSRF & Origin Protection:** Every mutating endpoint (`POST`, `PATCH`, `PUT`, `DELETE`) requires valid `Origin` / `Referer` / `Sec-Fetch-Site` headers and a matching session-bound `X-CSRF-Token` (`verify_session_csrf`). Failures return `403` (`csrf_failed` / `origin_not_allowed`).
 - **Strict Owner Isolation:** Every query and mutation scopes strictly by `channels.owner_id == current_user.id`. Any missing or non-owned `channel_id` (or mismatched nested `destination_id`) returns `404` (`channel_not_found` / `destination_not_found`) to prevent cross-channel existence enumeration.
-- **Session Activity Policy (Owner-Approved for `VF-029`):** Successful interactive channel mutations refresh idle session activity (`require_authenticated_admin`) while preserving the 24-hour absolute session expiry; background polling endpoints remain strictly non-extending. Existing auth behavior is unchanged in `VF-028A`.
+- **Session Activity Policy (Implemented in `VF-029`):** Successful interactive channel mutations validate non-extending before CSRF/domain checks and atomically refresh idle session activity only on success while preserving the 24-hour absolute session expiry; background polling endpoints (`X-ViralFlow-Background-Poll: 1`) remain strictly non-extending.
 - **Response Headers:** All authenticated channel responses return `Cache-Control: no-store`.
 - **Optimistic Concurrency:** `PATCH` / `PUT` / lifecycle endpoints accept an integer `version` field and fail with `409` (`version_conflict`) if another tab modified the resource concurrently.
 - **Error Envelope:** Matches the established FastAPI backend convention (`{"detail": {"code": "...", "message": "..."}}` for domain/auth errors and sanitized `{"detail": [...]}` without echoed raw inputs for Pydantic `422` validation errors, always paired with `Cache-Control: no-store`):

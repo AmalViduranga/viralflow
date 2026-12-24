@@ -1,10 +1,9 @@
 # Channel Management & Publishing Foundation Architecture
 
-> **Status:** Proposed architecture & API baseline (**VF-027**, Milestone 04).
+> **Status:** Implemented & verified architecture (**VF-027**–**VF-036**, Milestone 04 on `feature/channel-management`).
 >
-> - **Implemented (Milestones 01–03):** PostgreSQL tables `users`, `channels`, `channel_settings`, `social_accounts`, `audit_logs`, and auth tables (revisions `c6706b1eb6ae` & `41b22b63caf2`); reusable channel-ownership helpers in `backend/app/auth/authorization.py`; authenticated React admin shell with placeholder `/channels` page and header `ChannelSelector`.
-> - **Planned (Milestone 04, `VF-028`–`VF-036`):** Additive schema extensions, normalized `channel_schedule_slots`, owner-scoped `/api/v1/channels` CRUD/lifecycle/settings/scheduling/destination APIs, responsive channel management UI, live `ChannelSelector` integration, and CI verification.
-> - **Deferred (Later Milestones):** Real YouTube Data API / Meta Graph API OAuth flows and token storage, AI content generation (`ai-worker`), FFmpeg video rendering, autonomous scheduling/publishing execution, and analytics ingestion/optimization workers.
+> - **Implemented (Milestones 01–04):** 11 PostgreSQL application tables + `alembic_version` (revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f`, PostgreSQL 17 CI-verified and applied with zero drift to Neon dev); reusable channel-ownership helpers (`backend/app/auth/authorization.py`); all 19 `/api/v1/channels` CRUD/lifecycle/settings/schedule/destination APIs (`VF-029`–`VF-032`); responsive `/channels`, `/channels/new`, `/channels/:channelId`, and `/channels/:channelId/edit` workspace with 8-step guided wizard, live Global Channel Selector, and Overview integration (`VF-033`–`VF-035`); and `VF-036` hardening, integration tests, headless multi-viewport checks, GitHub Actions CI (`568` backend tests on PostgreSQL 17 & Linux ARM64, `16` real PostgreSQL 17 concurrency scenarios, `92` frontend tests), and read-only Neon verification.
+> - **Not Operational Yet (Future Milestones):** Real Google/YouTube Data API and Meta/Facebook Graph API OAuth flows and token storage, AI content generation (`ai-worker`), TTS/FFmpeg video rendering, autonomous scheduling/publishing execution, and analytics ingestion/optimization workers.
 
 ## 1. Architectural Principles & Existing Baseline Findings
 
@@ -197,9 +196,9 @@ Preserves **ViralFlow UI Design V1** (Graphite Black / Soft White / Electric Vio
     2. **Content & Audience** (multi-niche selector, language, target regions, IANA timezone, style/tone, excluded topics, duration bounds, voice/music/subtitle/visual preferences)
     3. **Automation & Schedule** (automation mode, manual review toggle, daily target & generation limit, weekly day/time-slot grid with UTC preview, analytics-optimization opt-in)
     4. **Publishing Destinations** (YouTube Shorts & Facebook Reels foundation cards, per-destination privacy/cap/auto-publish metadata, status badges, explicit notice that OAuth linking arrives in a future milestone)
-- **Header `ChannelSelector` & Overview Integration (`VF-035`):**
-  - Hydrates active/draft/paused channels from TanStack Query (`["channels", "list"]`), persisting **only** the non-sensitive selected `channel_id` in `localStorage` (`viralflow-active-channel-id`), falling back gracefully if archived/missing, and clearing all private channel query caches on logout or session expiry.
-  - Updates `OverviewPage` with real channel counts and destination readiness counts—never fabricating video metrics, views, or engagement charts.
+- **Header `ChannelSelector` & Overview Integration (`VF-035`–`VF-036`):**
+  - Hydrates channels from TanStack Query (`["channels", "list"]`) with bounded pagination (`<= 50`), debounced abortable server-side search across pages when more than 50 channels exist, route-aware selection state kept strictly in memory (zero channel identifiers persisted in `localStorage` or `sessionStorage`), safe fallback if archived/missing, unsaved-wizard navigation protection, and full private cache clearing on logout or session expiry.
+  - Updates `OverviewPage` with real full-workspace lifecycle counts (`counts_by_status`), clearly labeled loaded-page daily target & destination readiness summaries (`connected`, `pending OAuth`, and `inactive` counts), explicit browser-local vs. channel-local vs. UTC timezone labels, and selected-channel readiness—never fabricating video metrics, views, or engagement charts.
 - **Resilience & UX States:** Skeleton loaders, clear empty states (`0 channels`), inline field validation matching backend Pydantic errors, optimistic-lock `409 version_conflict` reload prompts, duplicate-submission prevention, and `useSensitivePwaLock` protection only where unsaved destructive/security transitions warrant it (preserving non-intrusive PWA behavior).
 
 ---
@@ -215,3 +214,12 @@ Milestone 04 establishes the **control-plane configuration source of truth** wit
 | **Scheduling & Publishing Workers** | Reads `channel_schedule_slots` + `channel_settings.timezone` to materialize UTC job slots, and checks all 5 Safe-Publishing gates plus `social_accounts.platform_config`. | Idempotent per-platform publication records keyed by `(video_id, social_account_id)` to prevent duplicate uploads on retry; private-by-default preview mode. |
 | **Official Platform OAuth APIs** | Populates `social_accounts.external_account_id`, opaque `credential_ref`, `token_expires_at`, and transitions status `pending` → `active` through official YouTube Data API v3 and Meta Graph API flows. | Server-side encrypted credential storage only; respects platform rate limits, daily upload quotas, and AI-content disclosure rules. |
 | **Analytics & Optimization** | Ingests per-destination performance metrics and, only when `schedule_optimization_enabled=true`, proposes `channel_schedule_slots` with `source='analytics_suggested'`. | Never exceeds `daily_generation_limit` or destination `daily_publish_limit`; preserves manual administrator override at all times. |
+
+---
+
+## 8. Milestone 04 Verification & Operational Boundary Summary (`VF-036`)
+
+- **Automated Offline Suites:** `568` backend `pytest -W error` tests (isolated SQLite + FastAPI `TestClient`) and `92` frontend Vitest tests across `17` suites (jsdom + Testing Library), plus production Vite build, static-only PWA boundary verification, `0` high/critical npm vulnerabilities, and headless multi-viewport Chromium checks across Dark and Light themes (`1440×900` through `312×645`).
+- **Real PostgreSQL 17 & Linux ARM64 CI:** GitHub Actions verifies Alembic migration upgrade/downgrade/constraints (11 tables, 129 columns, 85 constraints, 19 backing + 24 explicit indexes), `16` real multi-connection PostgreSQL 17 integration & concurrency scenarios, and Linux ARM64 (`ubuntu-24.04-arm`, Python 3.13) runtime compatibility.
+- **Development Environment Verification (Neon PostgreSQL 17):** Read-only aggregate verification confirmed Alembic revision `7e3c9b4d1a2f`, intact single-administrator + MFA state, and live creation/activation of the initial **TwistLoop** channel through all 8 wizard steps (`active`, `America/New_York`, 14 enabled weekly slots, 2 pending pre-OAuth destinations with zero stored credentials or tokens).
+- **Non-Operational Future Scope:** Real Google/YouTube and Meta/Facebook OAuth token exchange, AI content generation, TTS/FFmpeg video rendering, automated scheduling/publishing workers, and analytics ingestion remain intentionally unimplemented until later milestones.

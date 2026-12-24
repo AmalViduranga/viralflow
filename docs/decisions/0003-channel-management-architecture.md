@@ -1,6 +1,6 @@
 # ADR-0003: Multi-Channel Domain, Configuration & Publishing Destination Architecture
 
-- **Status:** Accepted (**VF-027** design approved by owner; database foundation implemented in **VF-028A**; APIs and UI planned for `VF-029`–`VF-036`)
+- **Status:** Accepted & Implemented (**VF-027** design approved by owner; database foundation implemented in **VF-028** via revision `7e3c9b4d1a2f`; backend APIs, frontend workspace, and CI/Neon verification completed across **VF-029**–**VF-036**; real OAuth, AI generation, rendering, autonomous publishing, and analytics remain deferred to future milestones)
 - **Date:** 2026-12-21
 - **Related Documents:** [Channel Management Architecture](../architecture/channel-management-design.md), [Channels API Contract](../api/channels-api.md), [Database Design](../architecture/database-design.md), [ADR-0001: Database Architecture](0001-database-architecture.md), [ADR-0002: Authentication Architecture](0002-authentication-architecture.md)
 

@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`), and Milestone 04 channel backend (`VF-028`–`VF-032`: database foundation, CRUD & lifecycle, content/audience/media settings, automation/quotas/weekly schedule, and pre-OAuth publishing destination APIs) are implemented. Includes the FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **11 registered SQLAlchemy 2.x ORM models** (`5` core/channel models: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; plus `6` authentication and audit models: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`) plus `alembic_version`, Alembic migration framework (`alembic==1.20.1`) with revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f` (**verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database**), all 14 `/api/v1/auth` HTTP endpoints, **all 19 `/api/v1/channels` backend endpoints (`VF-029`–`VF-032`)**, CLI administrator commands, PostgreSQL 17 migration & 16-scenario concurrency CI, Linux ARM64 runtime CI, `GET /health`, `GET /ready`, and offline `pytest -W error` suites. Channel frontend (`VF-033`–`VF-035`), OAuth integrations, remaining business tables, AI worker pipeline, and AWS EC2/Caddy deployment remain pending.
+> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`), and Milestone 04 channel backend (`VF-028`–`VF-036`: database foundation, CRUD & lifecycle, content/audience/media settings, automation/quotas/weekly schedule, pre-OAuth publishing destination APIs, and end-to-end integration tests) are implemented and CI-verified. Includes the FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **11 registered SQLAlchemy 2.x ORM models** (`5` core/channel models: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; plus `6` authentication and audit models: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`) plus `alembic_version`, Alembic migration framework (`alembic==1.20.1`) with revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f` (**verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database**), all 14 `/api/v1/auth` HTTP endpoints, **all 19 `/api/v1/channels` backend endpoints (`VF-029`–`VF-032`)**, CLI administrator commands, PostgreSQL 17 migration & 16-scenario concurrency CI, Linux ARM64 runtime CI (`568` offline `-W error` tests passing on both x86_64 and ARM64), `GET /health`, and `GET /ready`. Real Google/Meta OAuth integrations, remaining 12 business tables, AI worker pipeline, TTS/FFmpeg rendering, automated publishing/scheduling workers, analytics ingestion, and AWS EC2/Caddy deployment are not operational yet.
 
 ## Purpose
 
@@ -49,13 +49,12 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Offline automated `pytest` + `TestClient` suites covering health, readiness, configuration, database lifecycle, ORM model metadata/PostgreSQL DDL compilation, migrations, secret protection, and logging behavior
 - Pinned, lightweight runtime (`requirements.txt`) and development (`requirements-dev.txt`) dependency manifests verified on Windows (Python 3.13) and GitHub Actions Linux ARM64 (`ubuntu-24.04-arm`, Python 3.13)
 
-## Planned Functionality (Not Yet Implemented)
+## Planned Functionality (Not Yet Implemented / Not Operational Yet)
 
-- Interactive administrator bootstrap (`python -m app.cli.auth bootstrap-admin`) on the development environment
 - Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
-- PostgreSQL-backed asynchronous job submission and status tracking for `ai-worker/`
-- Server-side OAuth credential storage and idempotent publishing/analytics integrations for YouTube Shorts and Facebook Reels
-- Containerization (`Dockerfile` / Docker Compose) and AWS EC2 production deployment
+- PostgreSQL-backed asynchronous job submission, AI content generation, TTS/FFmpeg video rendering, and scheduling worker execution for `ai-worker/`
+- Real server-side Google/YouTube and Meta/Facebook OAuth token exchange, credential encryption/refresh, idempotent publishing, and platform analytics integrations
+- Containerization (`Dockerfile` / Docker Compose) and AWS EC2/Caddy HTTPS production deployment
 
 ## Directory Structure
 
@@ -69,7 +68,8 @@ backend/
 │   └── versions/
 │       ├── .gitkeep          # Keeps versions directory tracked
 │       ├── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (4 core tables — verified on PG 17 CI & applied to dev DB)
-│       └── 41b22b63caf2_add_authentication_and_audit_tables.py  # Additive VF-010 revision (ux_users_single_admin + 6 auth/audit tables — verified on PG 17 CI & applied to dev DB)
+│       ├── 41b22b63caf2_add_authentication_and_audit_tables.py  # Additive VF-010 revision (ux_users_single_admin + 6 auth/audit tables — verified on PG 17 CI & applied to dev DB)
+│       └── 7e3c9b4d1a2f_extend_channel_management_schema.py  # Milestone 04 VF-028 revision (channel extensions + channel_schedule_slots — verified on PG 17 CI & applied to dev DB)
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -89,6 +89,12 @@ backend/
 │   │   ├── tokens.py         # 256-bit opaque token generation, SHA-256 digests, and constant-time checks
 │   │   ├── totp.py           # RFC 6238 TOTP, otpauth:// URIs, and 80-bit recovery code digest primitives
 │   │   └── validation.py     # Offline email normalization and password policy validation
+│   ├── channels/
+│   │   ├── __init__.py       # Public channel management domain exports
+│   │   ├── exceptions.py     # Controlled fail-closed channel domain exceptions
+│   │   ├── platforms.py      # Extensible publishing platform registry (youtube, facebook)
+│   │   ├── schemas.py        # Strict Pydantic v2 channel, settings, schedule, destination & readiness schemas
+│   │   └── service.py        # Transactional channel CRUD, lifecycle, settings, schedule & destination services
 │   ├── cli/
 │   │   ├── __init__.py       # Administrative CLI package
 │   │   └── auth.py           # Secure interactive CLI (bootstrap-admin, reset-password, reset-mfa, rotate-totp-key, revoke-all-sessions)
@@ -107,6 +113,7 @@ backend/
 │   │   ├── __init__.py       # Exports core & auth ORM models and status/scope enums
 │   │   ├── user.py           # User ORM model (users)
 │   │   ├── channel.py        # Channel ORM model and ChannelStatus enum (channels)
+│   │   ├── channel_schedule_slot.py  # Normalized weekly ChannelScheduleSlot ORM model (channel_schedule_slots)
 │   │   ├── channel_settings.py  # ChannelSettings 1:1 ORM model (channel_settings)
 │   │   ├── social_account.py # SocialAccount ORM model and enums (social_accounts)
 │   │   ├── auth_session.py   # AuthSession ORM model and revoke reason enum (auth_sessions)
@@ -120,6 +127,7 @@ backend/
 │       └── routes/
 │           ├── __init__.py
 │           ├── auth.py       # Complete /api/v1/auth session, MFA, CSRF, and rate-limited endpoints (VF-012B–VF-014B)
+│           ├── channels.py   # Complete 19-endpoint /api/v1/channels CRUD, lifecycle, settings, schedule & destination routes (VF-029–VF-032)
 │           └── health.py     # GET /health liveness and GET /ready database readiness routes
 ├── scripts/
 │   ├── __init__.py
@@ -135,8 +143,12 @@ backend/
 │   ├── test_auth_sessions.py # Offline multi-device session lifecycle, throttling, rotation, and cleanup tests
 │   ├── test_auth_tokens_and_cookies.py  # Offline opaque token, session config, and cookie helper tests
 │   ├── test_auth_validation.py  # Offline password policy and email normalization/validation tests
+│   ├── test_channel_automation_schedule_api.py  # Offline VF-031 automation, quotas & DST-safe schedule tests
+│   ├── test_channel_destinations_api.py  # Offline VF-032 pre-OAuth destination & DST regression tests
+│   ├── test_channel_settings_api.py  # Offline VF-030 audience, multi-niche & video settings tests
+│   ├── test_channels_api.py  # Offline VF-029 channel CRUD, lifecycle & session-refresh tests
 │   ├── test_ci_arm64_runtime_verifier.py  # Offline unit & CI workflow contract tests for VF-016A ARM64 verifier
-│   ├── test_ci_auth_concurrency_verifier.py  # Offline safeguard & CI contract tests for VF-015 verifier
+│   ├── test_ci_auth_concurrency_verifier.py  # Offline safeguard & CI contract tests for VF-015/M04 concurrency verifier
 │   ├── test_ci_migration_verifier.py  # Offline safeguard and target-guard tests for CI verifier
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
@@ -145,6 +157,7 @@ backend/
 │   ├── test_mfa.py           # Offline TOTP, AEAD keyring, recovery code, and transactional MfaService tests
 │   ├── test_mfa_api_and_cli.py  # Offline /api/v1/auth/mfa/* endpoint and CLI recovery/rotation tests
 │   ├── test_migrations.py    # Offline Alembic config, SQL generation, TLS, and NullPool tests
+│   ├── test_milestone04_integration.py  # Offline VF-036 8-stage wizard, lifecycle & >50 pagination E2E tests
 │   ├── test_models.py        # Offline ORM metadata, constraints, relationships, and PG DDL tests
 │   ├── test_password_hashing.py  # Offline Argon2id hashing, rehash, dummy verify, and concurrency tests
 │   ├── test_rate_limit_and_authorization.py  # Offline PG rate limiting, channel authz, and full E2E auth tests
