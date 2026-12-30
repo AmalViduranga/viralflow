@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import Literal
 import uuid
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -57,6 +57,7 @@ from app.channels.schemas import (
     validate_automation_combination,
     validate_daily_quotas,
 )
+from app.jobs.repository import channel_claim_lock_key
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
@@ -582,6 +583,24 @@ def transition_channel_lifecycle(
         )
 
     settings = _lock_channel_settings(db, channel_id=channel.id)
+
+    # Serialize channel pause/archive transitions with concurrent worker job claiming
+    # using the shared transaction-scoped per-channel advisory lock (consistent lock
+    # order: channels -> channel_settings -> channel_claim_lock_key). This prevents
+    # a concurrent claim_next_job from claiming a job on a channel being paused or
+    # archived without requiring UPDATE privileges on channels for the worker role.
+    if (
+        action in {"pause", "archive"}
+        and db.bind is not None
+        and db.bind.dialect.name == "postgresql"
+    ):
+        try:
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(:ch_key)"),
+                {"ch_key": channel_claim_lock_key(channel.id)},
+            )
+        except SQLAlchemyError:
+            raise ChannelStorageUnavailableError() from None
 
     if action == "activate":
         if settings is None or not settings.categories or settings.daily_target < 1:

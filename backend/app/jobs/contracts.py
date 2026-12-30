@@ -1,0 +1,306 @@
+"""Typed FastAPI-independent domain contracts for ViralFlow background job queue operations.
+
+Clearly separates:
+- Internal worker-facing claim contracts (``ClaimJobCommand``, ``ClaimedJob``),
+  which carry execution ownership metadata including ``lease_token``,
+  ``attempt_id``, ``worker_id``, and validated ``input_payload``.
+- Safe administrator-facing read contracts (``JobSummary``, ``JobDetail``,
+  ``JobAttemptSummary``, ``QueueSummary``), which strictly omit worker-only
+  ``lease_token`` values and raw internal ``worker_id`` identifiers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+import uuid
+
+from app.jobs.exceptions import InvalidQueueConfigurationError
+from app.models.job import JobStatus
+
+DEFAULT_MAX_QUEUED_PER_CHANNEL = 25
+DEFAULT_MAX_QUEUED_GLOBAL = 200
+DEFAULT_MAX_ACTIVE_PER_CHANNEL = 1
+DEFAULT_LEASE_SECONDS = 90
+MIN_LEASE_SECONDS = 5
+MAX_LEASE_SECONDS = 900
+DEFAULT_PRIORITY_AGING_STEP_SECONDS = 300
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 50
+
+
+def ensure_utc_datetime(value: datetime, *, field_name: str) -> datetime:
+    """Validate that a datetime is timezone-aware and normalize it to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must be a timezone-aware datetime.")
+    return value.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePolicyConfig:
+    """Validated queue capacity, fairness, lease, and mock-safety configuration."""
+
+    max_queued_per_channel: int = DEFAULT_MAX_QUEUED_PER_CHANNEL
+    max_queued_global: int = DEFAULT_MAX_QUEUED_GLOBAL
+    max_active_per_channel: int = DEFAULT_MAX_ACTIVE_PER_CHANNEL
+    default_lease_seconds: int = DEFAULT_LEASE_SECONDS
+    priority_aging_step_seconds: int = DEFAULT_PRIORITY_AGING_STEP_SECONDS
+    app_env: str = "development"
+    enable_mock_jobs: bool = False
+
+    def __post_init__(self) -> None:
+        normalized_env = self.app_env.strip().lower()
+        if normalized_env not in {"development", "testing", "production"}:
+            raise InvalidQueueConfigurationError(
+                "Queue app_env must be 'development', 'testing', or 'production'."
+            )
+        object.__setattr__(self, "app_env", normalized_env)
+
+        if normalized_env == "production" and self.enable_mock_jobs:
+            raise InvalidQueueConfigurationError(
+                "enable_mock_jobs cannot be enabled when app_env is 'production'."
+            )
+        if not (1 <= self.max_queued_per_channel <= 1000):
+            raise InvalidQueueConfigurationError(
+                "max_queued_per_channel must be between 1 and 1000."
+            )
+        if not (self.max_queued_per_channel <= self.max_queued_global <= 10_000):
+            raise InvalidQueueConfigurationError(
+                "max_queued_global must be >= max_queued_per_channel and <= 10000."
+            )
+        if not (1 <= self.max_active_per_channel <= 20):
+            raise InvalidQueueConfigurationError(
+                "max_active_per_channel must be between 1 and 20."
+            )
+        if not (MIN_LEASE_SECONDS <= self.default_lease_seconds <= MAX_LEASE_SECONDS):
+            raise InvalidQueueConfigurationError(
+                f"default_lease_seconds must be between {MIN_LEASE_SECONDS} and {MAX_LEASE_SECONDS}."
+            )
+        if not (60 <= self.priority_aging_step_seconds <= 86_400):
+            raise InvalidQueueConfigurationError(
+                "priority_aging_step_seconds must be between 60 and 86400."
+            )
+
+    @property
+    def mock_execution_allowed(self) -> bool:
+        """Return True strictly when non-production AND explicitly enabled."""
+        return self.app_env != "production" and self.enable_mock_jobs
+
+
+@dataclass(frozen=True, slots=True)
+class QueueActorContext:
+    """Explicit authorization context for job queue enqueue and read operations."""
+
+    owner_id: uuid.UUID
+    created_by_user_id: uuid.UUID | None = None
+    is_system: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.is_system and self.created_by_user_id is None:
+            object.__setattr__(self, "created_by_user_id", self.owner_id)
+        if not self.is_system and self.created_by_user_id != self.owner_id:
+            raise ValueError(
+                "Non-system actor created_by_user_id must match owner_id."
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueueJobCommand:
+    """Validated submission parameters for ``enqueue_job``."""
+
+    actor: QueueActorContext
+    channel_id: uuid.UUID
+    job_type: str
+    idempotency_key: str
+    input_payload: dict[str, Any] = field(default_factory=dict)
+    priority: int = 50
+    max_attempts: int = 3
+    timeout_seconds: int = 300
+    scheduled_for: datetime | None = None
+    expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimJobCommand:
+    """Worker-side request parameters for atomic ``claim_next_job``."""
+
+    worker_id: str
+    worker_name: str
+    supported_job_types: tuple[str, ...]
+    lease_seconds: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    """Internal worker-facing ownership handle returned ONLY on successful claim.
+
+    Security boundary: contains ``lease_token`` and ``worker_id`` required by
+    the worker execution loop and future VF-040 fencing calls. Never serialize
+    this dataclass directly into public administrator API responses.
+    """
+
+    job_id: uuid.UUID
+    channel_id: uuid.UUID
+    job_type: str
+    attempt_id: uuid.UUID
+    attempt_number: int
+    max_attempts: int
+    worker_id: str
+    worker_name: str
+    lease_token: uuid.UUID
+    lease_expires_at: datetime
+    execution_deadline_at: datetime
+    timeout_seconds: int
+    input_payload: dict[str, Any]
+    version: int
+    claimed_at: datetime
+
+    def __repr__(self) -> str:
+        return (
+            f"<ClaimedJob job_id={self.job_id!r} channel_id={self.channel_id!r} "
+            f"job_type={self.job_type!r} attempt_id={self.attempt_id!r} "
+            f"attempt_number={self.attempt_number!r} version={self.version!r}>"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class JobAttemptSummary:
+    """Safe administrator-facing execution attempt record (omits lease_token & raw worker_id)."""
+
+    id: uuid.UUID
+    attempt_number: int
+    worker_name: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    duration_ms: int | None
+    error_code: str | None
+    error_message: str | None
+    retryable: bool | None
+    result_summary: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class JobSummary:
+    """Safe administrator-facing job projection (never exposes lease_token or raw worker_id)."""
+
+    id: uuid.UUID
+    channel_id: uuid.UUID
+    channel_slug: str
+    channel_display_name: str
+    job_type: str
+    is_simulated: bool
+    status: str
+    priority: int
+    progress_percent: int
+    progress_message: str | None
+    attempt_count: int
+    max_attempts: int
+    timeout_seconds: int
+    scheduled_for: datetime
+    expires_at: datetime | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    last_heartbeat_at: datetime | None
+    last_error_code: str | None
+    last_error_message: str | None
+    cancel_requested_at: datetime | None
+    cancel_reason: str | None
+    retried_from_job_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class JobDetail:
+    """Safe administrator-facing job detail including validated payloads and attempt history."""
+
+    summary: JobSummary
+    idempotency_key: str
+    input_payload: dict[str, Any]
+    result_payload: dict[str, Any] | None
+    attempts: tuple[JobAttemptSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueueJobResult:
+    """Result of an atomic ``enqueue_job`` invocation."""
+
+    job: JobSummary
+    idempotent_replay: bool
+    channel_status_warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobListFilters:
+    """Validated owner-scoped filtering and bounded pagination options."""
+
+    channel_id: uuid.UUID | None = None
+    statuses: tuple[str, ...] | None = None
+    job_type: str | None = None
+    created_after: datetime | None = None
+    created_before: datetime | None = None
+    limit: int = DEFAULT_LIST_LIMIT
+    offset: int = 0
+
+    def __post_init__(self) -> None:
+        if self.limit < 1 or self.limit > MAX_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
+        if self.offset < 0:
+            raise ValueError("offset must be >= 0.")
+        valid_statuses = {status.value for status in JobStatus}
+        if self.statuses is not None:
+            for st in self.statuses:
+                if st not in valid_statuses:
+                    raise ValueError(f"Invalid job status filter: {st!r}.")
+        if self.created_after is not None:
+            object.__setattr__(
+                self,
+                "created_after",
+                ensure_utc_datetime(self.created_after, field_name="created_after"),
+            )
+        if self.created_before is not None:
+            object.__setattr__(
+                self,
+                "created_before",
+                ensure_utc_datetime(self.created_before, field_name="created_before"),
+            )
+        if (
+            self.created_after is not None
+            and self.created_before is not None
+            and self.created_after > self.created_before
+        ):
+            raise ValueError("created_after must be <= created_before.")
+
+
+@dataclass(frozen=True, slots=True)
+class JobListResult:
+    """Paginated owner-scoped job list result."""
+
+    items: tuple[JobSummary, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class QueueCountsSummary:
+    """Aggregate owner-scoped job counts by lifecycle status."""
+
+    queued: int = 0
+    running: int = 0
+    retry_scheduled: int = 0
+    cancel_requested: int = 0
+    completed: int = 0
+    failed: int = 0
+    cancelled: int = 0
+
+    @property
+    def active_jobs_count(self) -> int:
+        return self.queued + self.running + self.retry_scheduled + self.cancel_requested
+
+    @property
+    def in_flight_count(self) -> int:
+        return self.running + self.cancel_requested
