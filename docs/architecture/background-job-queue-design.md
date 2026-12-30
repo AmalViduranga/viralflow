@@ -241,7 +241,7 @@ erDiagram
 ### 2.5 Additive Migration Strategy (`VF-038` — Implemented Locally as Revision `9f4a2c8e6b1d`)
 - Single pure additive Alembic revision **`9f4a2c8e6b1d`** (`add_background_job_queue_tables`) chained to verified head **`7e3c9b4d1a2f`** (`c6706b1eb6ae` → `41b22b63caf2` → `7e3c9b4d1a2f` → `9f4a2c8e6b1d`). Never edits any prior migration.
 - Uses explicit constraint names everywhere (consistent with `backend/app/db/base.py` convention).
-- Fail-closed `downgrade()` checks whether `job_attempts`, `jobs`, or `worker_heartbeats` contain rows and aborts (`ERRCODE = '22023'`) without losing data.
+- Fail-closed `downgrade()` verifies `READ COMMITTED` isolation (`ERRCODE = '25001'`), enforces a bounded `5s` transaction-local `lock_timeout` ceiling without loosening a stricter caller timeout, acquires `ACCESS EXCLUSIVE` locks in deterministic parent-to-child order (`jobs, job_attempts, worker_heartbeats`) inside the same Alembic transaction as the `DROP` statements (closing concurrent-write TOCTOU races), and aborts (`ERRCODE = '22023'`) without losing data if any of the three tables contains rows.
 - Offline tests and SQL compilation verified locally; disposable **PostgreSQL 17 CI** (`upgrade`, populated legacy upgrade, runtime constraint/concurrent index checks, downgrade guard, clean `downgrade`, empty re-upgrade, `alembic check` zero drift) executes via GitHub Actions on push. Applying `9f4a2c8e6b1d` to Neon dev remains a **separate, explicitly owner-authorized step** strictly after `VF-038` CI passes.
 
 ---

@@ -313,7 +313,7 @@ Controlled, strictly non-production endpoint for end-to-end verification of the 
   - `priority`: integer `1..100` (default `50`).
   - `max_attempts`: integer `1..5` (default `3`).
   - `timeout_seconds`: integer `5..300` (default `60`).
-  - `input_payload`: validated strictly (`extra="forbid"`, canonical UTF-8 JSON `<= 16384` bytes):
+  - `input_payload`: validated strictly (`extra="forbid"`, compact canonical UTF-8 JSON `<= 16384` bytes; numeric magnitudes/exponents must also remain bounded because PostgreSQL `jsonb::text` expands scientific notation such as `1e1000` into full decimal `numeric` strings while inserting `": "` / `", "` spacing covered by the `24,576`-byte DB `CHECK` ceiling — see [Background Job Queue Design](../architecture/background-job-queue-design.md#21-table-jobs-planned--vf-038)):
     - For `mock_noop`: `{}` (empty object) or `{"label": "string <= 80 chars"}`.
     - For `mock_pipeline_simulation`: `scenario` in `succeed | transient_fail_then_succeed | permanent_fail | timeout | slow_cancellable | temp_file_check`, optional `step_delay_ms` (`0..2000`, default `200`).
 - **Response:**

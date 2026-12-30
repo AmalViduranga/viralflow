@@ -18,12 +18,15 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 import psycopg
 from sqlalchemy import Connection, Engine, bindparam, create_engine, select, text
 from sqlalchemy.engine import URL
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -3780,6 +3783,169 @@ def verify_job_queue_downgrade_safeguard(
         out3 = _redact(f"{res3.stdout}\n{res3.stderr}", password_to_redact)
         if res3.returncode == 0 or "worker_heartbeats" not in out3:
             raise VerificationError(f"Expected VF-038 downgrade guard on worker_heartbeats.\n{out3}")
+
+        # Clear worker_heartbeats so all 3 tables are empty for concurrent locking regression tests.
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"), {"wid": wid})
+
+        # 4. Concurrent TOCTOU regression: an in-flight INSERT on jobs that commits while
+        # downgrade waits for ACCESS EXCLUSIVE MUST be observed post-lock and cause 22023 rejection
+        # (never silently dropped!).
+        race_jid: uuid.UUID | None = None
+        with engine.connect() as writer_conn:
+            writer_tx = writer_conn.begin()
+            try:
+                race_jid = writer_conn.execute(
+                    text(
+                        "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                        "VALUES (:c, 'mock_noop', 'idem-dg-race', :fp) RETURNING id"
+                    ),
+                    {"c": cid, "fp": "c" * 64},
+                ).scalar_one()
+
+                downgrade_result: dict[str, subprocess.CompletedProcess[str]] = {}
+
+                def _run_concurrent_downgrade() -> None:
+                    downgrade_result["res"] = subprocess.run(
+                        [sys.executable, "-m", "alembic", "downgrade", EXPECTED_CHANNEL_REVISION],
+                        cwd=BACKEND_DIR,
+                        env=dict(alembic_env),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                dg_thread = threading.Thread(target=_run_concurrent_downgrade, daemon=True)
+                dg_thread.start()
+
+                # Wait deterministically until PostgreSQL reports the downgrade session is blocked
+                # waiting for an AccessExclusiveLock on jobs (proving LOCK TABLE ran BEFORE COUNT(*)).
+                lock_wait_observed = False
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    with engine.connect() as probe_conn:
+                        waiter_count = probe_conn.execute(
+                            text(
+                                "SELECT COUNT(*) "
+                                "FROM pg_locks l "
+                                "JOIN pg_class c ON c.oid = l.relation "
+                                "WHERE c.relname = 'jobs' "
+                                "  AND l.mode = 'AccessExclusiveLock' "
+                                "  AND NOT l.granted"
+                            )
+                        ).scalar_one()
+                    if waiter_count >= 1:
+                        lock_wait_observed = True
+                        break
+                    if not dg_thread.is_alive():
+                        break
+                    time.sleep(0.05)
+
+                if not lock_wait_observed:
+                    writer_tx.rollback()
+                    dg_thread.join(timeout=10.0)
+                    raise VerificationError(
+                        "Expected concurrent downgrade to block waiting for AccessExclusiveLock on jobs."
+                    )
+
+                # Commit the in-flight insert while downgrade is waiting on the lock!
+                writer_tx.commit()
+                dg_thread.join(timeout=10.0)
+                if dg_thread.is_alive() or "res" not in downgrade_result:
+                    raise VerificationError("Concurrent downgrade thread did not finish in time.")
+
+                res_race = downgrade_result["res"]
+                out_race = _redact(f"{res_race.stdout}\n{res_race.stderr}", password_to_redact)
+                if res_race.returncode == 0 or "Refusing downgrade to 7e3c9b4d1a2f" not in out_race or "jobs" not in out_race:
+                    raise VerificationError(
+                        f"Concurrent in-flight INSERT was not caught by post-lock downgrade guard.\n{out_race}"
+                    )
+                with engine.connect() as verify_conn:
+                    surviving = verify_conn.execute(
+                        text("SELECT COUNT(*) FROM jobs WHERE id = :jid"),
+                        {"jid": race_jid},
+                    ).scalar_one()
+                    if surviving != 1:
+                        raise VerificationError(
+                            f"Committed concurrent job row was lost during failed downgrade (count={surviving})."
+                        )
+                    versions = [
+                        r[0]
+                        for r in verify_conn.execute(text("SELECT version_num FROM alembic_version")).all()
+                    ]
+                    if versions != [EXPECTED_HEAD_REVISION]:
+                        raise VerificationError(
+                            f"Expected alembic_version to stay at {EXPECTED_HEAD_REVISION}, got {versions!r}."
+                        )
+            except BaseException:
+                if writer_tx.is_active:
+                    writer_tx.rollback()
+                raise
+            finally:
+                if race_jid is not None:
+                    with engine.begin() as cleanup_conn:
+                        cleanup_conn.execute(text("DELETE FROM jobs WHERE id = :jid"), {"jid": race_jid})
+
+        # 5. Bounded lock_timeout fail-safe: when a blocking transaction holds a conflicting lock
+        # past lock_timeout, downgrade fails cleanly with SQLSTATE 55P03 leaving schema intact.
+        with engine.connect() as blocker_conn:
+            blocker_tx = blocker_conn.begin()
+            try:
+                blocker_conn.execute(text("SELECT COUNT(*) FROM jobs")).scalar_one()
+                with engine.connect() as timed_conn:
+                    timed_conn.execute(text("SET lock_timeout = '250ms'"))
+                    timed_conn.commit()
+                    cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                    cfg.attributes["configure_logger"] = False
+                    cfg.attributes["connection"] = timed_conn
+                    try:
+                        alembic_command.downgrade(cfg, EXPECTED_CHANNEL_REVISION)
+                    except DBAPIError as exc:
+                        orig = exc.orig
+                        if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "55P03":
+                            raise VerificationError(
+                                f"Expected SQLSTATE 55P03 on downgrade lock timeout, got: {exc!r}."
+                            ) from exc
+                    else:
+                        raise VerificationError(
+                            "Expected downgrade to fail with 55P03 when jobs is locked past lock_timeout."
+                        )
+            finally:
+                blocker_tx.rollback()
+
+        # 6. Isolation guard: REPEATABLE READ isolation fails closed (SQLSTATE 25001) so a
+        # pre-lock snapshot can never hide concurrent commits.
+        rr_engine = create_engine(
+            engine.url,
+            poolclass=NullPool,
+            isolation_level="REPEATABLE READ",
+            hide_parameters=True,
+        )
+        try:
+            with rr_engine.connect() as rr_conn:
+                cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                cfg.attributes["configure_logger"] = False
+                cfg.attributes["connection"] = rr_conn
+                try:
+                    alembic_command.downgrade(cfg, EXPECTED_CHANNEL_REVISION)
+                except DBAPIError as exc:
+                    orig = exc.orig
+                    if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "25001":
+                        raise VerificationError(
+                            f"Expected SQLSTATE 25001 under REPEATABLE READ downgrade, got: {exc!r}."
+                        ) from exc
+                else:
+                    raise VerificationError(
+                        "Expected downgrade under REPEATABLE READ isolation to fail closed."
+                    )
+        finally:
+            rr_engine.dispose()
+
+        # Confirm schema and revision are completely intact after all failed downgrade attempts.
+        with engine.connect() as verify_conn:
+            verify_head_schema(verify_conn)
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"), {"wid": wid})

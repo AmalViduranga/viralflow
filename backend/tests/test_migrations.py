@@ -1031,10 +1031,34 @@ def test_job_queue_migration_offline_upgrade_and_downgrade_sql(
         assert re.search(rf"\b{prefix}_[a-z_]+_{prefix}_", upgrade_sql) is None
 
     assert "Refusing downgrade to 7e3c9b4d1a2f" in downgrade_sql
+    assert "pg_catalog.current_setting('transaction_isolation')" in downgrade_sql
+    assert "USING ERRCODE = '25001'" in downgrade_sql
+    assert "pg_catalog.set_config('lock_timeout', '5000ms', true)" in downgrade_sql
+    assert "LOCK TABLE jobs, job_attempts, worker_heartbeats IN ACCESS EXCLUSIVE MODE;" in downgrade_sql
     assert "SELECT COUNT(*) INTO blocking_count FROM job_attempts;" in downgrade_sql
     assert "SELECT COUNT(*) INTO blocking_count FROM jobs;" in downgrade_sql
     assert "SELECT COUNT(*) INTO blocking_count FROM worker_heartbeats;" in downgrade_sql
+    assert "USING ERRCODE = '22023'" in downgrade_sql
     assert "END $$;;" not in downgrade_sql
+
+    # Verify strict transactional ordering inside downgrade SQL:
+    # BEGIN -> isolation guard -> bounded lock_timeout -> ACCESS EXCLUSIVE LOCK TABLE ->
+    # empty-table COUNT(*) checks -> DROP INDEX / DROP TABLE -> COMMIT.
+    ordered_guard_steps = [
+        "BEGIN;",
+        "IF current_isolation <> 'read committed' THEN",
+        "PERFORM pg_catalog.set_config('lock_timeout', '5000ms', true);",
+        "LOCK TABLE jobs, job_attempts, worker_heartbeats IN ACCESS EXCLUSIVE MODE;",
+        "SELECT COUNT(*) INTO blocking_count FROM job_attempts;",
+        "SELECT COUNT(*) INTO blocking_count FROM jobs;",
+        "SELECT COUNT(*) INTO blocking_count FROM worker_heartbeats;",
+        "DROP TABLE worker_heartbeats;",
+        "DROP TABLE job_attempts;",
+        "DROP TABLE jobs;",
+        "COMMIT;",
+    ]
+    guard_positions = [downgrade_sql.index(step) for step in ordered_guard_steps]
+    assert guard_positions == sorted(guard_positions)
 
     ordered_drops = [
         "DROP INDEX ix_worker_heartbeats_last_heartbeat;",

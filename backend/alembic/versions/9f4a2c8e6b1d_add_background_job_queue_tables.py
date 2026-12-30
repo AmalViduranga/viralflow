@@ -581,16 +581,48 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Safely revert Milestone 05 job queue tables back to 7e3c9b4d1a2f.
 
-    Fails closed before dropping any table if ``job_attempts``, ``jobs``, or
-    ``worker_heartbeats`` contain rows, preventing silent loss of job or
-    execution history. Preserves all 11 prior application tables untouched.
+    Concurrency & data-loss safety guarantees:
+    - Verifies ``READ COMMITTED`` isolation so post-lock emptiness checks
+      observe a fresh snapshot of every row committed before lock acquisition
+      (fails closed with SQLSTATE ``25001`` otherwise).
+    - Enforces a bounded 5-second transaction-local ``lock_timeout`` ceiling
+      without loosening a stricter caller-configured timeout, failing safely
+      with SQLSTATE ``55P03`` if conflicting locks cannot be acquired.
+    - Acquires ``ACCESS EXCLUSIVE`` locks in deterministic parent-to-child
+      order (``jobs, job_attempts, worker_heartbeats``) inside the same
+      Alembic transaction as the subsequent ``DROP`` statements, closing the
+      TOCTOU race window where concurrent writes could otherwise commit
+      between the emptiness checks and ``DROP TABLE``.
+    - Fails closed with SQLSTATE ``22023`` before dropping any table if
+      ``job_attempts``, ``jobs``, or ``worker_heartbeats`` contain rows.
+    - Preserves all 11 prior application tables untouched.
     """
     op.execute(
         """
 DO $$
 DECLARE
     blocking_count integer;
+    current_lock_timeout_ms bigint;
+    current_isolation text;
 BEGIN
+    current_isolation := pg_catalog.current_setting('transaction_isolation');
+    IF current_isolation <> 'read committed' THEN
+        RAISE EXCEPTION
+            'Refusing downgrade to 7e3c9b4d1a2f: downgrade safety guard requires READ COMMITTED isolation (current: %).',
+            current_isolation
+            USING ERRCODE = '25001';
+    END IF;
+
+    SELECT setting::bigint INTO current_lock_timeout_ms
+    FROM pg_catalog.pg_settings
+    WHERE name = 'lock_timeout';
+
+    IF current_lock_timeout_ms = 0 OR current_lock_timeout_ms > 5000 THEN
+        PERFORM pg_catalog.set_config('lock_timeout', '5000ms', true);
+    END IF;
+
+    LOCK TABLE jobs, job_attempts, worker_heartbeats IN ACCESS EXCLUSIVE MODE;
+
     SELECT COUNT(*) INTO blocking_count FROM job_attempts;
     IF blocking_count > 0 THEN
         RAISE EXCEPTION
