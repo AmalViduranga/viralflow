@@ -15,8 +15,11 @@ from app.models import (
     Channel,
     ChannelScheduleSlot,
     ChannelSettings,
+    Job,
+    JobAttempt,
     SocialAccount,
     User,
+    WorkerHeartbeat,
 )
 
 __all__ = [
@@ -30,6 +33,9 @@ __all__ = [
     "Channel",
     "ChannelScheduleSlot",
     "ChannelSettings",
+    "Job",
+    "JobAttempt",
     "SocialAccount",
     "User",
+    "WorkerHeartbeat",
 ]

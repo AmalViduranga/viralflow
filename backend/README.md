@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`), and Milestone 04 channel backend (`VF-028`–`VF-036`: database foundation, CRUD & lifecycle, content/audience/media settings, automation/quotas/weekly schedule, pre-OAuth publishing destination APIs, and end-to-end integration tests) are implemented and CI-verified. Includes the FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **11 registered SQLAlchemy 2.x ORM models** (`5` core/channel models: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; plus `6` authentication and audit models: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`) plus `alembic_version`, Alembic migration framework (`alembic==1.20.1`) with revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f` (**verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database**), all 14 `/api/v1/auth` HTTP endpoints, **all 19 `/api/v1/channels` backend endpoints (`VF-029`–`VF-032`)**, CLI administrator commands, PostgreSQL 17 migration & 16-scenario concurrency CI, Linux ARM64 runtime CI (`568` offline `-W error` tests passing on both x86_64 and ARM64), `GET /health`, and `GET /ready`. Real Google/Meta OAuth integrations, remaining 12 business tables, AI worker pipeline, TTS/FFmpeg rendering, automated publishing/scheduling workers, analytics ingestion, and AWS EC2/Caddy deployment are not operational yet.
+> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`), Milestone 04 channel backend (`VF-028`–`VF-036`), and Milestone 05 `VF-038` background job queue ORM models & additive Alembic migration (`9f4a2c8e6b1d`) are implemented locally. Includes the FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **14 registered SQLAlchemy 2.x ORM models** (`5` core/channel models: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; `6` authentication/audit models: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`; and `3` Milestone 05 job queue models: `Job`, `JobAttempt`, `WorkerHeartbeat`) plus `alembic_version`, Alembic migration framework (`alembic==1.20.1`) with revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f` (**verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database**) plus new additive revision **`9f4a2c8e6b1d`** (**implemented locally and offline-tested; PostgreSQL 17 CI pending push; Neon development migration NOT yet applied**), all 14 `/api/v1/auth` HTTP endpoints, **all 19 `/api/v1/channels` backend endpoints (`VF-029`–`VF-032`)**, CLI administrator commands, `GET /health`, and `GET /ready`. Queue claiming services (`VF-039`+), `/api/v1/jobs*` endpoints (`VF-043`), `ai-worker/` runtime (`VF-041`–`VF-042`), real Google/Meta OAuth integrations, remaining future business tables, TTS/FFmpeg rendering, automated publishing/scheduling workers, analytics ingestion, and AWS EC2/Caddy deployment are not operational yet.
 
 ## Purpose
 
@@ -69,7 +69,8 @@ backend/
 │       ├── .gitkeep          # Keeps versions directory tracked
 │       ├── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (4 core tables — verified on PG 17 CI & applied to dev DB)
 │       ├── 41b22b63caf2_add_authentication_and_audit_tables.py  # Additive VF-010 revision (ux_users_single_admin + 6 auth/audit tables — verified on PG 17 CI & applied to dev DB)
-│       └── 7e3c9b4d1a2f_extend_channel_management_schema.py  # Milestone 04 VF-028 revision (channel extensions + channel_schedule_slots — verified on PG 17 CI & applied to dev DB)
+│       ├── 7e3c9b4d1a2f_extend_channel_management_schema.py  # Milestone 04 VF-028 revision (channel extensions + channel_schedule_slots — verified on PG 17 CI & applied to dev DB)
+│       └── 9f4a2c8e6b1d_add_background_job_queue_tables.py  # Milestone 05 VF-038 additive revision (jobs, job_attempts, worker_heartbeats — offline verified; PG 17 CI & Neon migration pending)
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -121,7 +122,10 @@ backend/
 │   │   ├── auth_totp_credential.py  # AuthTotpCredential ORM model and enums (auth_totp_credentials)
 │   │   ├── auth_recovery_code.py    # AuthRecoveryCode ORM model (auth_recovery_codes)
 │   │   ├── auth_rate_limit.py       # AuthRateLimit ORM model and scope enum (auth_rate_limits)
-│   │   └── audit_log.py      # AuditLog append-only ORM model (audit_logs)
+│   │   ├── audit_log.py      # AuditLog append-only ORM model (audit_logs)
+│   │   ├── job.py            # Job ORM model and JobStatus enum (jobs)
+│   │   ├── job_attempt.py    # JobAttempt ORM model and JobAttemptStatus enum (job_attempts)
+│   │   └── worker_heartbeat.py  # WorkerHeartbeat ORM model and WorkerStatus enum (worker_heartbeats)
 │   └── api/
 │       ├── __init__.py
 │       └── routes/
@@ -153,6 +157,7 @@ backend/
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
+│   ├── test_job_models.py    # Offline VF-038 jobs, job_attempts, worker_heartbeats, JSONB & structural tests
 │   ├── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
 │   ├── test_mfa.py           # Offline TOTP, AEAD keyring, recovery code, and transactional MfaService tests
 │   ├── test_mfa_api_and_cli.py  # Offline /api/v1/auth/mfa/* endpoint and CLI recovery/rotation tests

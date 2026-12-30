@@ -1,6 +1,6 @@
 # ADR-0004: Background Job Queue, AI Worker Execution & Monitoring Architecture
 
-- **Status:** Accepted Architecture Baseline (**VF-037**, Milestone 05 — design finalized and owner-reviewed; implementation planned across `VF-038`–`VF-046`; no runtime queue, worker, or job API code implemented yet)
+- **Status:** Accepted Architecture Baseline (**VF-037** committed; **VF-038** ORM models & additive Alembic revision `9f4a2c8e6b1d` implemented locally and offline-tested, pending PostgreSQL 17 CI and separate owner-authorized Neon migration; queue repository, worker runtime, job APIs, and UI planned across `VF-039`–`VF-046`)
 - **Date:** 2026-12-30
 - **Related Documents:** [Background Job Queue Design](../architecture/background-job-queue-design.md), [AI Worker Design](../architecture/ai-worker-design.md), [Jobs REST API Contract](../api/jobs-api.md), [Database Design](../architecture/database-design.md), [Channel Management Architecture](../architecture/channel-management-design.md), [Authentication Architecture](../architecture/authentication-design.md), [ADR-0001: Database Architecture](0001-database-architecture.md), [ADR-0002: Authentication Architecture](0002-authentication-architecture.md), [ADR-0003: Channel Management Architecture](0003-channel-management-architecture.md)
 - **Related GitHub Issues:** Milestone `#5` (`Background Job Queue & AI Worker Foundation`) — `#42` (`VF-037`), `#43` (`VF-038`), `#44` (`VF-039`), `#45` (`VF-040`), `#46` (`VF-041`), `#47` (`VF-042`), `#48` (`VF-043`), `#49` (`VF-044`), `#50` (`VF-045`), `#51` (`VF-046`)

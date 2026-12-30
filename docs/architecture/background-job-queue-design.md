@@ -1,8 +1,9 @@
 # Background Job Queue Architecture & Contracts
 
-> **Status:** Planned Milestone 05 architecture specification (**VF-037**).
-> - **Implemented Baseline (Milestones 01–04, `PR #41`):** `11` PostgreSQL 17 tables at Alembic head `7e3c9b4d1a2f`, FastAPI backend (`/api/v1/auth`, `/api/v1/channels`), MFA/CSRF/owner-scoped authorization, and React 19 + TypeScript PWA admin dashboard.
-> - **Planned (Milestone 05, `VF-038`–`VF-046`):** `jobs`, `job_attempts`, and `worker_heartbeats` tables, PostgreSQL `SKIP LOCKED` queue repository, lifecycle/fencing/recovery services, dedicated `ai-worker` runtime, `/api/v1/jobs*` APIs, `/jobs` dashboard, controlled mock pipeline, and PostgreSQL 17 concurrency CI.
+> **Status:** Milestone 05 architecture specification (**VF-037**) + database schema & ORM foundation (**VF-038** implemented locally).
+> - **Implemented & Live-Migrated Baseline (Milestones 01–04, `PR #41`):** `11` PostgreSQL 17 tables verified and applied to the Neon development database through revision `7e3c9b4d1a2f`, FastAPI backend (`/api/v1/auth`, `/api/v1/channels`), MFA/CSRF/owner-scoped authorization, and React 19 + TypeScript PWA admin dashboard.
+> - **Implemented Locally (`VF-038`):** SQLAlchemy 2.x ORM models (`Job`, `JobAttempt`, `WorkerHeartbeat`), additive Alembic revision `9f4a2c8e6b1d` (chained to `7e3c9b4d1a2f`, bringing total tables to `14` plus `alembic_version`), offline DDL/integrity tests, and extended PostgreSQL 17 CI verifier (`verify_ci_migrations.py`). **Verification Status:** Offline tests verified locally; disposable PostgreSQL 17 & ARM64 CI pending push; live Neon development migration NOT yet executed (requires separate explicit owner authorization after CI passes).
+> - **Planned (`VF-039`–`VF-046`):** PostgreSQL `SKIP LOCKED` queue repository, lifecycle/fencing/recovery services, dedicated `ai-worker` runtime, `/api/v1/jobs*` APIs, `/jobs` dashboard, controlled mock pipeline, and PostgreSQL 17 concurrency CI.
 > - **Deferred (Milestones 06–15):** Real AI/LLM/TTS/image handlers, FFmpeg rendering, Google/YouTube & Meta/Facebook OAuth, automated publishing, analytics ingestion, complex DAG orchestration, and AWS EC2/Caddy production deployment.
 > - **Companion Documents:** [AI Worker Design](ai-worker-design.md) · [Jobs REST API Contract](../api/jobs-api.md) · [ADR-0004](../decisions/0004-background-job-queue-and-worker-architecture.md)
 
@@ -53,10 +54,10 @@ Logical unit of asynchronous work owned by a channel.
 | `job_type` | `TEXT` | No | — | `CHECK (job_type ~ '^[a-z][a-z0-9_]{1,63}$')`; governed by strict app allowlist |
 | `status` | `TEXT` | No | `'queued'` | `CHECK (status IN ('queued','running','retry_scheduled','cancel_requested','completed','failed','cancelled'))` |
 | `priority` | `SMALLINT` | No | `50` | `CHECK (priority BETWEEN 1 AND 100)` (higher = higher base priority) |
-| `idempotency_key` | `TEXT` | No | — | `CHECK (char_length(idempotency_key) BETWEEN 1 AND 128 AND idempotency_key !~ '[\x00-\x1F\x7F\s]')` |
+| `idempotency_key` | `TEXT` | No | — | `CHECK (char_length(idempotency_key) >= 1 AND char_length(idempotency_key) <= 128 AND idempotency_key !~ '[[:cntrl:][:space:]]')` |
 | `request_fingerprint` | `TEXT` | No | — | `CHECK (request_fingerprint ~ '^[0-9a-f]{64}$')` (SHA-256 hex of normalized request) |
-| `input_payload` | `JSONB` | No | `'{}'::jsonb` | `CHECK (jsonb_typeof(input_payload) = 'object' AND octet_length(input_payload::text) <= 16384)` |
-| `result_payload` | `JSONB` | Yes | `NULL` | `CHECK (result_payload IS NULL OR (jsonb_typeof(result_payload) = 'object' AND octet_length(result_payload::text) <= 32768))` |
+| `input_payload` | `JSONB` | No | `'{}'::jsonb` | `CHECK (jsonb_typeof(input_payload) = 'object' AND octet_length(input_payload::text) <= 24576)` *(DB JSONB::text ceiling; 1.5× headroom over `16,384` B app compact UTF-8 limit)* |
+| `result_payload` | `JSONB` | Yes | `NULL` | `CHECK (result_payload IS NULL OR (jsonb_typeof(result_payload) = 'object' AND octet_length(result_payload::text) <= 49152))` *(DB JSONB::text ceiling; 1.5× headroom over `32,768` B app compact UTF-8 limit)* |
 | `progress_percent` | `SMALLINT` | No | `0` | `CHECK (progress_percent BETWEEN 0 AND 100)` |
 | `progress_message` | `TEXT` | Yes | `NULL` | `CHECK (progress_message IS NULL OR char_length(progress_message) <= 200)` |
 | `scheduled_for` | `TIMESTAMPTZ` | No | `now()` | Earliest UTC instant eligible for claim (immediate, future scheduled, or retry backoff) |
@@ -87,10 +88,14 @@ Logical unit of asynchronous work owned by a channel.
 - **Lease & Status Invariant (`ck_jobs_lease_status_consistency`):**
   - `(status IN ('running','cancel_requested') AND locked_by IS NOT NULL AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL AND execution_deadline_at IS NOT NULL AND lease_expires_at <= execution_deadline_at)` **OR**
   - `(status NOT IN ('running','cancel_requested') AND locked_by IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND execution_deadline_at IS NULL)`
+- **Active Execution & Deadline Invariants:**
+  - `ck_jobs_active_requires_started_and_attempt` — `status NOT IN ('running','cancel_requested') OR (started_at IS NOT NULL AND attempt_count >= 1)`
+  - `ck_jobs_execution_deadline_gte_started_at` — `execution_deadline_at IS NULL OR (started_at IS NOT NULL AND execution_deadline_at >= started_at)`
+  - `ck_jobs_last_heartbeat_at_gte_created_at` — `last_heartbeat_at IS NULL OR last_heartbeat_at >= created_at`
 - **Terminal Timestamp Invariant (`ck_jobs_terminal_completed_at`):**
-  - `(status IN ('completed','failed','cancelled') AND completed_at IS NOT NULL) OR (status NOT IN ('completed','failed','cancelled') AND completed_at IS NULL)`
+  - `(status IN ('completed','failed','cancelled') AND completed_at IS NOT NULL AND completed_at >= COALESCE(started_at, created_at)) OR (status NOT IN ('completed','failed','cancelled') AND completed_at IS NULL)`
 - **Cancellation Metadata Invariant (`ck_jobs_cancel_metadata_consistency`):**
-  - `(cancel_requested_at IS NOT NULL OR (cancel_requested_by IS NULL AND cancel_reason IS NULL))` AND `(status <> 'cancel_requested' OR cancel_requested_at IS NOT NULL)`
+  - `(cancel_requested_at IS NOT NULL OR (cancel_requested_by IS NULL AND cancel_reason IS NULL))` AND `(status <> 'cancel_requested' OR cancel_requested_at IS NOT NULL)` AND `(cancel_requested_at IS NULL OR cancel_requested_at >= created_at)`
 - **Indexes:**
   - `ix_jobs_claimable` — partial index `(priority DESC, scheduled_for ASC, created_at ASC, id ASC) WHERE status IN ('queued','retry_scheduled')`
   - `ix_jobs_running_lease_expires` — partial index `(lease_expires_at ASC) WHERE status IN ('running','cancel_requested')`
@@ -100,9 +105,9 @@ Logical unit of asynchronous work owned by a channel.
   - `ix_jobs_retried_from_job_id` — partial index `(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL`
   - `ix_jobs_terminal_completed_at` — partial index `(completed_at ASC) WHERE status IN ('completed','failed','cancelled')`
 
-> **Payload Size Measurement Rule (Important):** `pg_column_size(jsonb)` reflects PostgreSQL's internal binary layout and TOAST compression, so it does **not** reliably enforce uncompressed request size. ViralFlow enforces size limits deterministically at **two boundaries**:
-> 1. **Application / Pydantic Boundary (`VF-039`, `VF-043`):** Validate exact UTF-8 byte length of compact canonical JSON (`json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`) is `<= 16,384` bytes for `input_payload` and `<= 32,768` bytes for `result_payload` (paired with HTTP body size guard).
-> 2. **PostgreSQL `CHECK` Boundary (`VF-038`):** Enforce `octet_length(input_payload::text) <= 16384` and `result_payload IS NULL OR octet_length(result_payload::text) <= 32768`, which measures uncompressed UTF-8 characters of PostgreSQL's normalized JSONB text output independently of TOAST compression.
+> **Payload Size Measurement Rule (Important — Application vs Database Limits):** `pg_column_size(jsonb)` reflects PostgreSQL's internal binary layout and TOAST compression, so it does **not** reliably enforce uncompressed request size. Furthermore, PostgreSQL's `jsonb::text` textual representation is **not byte-equivalent** to compact canonical JSON: PostgreSQL inserts single ASCII spaces after `:` and `,` (up to `1.5×` expansion on dense compact JSON arrays/objects), encodes UTF-8 multibyte characters as multi-byte octets, and expands scientific-notation numbers into full `numeric` decimal strings (e.g., `1e100` expands from 5 bytes to 101 bytes). ViralFlow therefore explicitly distinguishes two compatible boundaries:
+> 1. **Application / Pydantic Submission Limit (`VF-039`, `VF-043`):** Validate exact UTF-8 byte length of compact canonical JSON (`json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`) is `<= 16,384` bytes (`input_payload`), `<= 32,768` bytes (`result_payload`), `<= 8,192` bytes (`result_summary`), and `<= 4,096` bytes (`runtime_metadata`), paired with HTTP body size guards and bounded numeric magnitudes so extreme scientific-notation expansion cannot slip past API validation.
+> 2. **PostgreSQL `CHECK` JSONB Text Ceiling (`VF-038`):** Enforce `octet_length(input_payload::text) <= 24576` (`24 KiB`), `octet_length(result_payload::text) <= 49152` (`48 KiB`), `octet_length(result_summary::text) <= 12288` (`12 KiB`), and `octet_length(runtime_metadata::text) <= 6144` (`6 KiB`) — providing deterministic `1.5×` whitespace headroom above the application compact UTF-8 limits while still hard-bounding uncompressed storage independently of TOAST compression.
 
 ---
 
@@ -121,12 +126,12 @@ Immutable per-execution attempt history for a logical job.
 | `lease_token` | `UUID` | No | — | Exact fencing UUID bound to this attempt; never returned in API |
 | `status` | `TEXT` | No | `'running'` | `CHECK (status IN ('running','succeeded','retryable_failed','permanent_failed','timed_out','cancelled','lease_expired'))` |
 | `started_at` | `TIMESTAMPTZ` | No | `now()` | UTC attempt start instant |
-| `finished_at` | `TIMESTAMPTZ` | Yes | `NULL` | `CHECK ((status = 'running' AND finished_at IS NULL) OR (status <> 'running' AND finished_at IS NOT NULL AND finished_at >= started_at))` |
+| `finished_at` | `TIMESTAMPTZ` | Yes | `NULL` | `CHECK ((status = 'running' AND finished_at IS NULL AND duration_ms IS NULL) OR (status <> 'running' AND finished_at IS NOT NULL AND finished_at >= started_at))` |
 | `duration_ms` | `INTEGER` | Yes | `NULL` | `CHECK (duration_ms IS NULL OR duration_ms >= 0)` |
 | `error_code` | `TEXT` | Yes | `NULL` | Sanitized error classification (`<= 64` chars) |
 | `error_message` | `TEXT` | Yes | `NULL` | Sanitized error detail (`<= 500` chars) |
 | `retryable` | `BOOLEAN` | Yes | `NULL` | Whether failure was classified transient |
-| `result_summary` | `JSONB` | Yes | `NULL` | Optional bounded summary (`octet_length(result_summary::text) <= 8192`) |
+| `result_summary` | `JSONB` | Yes | `NULL` | Optional bounded summary (`jsonb_typeof(result_summary) = 'object' AND octet_length(result_summary::text) <= 12288`; `8,192` B app compact limit) |
 | `created_at` | `TIMESTAMPTZ` | No | `now()` | UTC creation instant |
 
 #### Named Constraints & Indexes on `job_attempts`
@@ -143,15 +148,15 @@ Lightweight worker liveness registry (~1–4 rows total).
 
 | Column | PostgreSQL Type | Nullable | Default | Constraints / Semantics |
 | --- | --- | --- | --- | --- |
-| `worker_id` | `TEXT` | No | — | `PK` (`pk_worker_heartbeats`), `<= 128` chars |
-| `worker_name` | `TEXT` | No | — | Sanitized label (e.g. `viralflow-worker-local`, `<= 80` chars) |
-| `status` | `TEXT` | No | `'idle'` | `CHECK (status IN ('idle','busy','draining','offline'))` |
+| `worker_id` | `TEXT` | No | — | `PK` (`pk_worker_heartbeats`), `1..128` chars, no whitespace/control chars |
+| `worker_name` | `TEXT` | No | — | Sanitized label (e.g. `viralflow-worker-local`, `1..80` chars) |
+| `status` | `TEXT` | No | `'idle'` | `CHECK (status IN ('idle','busy','draining','offline'))`; `ck_worker_heartbeats_status_current_job`: `status NOT IN ('idle','offline') OR current_job_id IS NULL` *(deliberately allows `busy`/`draining` with `NULL` `current_job_id` so `ON DELETE SET NULL` never blocks terminal job retention)* |
 | `current_job_id` | `UUID` | Yes | `NULL` | `FK → jobs(id) ON DELETE SET NULL` (`fk_worker_heartbeats_current_job_id_jobs`) |
 | `concurrency_limit` | `SMALLINT` | No | `1` | `CHECK (concurrency_limit BETWEEN 1 AND 8)` |
-| `supported_job_types` | `TEXT[]` | No | `'{}'::text[]` | Allowlisted job types registered by this worker |
-| `runtime_metadata` | `JSONB` | No | `'{}'::jsonb` | Sanitized arch/Python version only (never IPs, paths, or secrets; `<= 4096` bytes) |
+| `supported_job_types` | `TEXT[]` | No | `'{}'::text[]` | Allowlisted job types registered by this worker (`cardinality(supported_job_types) <= 100`) |
+| `runtime_metadata` | `JSONB` | No | `'{}'::jsonb` | Sanitized arch/Python version only (never IPs, paths, or secrets; `jsonb_typeof = 'object' AND octet_length(runtime_metadata::text) <= 6144`; `4,096` B app compact limit) |
 | `started_at` | `TIMESTAMPTZ` | No | `now()` | Worker process startup UTC timestamp |
-| `last_heartbeat_at` | `TIMESTAMPTZ` | No | `now()` | Most recent heartbeat UTC timestamp |
+| `last_heartbeat_at` | `TIMESTAMPTZ` | No | `now()` | Most recent heartbeat UTC timestamp (`CHECK (last_heartbeat_at >= started_at)`) |
 | `updated_at` | `TIMESTAMPTZ` | No | `now()` | UTC update timestamp |
 
 - **Index:** `ix_worker_heartbeats_last_heartbeat` — `(last_heartbeat_at DESC)`.
@@ -233,11 +238,11 @@ erDiagram
     }
 ```
 
-### 2.5 Additive Migration Strategy (`VF-038`)
-- Single pure additive Alembic revision chained to verified head **`7e3c9b4d1a2f`** (`c6706b1eb6ae` → `41b22b63caf2` → `7e3c9b4d1a2f` → `<VF-038 rev>`). Never edits any prior migration.
+### 2.5 Additive Migration Strategy (`VF-038` — Implemented Locally as Revision `9f4a2c8e6b1d`)
+- Single pure additive Alembic revision **`9f4a2c8e6b1d`** (`add_background_job_queue_tables`) chained to verified head **`7e3c9b4d1a2f`** (`c6706b1eb6ae` → `41b22b63caf2` → `7e3c9b4d1a2f` → `9f4a2c8e6b1d`). Never edits any prior migration.
 - Uses explicit constraint names everywhere (consistent with `backend/app/db/base.py` convention).
-- Fail-closed `downgrade()` checks whether `jobs` or `job_attempts` contain rows and aborts unless explicitly permitted in ephemeral CI verification.
-- Verified first on disposable **PostgreSQL 17 CI** (`upgrade`, runtime constraint violations, downgrade guard, clean `downgrade`, empty re-upgrade, `alembic check` zero drift). Applying the revision to Neon dev remains a **separate, explicitly owner-authorized step** after `VF-038` CI passes.
+- Fail-closed `downgrade()` checks whether `job_attempts`, `jobs`, or `worker_heartbeats` contain rows and aborts (`ERRCODE = '22023'`) without losing data.
+- Offline tests and SQL compilation verified locally; disposable **PostgreSQL 17 CI** (`upgrade`, populated legacy upgrade, runtime constraint/concurrent index checks, downgrade guard, clean `downgrade`, empty re-upgrade, `alembic check` zero drift) executes via GitHub Actions on push. Applying `9f4a2c8e6b1d` to Neon dev remains a **separate, explicitly owner-authorized step** strictly after `VF-038` CI passes.
 
 ---
 

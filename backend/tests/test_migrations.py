@@ -651,6 +651,10 @@ AUTH_REVISION_SHA256 = (
     "63d5084f744de920797eca499bd7acd0a9496a23413350440b6e7303ccf13d34"
 )
 CHANNEL_REVISION_ID = "7e3c9b4d1a2f"
+CHANNEL_REVISION_SHA256 = (
+    "a77d3d79b6bd274ce99793435ee2f098cd2e81abb72af3e5cc0ae22ad1dec2ea"
+)
+JOB_QUEUE_REVISION_ID = "9f4a2c8e6b1d"
 EXPECTED_INITIAL_TABLES = ["users", "channels", "channel_settings", "social_accounts"]
 EXPECTED_AUTH_TABLES = [
     "auth_sessions",
@@ -660,6 +664,11 @@ EXPECTED_AUTH_TABLES = [
     "auth_rate_limits",
     "audit_logs",
 ]
+EXPECTED_JOB_QUEUE_TABLES = [
+    "jobs",
+    "job_attempts",
+    "worker_heartbeats",
+]
 EXPECTED_ALL_TABLES = [
     "users",
     "channels",
@@ -667,6 +676,7 @@ EXPECTED_ALL_TABLES = [
     "channel_schedule_slots",
     "social_accounts",
     *EXPECTED_AUTH_TABLES,
+    *EXPECTED_JOB_QUEUE_TABLES,
 ]
 
 
@@ -684,27 +694,30 @@ def _load_revision_module(revision_id: str) -> tuple[Path, object]:
 
 
 def test_permanent_revision_chain_structure_self_containment_and_history_immutability() -> None:
-    """Linear three-revision chain preserves historical c6706b1eb6ae and 41b22b63caf2 byte-for-byte."""
+    """Linear four-revision chain preserves historical revisions byte-for-byte."""
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI_PATH)))
     _assert_linear_or_empty_revision_graph(script)
 
     revisions = list(script.walk_revisions())
     assert [rev.revision for rev in revisions] == [
+        JOB_QUEUE_REVISION_ID,
         CHANNEL_REVISION_ID,
         AUTH_REVISION_ID,
         INITIAL_REVISION_ID,
     ]
     assert script.get_bases() == [INITIAL_REVISION_ID]
-    assert script.get_heads() == [CHANNEL_REVISION_ID]
+    assert script.get_heads() == [JOB_QUEUE_REVISION_ID]
 
-    channel_rev, auth_rev, initial_rev = revisions
+    job_rev, channel_rev, auth_rev, initial_rev = revisions
     assert initial_rev.down_revision is None
     assert auth_rev.down_revision == INITIAL_REVISION_ID
     assert channel_rev.down_revision == AUTH_REVISION_ID
+    assert job_rev.down_revision == CHANNEL_REVISION_ID
 
-    # Verify both previously committed revisions have not been modified byte-for-byte.
+    # Verify all three previously committed revisions have not been modified byte-for-byte.
     assert hashlib.sha256(Path(initial_rev.path).read_bytes()).hexdigest() == INITIAL_REVISION_SHA256
     assert hashlib.sha256(Path(auth_rev.path).read_bytes()).hexdigest() == AUTH_REVISION_SHA256
+    assert hashlib.sha256(Path(channel_rev.path).read_bytes()).hexdigest() == CHANNEL_REVISION_SHA256
 
     for rev in revisions:
         source = Path(rev.path).read_text(encoding="utf-8")
@@ -958,10 +971,90 @@ def test_full_chain_head_to_base_downgrade_sql_compiles_cleanly(
     mock_get_settings.assert_not_called()
     mock_create_engine.assert_not_called()
     sql = capsys.readouterr().out
+    assert sql.index("DROP TABLE worker_heartbeats;") < sql.index("DROP TABLE job_attempts;")
+    assert sql.index("DROP TABLE job_attempts;") < sql.index("DROP TABLE jobs;")
+    assert sql.index("DROP TABLE jobs;") < sql.index("DROP TABLE audit_logs;")
     assert sql.index("DROP TABLE audit_logs;") < sql.index("DROP TABLE auth_totp_credentials;")
     assert sql.index("DROP TABLE auth_totp_credentials;") < sql.index("DROP TABLE auth_challenges;")
     assert sql.index("DROP INDEX ux_users_single_admin;") < sql.index("DROP TABLE users;")
     assert f"DELETE FROM alembic_version WHERE alembic_version.version_num = '{INITIAL_REVISION_ID}'" in sql
+
+
+def test_job_queue_migration_offline_upgrade_and_downgrade_sql(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline upgrade/downgrade for 9f4a2c8e6b1d emits additive tables, constraints, and guards."""
+    cfg = _build_alembic_config(script_location=ALEMBIC_SCRIPT_DIR)
+    with (
+        patch("app.db.migrations.get_settings") as mock_get_settings,
+        patch("app.db.migrations.create_engine") as mock_create_engine,
+    ):
+        command.upgrade(cfg, f"{CHANNEL_REVISION_ID}:{JOB_QUEUE_REVISION_ID}", sql=True)
+        upgrade_sql = capsys.readouterr().out
+        command.downgrade(cfg, f"{JOB_QUEUE_REVISION_ID}:{CHANNEL_REVISION_ID}", sql=True)
+        downgrade_sql = capsys.readouterr().out
+
+    mock_get_settings.assert_not_called()
+    mock_create_engine.assert_not_called()
+
+    assert "BEGIN;" in upgrade_sql and "COMMIT;" in upgrade_sql
+    assert "END $$;;" not in upgrade_sql
+    assert "ALTER TABLE" not in upgrade_sql
+    assert "ON DELETE CASCADE" not in upgrade_sql
+
+    positions = [upgrade_sql.index(f"CREATE TABLE {table} (") for table in EXPECTED_JOB_QUEUE_TABLES]
+    assert positions == sorted(positions)
+
+    for fragment in (
+        "CONSTRAINT uq_jobs_channel_id_id UNIQUE (channel_id, id)",
+        "CONSTRAINT uq_jobs_channel_id_idempotency_key UNIQUE (channel_id, idempotency_key)",
+        "CONSTRAINT fk_jobs_channel_retried_from FOREIGN KEY(channel_id, retried_from_job_id) REFERENCES jobs (channel_id, id) ON DELETE RESTRICT",
+        "CONSTRAINT ck_jobs_no_self_retry CHECK (retried_from_job_id IS NULL OR retried_from_job_id <> id)",
+        "octet_length(input_payload::text) <= 24576",
+        "octet_length(result_payload::text) <= 49152",
+        "CREATE INDEX ix_jobs_claimable ON jobs (priority DESC, scheduled_for, created_at, id) WHERE status IN ('queued', 'retry_scheduled');",
+        "CREATE INDEX ix_jobs_running_lease_expires ON jobs (lease_expires_at) WHERE status IN ('running', 'cancel_requested');",
+        "CREATE INDEX ix_jobs_channel_active ON jobs (channel_id) WHERE status IN ('running', 'cancel_requested');",
+        "CREATE INDEX ix_jobs_channel_status_created ON jobs (channel_id, status, created_at DESC);",
+        "CREATE INDEX ix_jobs_status_type_created ON jobs (status, job_type, created_at DESC);",
+        "CREATE INDEX ix_jobs_retried_from_job_id ON jobs (retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;",
+        "CREATE INDEX ix_jobs_terminal_completed_at ON jobs (completed_at) WHERE status IN ('completed', 'failed', 'cancelled');",
+        "CONSTRAINT fk_job_attempts_channel_job FOREIGN KEY(channel_id, job_id) REFERENCES jobs (channel_id, id) ON DELETE RESTRICT",
+        "CREATE UNIQUE INDEX ux_job_attempts_one_running_per_job ON job_attempts (job_id) WHERE status = 'running';",
+        "CREATE INDEX ix_job_attempts_job_id_started_at ON job_attempts (job_id, started_at);",
+        "CONSTRAINT fk_worker_heartbeats_current_job_id_jobs FOREIGN KEY(current_job_id) REFERENCES jobs (id) ON DELETE SET NULL",
+        "CREATE INDEX ix_worker_heartbeats_last_heartbeat ON worker_heartbeats (last_heartbeat_at DESC);",
+    ):
+        assert fragment in upgrade_sql, f"Missing expected VF-038 SQL fragment: {fragment}"
+
+    for prefix in ("pk", "fk", "uq", "ck", "ix", "ux"):
+        assert re.search(rf"\b{prefix}_[a-z_]+_{prefix}_", upgrade_sql) is None
+
+    assert "Refusing downgrade to 7e3c9b4d1a2f" in downgrade_sql
+    assert "SELECT COUNT(*) INTO blocking_count FROM job_attempts;" in downgrade_sql
+    assert "SELECT COUNT(*) INTO blocking_count FROM jobs;" in downgrade_sql
+    assert "SELECT COUNT(*) INTO blocking_count FROM worker_heartbeats;" in downgrade_sql
+    assert "END $$;;" not in downgrade_sql
+
+    ordered_drops = [
+        "DROP INDEX ix_worker_heartbeats_last_heartbeat;",
+        "DROP TABLE worker_heartbeats;",
+        "DROP INDEX ix_job_attempts_job_id_started_at;",
+        "DROP INDEX ux_job_attempts_one_running_per_job;",
+        "DROP TABLE job_attempts;",
+        "DROP INDEX ix_jobs_terminal_completed_at;",
+        "DROP INDEX ix_jobs_retried_from_job_id;",
+        "DROP INDEX ix_jobs_status_type_created;",
+        "DROP INDEX ix_jobs_channel_status_created;",
+        "DROP INDEX ix_jobs_channel_active;",
+        "DROP INDEX ix_jobs_running_lease_expires;",
+        "DROP INDEX ix_jobs_claimable;",
+        "DROP TABLE jobs;",
+    ]
+    drop_positions = [downgrade_sql.index(stmt) for stmt in ordered_drops]
+    assert drop_positions == sorted(drop_positions)
+    for preserved in ("DROP TABLE channels", "DROP TABLE users", "DROP TABLE audit_logs"):
+        assert preserved not in downgrade_sql
 
 
 def test_channel_migration_offline_upgrade_and_downgrade_sql(
@@ -1003,12 +1096,13 @@ def test_channel_migration_offline_upgrade_and_downgrade_sql(
     assert "ALTER TABLE channel_settings ALTER COLUMN auto_publish SET DEFAULT true;" in downgrade_sql
 
 
-def test_full_migration_chain_schema_matches_orm_metadata_across_all_eleven_tables() -> None:
-    """Replaying c6706b1eb6ae + 41b22b63caf2 + 7e3c9b4d1a2f onto MetaData matches Base.metadata."""
+def test_full_migration_chain_schema_matches_orm_metadata_across_all_fourteen_tables() -> None:
+    """Replaying all 4 revisions onto MetaData matches Base.metadata across 14 tables."""
     assert db_models.Base is Base
     _, initial_mod = _load_revision_module(INITIAL_REVISION_ID)
     _, auth_mod = _load_revision_module(AUTH_REVISION_ID)
     _, channel_mod = _load_revision_module(CHANNEL_REVISION_ID)
+    _, job_queue_mod = _load_revision_module(JOB_QUEUE_REVISION_ID)
 
     migrated_meta = sa.MetaData()
     created_tables: list[str] = []
@@ -1091,6 +1185,8 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_eleven_tabl
         auth_mod.upgrade()  # type: ignore[attr-defined]
     with patch.object(channel_mod, "op", _RecorderOp):
         channel_mod.upgrade()  # type: ignore[attr-defined]
+    with patch.object(job_queue_mod, "op", _RecorderOp):
+        job_queue_mod.upgrade()  # type: ignore[attr-defined]
 
     assert set(migrated_meta.tables.keys()) == set(EXPECTED_ALL_TABLES)
     assert set(Base.metadata.tables.keys()) == set(EXPECTED_ALL_TABLES)
@@ -1174,6 +1270,6 @@ def test_full_migration_chain_schema_matches_orm_metadata_across_all_eleven_tabl
         assert mig_indexes == orm_indexes
         total_indexes += len(mig_indexes)
 
-    assert total_columns == 129
-    assert total_constraints == 85
-    assert total_indexes == 24
+    assert total_columns == 188
+    assert total_constraints == 141
+    assert total_indexes == 34

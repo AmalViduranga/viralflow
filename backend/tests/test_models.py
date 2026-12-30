@@ -73,6 +73,9 @@ EXPECTED_ALL_TABLES = {
     "auth_recovery_codes",
     "auth_rate_limits",
     "audit_logs",
+    "jobs",
+    "job_attempts",
+    "worker_heartbeats",
 }
 
 
@@ -797,8 +800,10 @@ def test_importing_models_creates_no_database_engine_or_connection() -> None:
             "    import app.models",
             "    from app.db import models",
             "    names = [t.name for t in models.Base.metadata.sorted_tables]",
-            "    assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "    assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs', 'jobs', 'job_attempts', 'worker_heartbeats'}",
             "    assert names.index('users') < names.index('channels') < names.index('channel_schedule_slots')",
+            "    assert names.index('channels') < names.index('jobs') < names.index('job_attempts')",
+            "    assert names.index('jobs') < names.index('worker_heartbeats')",
             "print('OK')",
         ]
     )
@@ -830,7 +835,7 @@ def test_fastapi_startup_has_no_unintended_database_side_effects() -> None:
 
 
 def test_alembic_env_discovers_all_registered_models_offline() -> None:
-    """Alembic target_metadata exposes all 11 core, channel, and auth tables in FK dependency order."""
+    """Alembic target_metadata exposes all 14 registered tables in FK dependency order."""
     env = os.environ.copy()
     env.update(
         {
@@ -849,8 +854,10 @@ def test_alembic_env_discovers_all_registered_models_offline() -> None:
             "cfg = Config('alembic.ini')",
             "command.upgrade(cfg, 'head', sql=True)",
             "names = [t.name for t in Base.metadata.sorted_tables]",
-            "assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs'}",
+            "assert set(names) == {'users', 'channels', 'channel_settings', 'channel_schedule_slots', 'social_accounts', 'auth_sessions', 'auth_challenges', 'auth_totp_credentials', 'auth_recovery_codes', 'auth_rate_limits', 'audit_logs', 'jobs', 'job_attempts', 'worker_heartbeats'}",
             "assert names.index('users') < names.index('channels') < names.index('channel_schedule_slots')",
+            "assert names.index('channels') < names.index('jobs') < names.index('job_attempts')",
+            "assert names.index('jobs') < names.index('worker_heartbeats')",
             "assert 'app.main' not in sys.modules",
             "print('ALEMBIC_OK')",
         ]
