@@ -14,7 +14,9 @@ against a real disposable PostgreSQL 17 container in
 from __future__ import annotations
 
 import ast
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 from unittest.mock import patch
 import uuid
@@ -22,6 +24,7 @@ import uuid
 from pydantic import BaseModel, ConfigDict
 import pytest
 from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -54,8 +57,12 @@ from app.jobs import (
     QueueActorContext,
     QueuePolicyConfig,
     UnsupportedJobTypeError,
+    UpsertWorkerHeartbeatCommand,
+    WorkerFleetSummary,
+    WorkerHeartbeatSummary,
     channel_claim_lock_key,
     compute_request_fingerprint,
+    evaluate_worker_liveness,
     validate_and_canonicalize_json_object,
 )
 from app.models.audit_log import AuditLog
@@ -64,6 +71,32 @@ from app.models.channel_settings import ChannelSettings
 from app.models.job import Job, JobStatus
 from app.models.job_attempt import JobAttempt, JobAttemptStatus
 from app.models.user import User
+from app.models.worker_heartbeat import WorkerHeartbeat, WorkerStatus
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_pg_array_shim() -> Generator[None, None, None]:
+    """Allow PostgreSQL ARRAY(Text) columns to serialize as JSON on SQLite test engines."""
+    orig_bind = postgresql.ARRAY.bind_processor
+    orig_result = postgresql.ARRAY.result_processor
+
+    def _patched_bind(self: postgresql.ARRAY[object], dialect: object) -> object:
+        if getattr(dialect, "name", "") == "sqlite":
+            return lambda value: json.dumps(list(value)) if value is not None else None
+        return orig_bind(self, dialect)
+
+    def _patched_result(
+        self: postgresql.ARRAY[object], dialect: object, coltype: object
+    ) -> object:
+        if getattr(dialect, "name", "") == "sqlite":
+            return lambda value: json.loads(value) if isinstance(value, str) else value
+        return orig_result(self, dialect, coltype)
+
+    with (
+        patch.object(postgresql.ARRAY, "bind_processor", _patched_bind),
+        patch.object(postgresql.ARRAY, "result_processor", _patched_result),
+    ):
+        yield
 
 
 class _DummyGenerationPayload(BaseModel):
@@ -147,7 +180,7 @@ def _create_sqlite_queue_session_factory() -> tuple[object, sessionmaker[Session
                     channel_id CHAR(32) PRIMARY KEY REFERENCES channels(id) ON DELETE RESTRICT,
                     language TEXT NOT NULL DEFAULT 'en',
                     timezone TEXT NOT NULL DEFAULT 'Asia/Colombo',
-                    categories JSON NOT NULL DEFAULT '[]',
+                    categories JSON NOT NULL,
                     daily_target INTEGER NOT NULL DEFAULT 2,
                     time_windows JSON NOT NULL DEFAULT '[]',
                     retention_hours INTEGER NOT NULL DEFAULT 24,
@@ -262,6 +295,24 @@ def _create_sqlite_queue_session_factory() -> tuple[object, sessionmaker[Session
             text(
                 "CREATE UNIQUE INDEX ux_job_attempts_one_running_per_job "
                 "ON job_attempts (job_id) WHERE status = 'running'"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE worker_heartbeats (
+                    worker_id TEXT PRIMARY KEY,
+                    worker_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    current_job_id CHAR(32) REFERENCES jobs(id) ON DELETE SET NULL,
+                    concurrency_limit INTEGER NOT NULL DEFAULT 1,
+                    supported_job_types JSON NOT NULL DEFAULT '[]',
+                    runtime_metadata JSON NOT NULL DEFAULT '{}',
+                    started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_heartbeat_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
             )
         )
 
@@ -1463,5 +1514,265 @@ def test_list_jobs_created_date_range_and_tie_breaker_determinism() -> None:
             db.commit()
             expected_winner = min(j1.job.id, j2.job.id, key=str)
             assert claimed is not None and claimed.job_id == expected_winner
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# H. Worker Heartbeat Persistence & Stale Worker Threshold Evaluation (VF-039)
+# ---------------------------------------------------------------------------
+
+
+def test_upsert_worker_heartbeat_lifecycle_validation_and_sanitization() -> None:
+    """upsert_worker_heartbeat enforces constraints, preserves started_at, and redacts sensitive fields."""
+    engine, factory = _create_sqlite_queue_session_factory()
+    t0 = datetime(2026, 12, 31, 4, 0, 0, tzinfo=UTC)
+    clock = [t0]
+    repo = JobQueueRepository(
+        policy=QueuePolicyConfig(
+            app_env="development",
+            enable_mock_jobs=True,
+            worker_stale_threshold_seconds=90,
+        ),
+        now_fn=lambda: clock[0],
+    )
+    try:
+        with factory() as db:
+            user, ch = _seed_owner_and_channel(db, now=t0)
+            enq = repo.enqueue_job(
+                db,
+                EnqueueJobCommand(
+                    actor=QueueActorContext(owner_id=user.id),
+                    channel_id=ch.id,
+                    job_type="mock_noop",
+                    idempotency_key="hb-lifecycle-job",
+                ),
+            )
+            db.commit()
+
+            # 1. Insert idle worker heartbeat.
+            hb1 = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="viralflow-worker-host01-abc123",
+                    worker_name="viralflow-worker-local",
+                    status=WorkerStatus.IDLE.value,
+                    concurrency_limit=1,
+                    supported_job_types=("mock_noop", "mock_noop", "mock_pipeline_simulation"),
+                    runtime_metadata={"arch": "arm64", "python": "3.13.6"},
+                ),
+            )
+            db.commit()
+            assert isinstance(hb1, WorkerHeartbeatSummary)
+            assert hb1.worker_name == "viralflow-worker-local"
+            assert hb1.status == WorkerStatus.IDLE.value
+            assert hb1.is_online is True
+            assert hb1.is_stale is False
+            assert hb1.supported_job_types == ("mock_noop", "mock_pipeline_simulation")
+            assert hb1.started_at == t0
+            assert hb1.last_heartbeat_at == t0
+            # Sanitized summary never exposes raw worker_id or runtime_metadata.
+            assert not hasattr(hb1, "worker_id")
+            assert not hasattr(hb1, "runtime_metadata")
+
+            # 2. Update same worker to busy with real current_job_id; preserves started_at.
+            clock[0] = t0 + timedelta(seconds=30)
+            hb2 = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="viralflow-worker-host01-abc123",
+                    worker_name="viralflow-worker-local",
+                    status=WorkerStatus.BUSY.value,
+                    current_job_id=enq.job.id,
+                    concurrency_limit=2,
+                    supported_job_types=("mock_noop",),
+                    runtime_metadata={"arch": "arm64"},
+                ),
+            )
+            db.commit()
+            assert hb2.status == WorkerStatus.BUSY.value
+            assert hb2.current_job_id == enq.job.id
+            assert hb2.concurrency_limit == 2
+            assert hb2.started_at == t0
+            assert hb2.last_heartbeat_at == t0 + timedelta(seconds=30)
+
+            # 3. Transition to offline clears current_job_id and reports not online / not stale.
+            clock[0] = t0 + timedelta(seconds=60)
+            hb3 = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="viralflow-worker-host01-abc123",
+                    worker_name="viralflow-worker-local",
+                    status=WorkerStatus.OFFLINE.value,
+                    current_job_id=None,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db.commit()
+            assert hb3.status == WorkerStatus.OFFLINE.value
+            assert hb3.is_online is False
+            assert hb3.is_stale is False
+            assert hb3.started_at == t0
+
+            # 4. Validation failures fail closed without writing partial state.
+            with pytest.raises(JobValidationError, match="current_job_id must be None"):
+                repo.upsert_worker_heartbeat(
+                    db,
+                    UpsertWorkerHeartbeatCommand(
+                        worker_id="w-bad-1",
+                        worker_name="bad",
+                        status=WorkerStatus.IDLE.value,
+                        current_job_id=enq.job.id,
+                    ),
+                )
+            with pytest.raises(JobNotFoundError):
+                repo.upsert_worker_heartbeat(
+                    db,
+                    UpsertWorkerHeartbeatCommand(
+                        worker_id="w-bad-2",
+                        worker_name="bad",
+                        status=WorkerStatus.BUSY.value,
+                        current_job_id=uuid.uuid4(),
+                    ),
+                )
+            with pytest.raises(JobValidationError, match="concurrency_limit"):
+                repo.upsert_worker_heartbeat(
+                    db,
+                    UpsertWorkerHeartbeatCommand(
+                        worker_id="w-bad-3",
+                        worker_name="bad",
+                        status=WorkerStatus.IDLE.value,
+                        concurrency_limit=9,
+                    ),
+                )
+            with pytest.raises(JobValidationError, match="forbidden for security reasons"):
+                repo.upsert_worker_heartbeat(
+                    db,
+                    UpsertWorkerHeartbeatCommand(
+                        worker_id="w-bad-4",
+                        worker_name="bad",
+                        status=WorkerStatus.IDLE.value,
+                        runtime_metadata={"database_url": "postgresql://secret"},
+                    ),
+                )
+            with pytest.raises(JobValidationError, match="started_at"):
+                repo.upsert_worker_heartbeat(
+                    db,
+                    UpsertWorkerHeartbeatCommand(
+                        worker_id="w-bad-5",
+                        worker_name="bad",
+                        status=WorkerStatus.IDLE.value,
+                        started_at=clock[0] + timedelta(seconds=5),
+                    ),
+                )
+    finally:
+        engine.dispose()
+
+
+def test_evaluate_worker_liveness_and_fleet_stale_threshold_boundaries() -> None:
+    """Stale threshold evaluation follows exact >= cutoff and aggregates fleet counts accurately."""
+    observed = datetime(2026, 12, 31, 4, 10, 0, tzinfo=UTC)
+
+    # Exact boundary: observed - 90s is STILL online; 1 microsecond older is stale.
+    assert evaluate_worker_liveness(
+        status=WorkerStatus.IDLE.value,
+        last_heartbeat_at=observed - timedelta(seconds=90),
+        observed_at=observed,
+        stale_threshold_seconds=90,
+    ) == (True, False)
+    assert evaluate_worker_liveness(
+        status=WorkerStatus.IDLE.value,
+        last_heartbeat_at=observed - timedelta(seconds=90, microseconds=1),
+        observed_at=observed,
+        stale_threshold_seconds=90,
+    ) == (False, True)
+    # Cleanly offline worker is neither online nor stale, regardless of age.
+    assert evaluate_worker_liveness(
+        status=WorkerStatus.OFFLINE.value,
+        last_heartbeat_at=observed - timedelta(days=2),
+        observed_at=observed,
+        stale_threshold_seconds=90,
+    ) == (False, False)
+
+    engine, factory = _create_sqlite_queue_session_factory()
+    clock = [observed]
+    repo = JobQueueRepository(
+        policy=QueuePolicyConfig(
+            app_env="development",
+            enable_mock_jobs=True,
+            worker_stale_threshold_seconds=90,
+        ),
+        now_fn=lambda: clock[0],
+    )
+    try:
+        with factory() as db:
+            # Seed 5 workers covering every state: online idle, online busy, online draining, stale busy, offline.
+            clock[0] = observed - timedelta(seconds=10)
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-idle",
+                    worker_name="worker-idle",
+                    status=WorkerStatus.IDLE.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-busy",
+                    worker_name="worker-busy",
+                    status=WorkerStatus.BUSY.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-draining",
+                    worker_name="worker-draining",
+                    status=WorkerStatus.DRAINING.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            clock[0] = observed - timedelta(seconds=95)
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-stale",
+                    worker_name="worker-stale",
+                    status=WorkerStatus.BUSY.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-offline",
+                    worker_name="worker-offline",
+                    status=WorkerStatus.OFFLINE.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db.commit()
+
+            clock[0] = observed
+            fleet = repo.list_worker_heartbeats(db)
+            assert isinstance(fleet, WorkerFleetSummary)
+            assert fleet.observed_at == observed
+            assert fleet.stale_threshold_seconds == 90
+            assert fleet.online_count == 3
+            assert fleet.idle_count == 1
+            assert fleet.busy_count == 1
+            assert fleet.draining_count == 1
+            assert fleet.offline_count == 1
+            assert fleet.stale_count == 1
+            assert len(fleet.items) == 5
+
+            # Tightening stale_threshold_seconds to 5s marks all 4 non-offline workers stale.
+            tight = repo.list_worker_heartbeats(db, stale_threshold_seconds=5)
+            assert tight.online_count == 0
+            assert tight.stale_count == 4
+            assert tight.offline_count == 1
     finally:
         engine.dispose()

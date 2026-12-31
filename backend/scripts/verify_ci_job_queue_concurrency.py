@@ -42,6 +42,7 @@ from app.jobs.contracts import (
     EnqueueJobCommand,
     QueueActorContext,
     QueuePolicyConfig,
+    UpsertWorkerHeartbeatCommand,
 )
 from app.jobs.exceptions import (
     ChannelQueueLimitReachedError,
@@ -62,6 +63,7 @@ from app.models.channel_settings import ChannelSettings
 from app.models.job import Job, JobStatus
 from app.models.job_attempt import JobAttempt, JobAttemptStatus
 from app.models.user import User
+from app.models.worker_heartbeat import WorkerHeartbeat, WorkerStatus
 from scripts.verify_ci_migrations import (
     EXPECTED_HEAD_APP_TABLES,
     EXPECTED_HEAD_UPGRADED_TABLES,
@@ -139,7 +141,12 @@ def _seed_owner_and_channels(
             )
             db.add(ch)
             db.flush()
-            db.add(ChannelSettings(channel_id=ch.id))
+            db.add(
+                ChannelSettings(
+                    channel_id=ch.id,
+                    categories=["comedy_memes"],
+                )
+            )
             channel_ids.append(ch.id)
         db.commit()
         return owner.id, channel_ids
@@ -149,6 +156,23 @@ class _CiNonMockPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     topic: str = Field(default="ci-test", min_length=1, max_length=64)
+
+
+def _build_production_test_registry() -> JobTypeRegistry:
+    """Build a test JobTypeRegistry adding one non-mock registered job type."""
+    return JobTypeRegistry(
+        {
+            **DEFAULT_JOB_TYPE_REGISTRY.all_specs(),
+            "content_plan_v1": JobTypeSpec(
+                job_type="content_plan_v1",
+                payload_model=_CiNonMockPayload,
+                is_simulated=False,
+                counts_toward_daily_generation_quota=False,
+                max_attempts_cap=3,
+                max_timeout_seconds_cap=120,
+            ),
+        }
+    )
 
 
 def _make_dev_repo(**policy_overrides: object) -> JobQueueRepository:
@@ -301,7 +325,7 @@ def scenario_concurrent_identical_enqueue_idempotency(
                     channel_id=ch_id,
                     job_type="mock_noop",
                     idempotency_key="s3-same-key",
-                    input_payload={"note": "identical", "delay_ms": 0},
+                    input_payload={"label": "identical"},
                     priority=60,
                 ),
             )
@@ -345,7 +369,7 @@ def scenario_concurrent_conflicting_enqueue_idempotency(
     repo = _make_dev_repo()
     barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
 
-    def _submit(note: str) -> str:
+    def _submit(label: str) -> str:
         with factory() as db:
             barrier.wait()
             try:
@@ -356,7 +380,7 @@ def scenario_concurrent_conflicting_enqueue_idempotency(
                         channel_id=ch_id,
                         job_type="mock_noop",
                         idempotency_key="s4-conflict-key",
-                        input_payload={"note": note},
+                        input_payload={"label": label},
                     ),
                 )
                 db.commit()
@@ -639,6 +663,7 @@ def scenario_channel_pause_and_archive_racing_with_claim(
                 channel_id=ch_pause_id,
                 job_type="mock_noop",
                 idempotency_key="s9-pause-job",
+                priority=90,
             ),
         )
         repo.enqueue_job(
@@ -648,6 +673,7 @@ def scenario_channel_pause_and_archive_racing_with_claim(
                 channel_id=ch_archive_id,
                 job_type="mock_noop",
                 idempotency_key="s9-archive-job",
+                priority=20,
             ),
         )
         db.commit()
@@ -740,7 +766,7 @@ def scenario_job_expiring_during_lock_contention_not_claimed(
     repo = _make_dev_repo()
 
     base_clock = _db_clock_now(engine)
-    expires_at = base_clock + timedelta(milliseconds=350)
+    expires_at = base_clock + timedelta(milliseconds=1000)
 
     with factory() as db:
         enq = repo.enqueue_job(
@@ -950,19 +976,7 @@ def scenario_production_mode_excludes_previously_queued_mock_jobs(
     factory: sessionmaker[Session],
 ) -> None:
     owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s13-ch",))
-    registry = JobTypeRegistry(
-        specs=(
-            *DEFAULT_JOB_TYPE_REGISTRY.all_specs(),
-            JobTypeSpec(
-                job_type="content_plan_v1",
-                payload_model=_CiNonMockPayload,
-                is_simulated=False,
-                default_timeout_seconds=120,
-                default_max_attempts=3,
-                counts_toward_daily_generation_quota=False,
-            ),
-        )
-    )
+    registry = _build_production_test_registry()
     dev_repo = JobQueueRepository(
         policy=QueuePolicyConfig(app_env="development", enable_mock_jobs=True),
         registry=registry,
@@ -1142,6 +1156,121 @@ def scenario_fairness_priority_aging_and_deterministic_tie_breaking(
         )
 
 
+# ---------------------------------------------------------------------------
+# Scenario 15: Worker heartbeat atomic upsert & stale worker threshold
+# ---------------------------------------------------------------------------
+
+
+def scenario_worker_heartbeat_atomic_upsert_and_stale_threshold(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s15-ch",))
+    repo = _make_dev_repo(worker_stale_threshold_seconds=90)
+
+    with factory() as db:
+        enq = repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor=QueueActorContext(owner_id=owner_id),
+                channel_id=ch_id,
+                job_type="mock_noop",
+                idempotency_key="s15-hb-job",
+            ),
+        )
+        db.commit()
+
+    # 1. Concurrent atomic ON CONFLICT upserts for the same worker_id never race/fail.
+    barrier = threading.Barrier(3, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _upsert_concurrent(idx: int) -> None:
+        with factory() as db:
+            barrier.wait()
+            repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="ci-s15-worker-primary",
+                    worker_name="worker-primary",
+                    status=WorkerStatus.IDLE.value,
+                    concurrency_limit=1,
+                    supported_job_types=("mock_noop",),
+                    runtime_metadata={"arch": "amd64", "seq": idx},
+                ),
+            )
+            db.commit()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for fut in (
+            pool.submit(_upsert_concurrent, 1),
+            pool.submit(_upsert_concurrent, 2),
+            pool.submit(_upsert_concurrent, 3),
+        ):
+            fut.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    # 2. Transition primary worker to busy with real current_job_id, seed stale + offline peers.
+    with factory() as db:
+        primary_before = db.get(WorkerHeartbeat, "ci-s15-worker-primary")
+        _assert(primary_before is not None, "Primary worker heartbeat missing after concurrent upsert.")
+        original_started_at = primary_before.started_at
+
+        busy_summary = repo.upsert_worker_heartbeat(
+            db,
+            UpsertWorkerHeartbeatCommand(
+                worker_id="ci-s15-worker-primary",
+                worker_name="worker-primary",
+                status=WorkerStatus.BUSY.value,
+                current_job_id=enq.job.id,
+                concurrency_limit=1,
+                supported_job_types=("mock_noop",),
+                runtime_metadata={"arch": "amd64"},
+            ),
+        )
+        _assert(
+            busy_summary.is_online and not busy_summary.is_stale and busy_summary.current_job_id == enq.job.id,
+            f"Unexpected busy worker summary: {busy_summary!r}.",
+        )
+        _assert(
+            busy_summary.started_at == original_started_at,
+            "Subsequent heartbeat upsert must preserve original started_at.",
+        )
+
+        # Seed an offline worker and a stale worker (last_heartbeat_at 120s ago > 90s threshold).
+        repo.upsert_worker_heartbeat(
+            db,
+            UpsertWorkerHeartbeatCommand(
+                worker_id="ci-s15-worker-offline",
+                worker_name="worker-offline",
+                status=WorkerStatus.OFFLINE.value,
+                supported_job_types=("mock_noop",),
+            ),
+        )
+        now = _db_clock_now(engine)
+        stale_ts = now - timedelta(seconds=120)
+        db.add(
+            WorkerHeartbeat(
+                worker_id="ci-s15-worker-stale",
+                worker_name="worker-stale",
+                status=WorkerStatus.IDLE.value,
+                current_job_id=None,
+                concurrency_limit=1,
+                supported_job_types=["mock_noop"],
+                runtime_metadata={"arch": "arm64"},
+                started_at=stale_ts - timedelta(minutes=5),
+                last_heartbeat_at=stale_ts,
+                updated_at=stale_ts,
+            )
+        )
+        db.commit()
+
+        fleet = repo.list_worker_heartbeats(db)
+        _assert(fleet.online_count == 1, f"Expected 1 online worker, got {fleet.online_count}.")
+        _assert(fleet.busy_count == 1, f"Expected 1 busy worker, got {fleet.busy_count}.")
+        _assert(fleet.idle_count == 0, f"Expected 0 online idle workers, got {fleet.idle_count}.")
+        _assert(fleet.offline_count == 1, f"Expected 1 offline worker, got {fleet.offline_count}.")
+        _assert(fleet.stale_count == 1, f"Expected 1 stale worker, got {fleet.stale_count}.")
+        _assert(len(fleet.items) == 3, f"Expected 3 fleet items, got {len(fleet.items)}.")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     (
         "concurrent_claim_single_job_two_workers",
@@ -1198,6 +1327,10 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "fairness_priority_aging_and_deterministic_tie_breaking",
         scenario_fairness_priority_aging_and_deterministic_tie_breaking,
+    ),
+    (
+        "worker_heartbeat_atomic_upsert_and_stale_threshold",
+        scenario_worker_heartbeat_atomic_upsert_and_stale_threshold,
     ),
 )
 

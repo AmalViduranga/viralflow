@@ -8,7 +8,7 @@ enforce identical safety guarantees.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import math
@@ -19,7 +19,13 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
-from app.jobs.contracts import QueuePolicyConfig
+from app.jobs.contracts import (
+    DEFAULT_WORKER_STALE_THRESHOLD_SECONDS,
+    MAX_WORKER_STALE_THRESHOLD_SECONDS,
+    MIN_WORKER_STALE_THRESHOLD_SECONDS,
+    QueuePolicyConfig,
+    ensure_utc_datetime,
+)
 from app.jobs.exceptions import (
     JobPayloadTooLargeError,
     JobValidationError,
@@ -33,6 +39,7 @@ from app.models.job import (
     JOB_INPUT_PAYLOAD_DB_TEXT_MAX_BYTES,
     JOB_TYPE_REGEX,
 )
+from app.models.worker_heartbeat import WorkerStatus
 
 # Payload structural & numeric safety bounds.
 MAX_JSON_DEPTH = 8
@@ -317,6 +324,10 @@ class JobTypeRegistry:
     def is_registered(self, job_type: str) -> bool:
         return job_type in self._specs
 
+    def all_specs(self) -> dict[str, JobTypeSpec]:
+        """Return a shallow copy of registered job-type specifications."""
+        return dict(self._specs)
+
     def validate_for_enqueue(
         self,
         *,
@@ -506,3 +517,52 @@ class Milestone05NoopQuotaPolicy:
         # Future Milestones 06-09 implement channel-local day counting here using
         # ZoneInfo(settings.timezone) and settings.daily_generation_limit.
         return
+
+
+# ---------------------------------------------------------------------------
+# Stale Worker Threshold Evaluation (VF-039 / docs/api/jobs-api.md §4.2)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_worker_liveness(
+    *,
+    status: str,
+    last_heartbeat_at: datetime,
+    observed_at: datetime,
+    stale_threshold_seconds: int = DEFAULT_WORKER_STALE_THRESHOLD_SECONDS,
+) -> tuple[bool, bool]:
+    """Evaluate ``(is_online, is_stale)`` for a persisted worker heartbeat row.
+
+    Contract (``docs/api/jobs-api.md`` §4.2):
+    - ``is_online`` is ``True`` iff ``status IN ('idle', 'busy', 'draining')``
+      AND ``last_heartbeat_at >= observed_at - timedelta(seconds=stale_threshold_seconds)``.
+    - Workers with ``status == 'offline'`` report ``is_online=False, is_stale=False``.
+    - Workers with an active status whose heartbeat is older than the threshold
+      report ``is_online=False, is_stale=True``.
+    """
+    valid_statuses = {member.value for member in WorkerStatus}
+    if status not in valid_statuses:
+        raise JobValidationError(f"Invalid worker status: {status!r}.")
+    if not (
+        MIN_WORKER_STALE_THRESHOLD_SECONDS
+        <= stale_threshold_seconds
+        <= MAX_WORKER_STALE_THRESHOLD_SECONDS
+    ):
+        raise JobValidationError(
+            f"stale_threshold_seconds must be between "
+            f"{MIN_WORKER_STALE_THRESHOLD_SECONDS} and {MAX_WORKER_STALE_THRESHOLD_SECONDS}."
+        )
+
+    try:
+        hb_utc = ensure_utc_datetime(last_heartbeat_at, field_name="last_heartbeat_at")
+        obs_utc = ensure_utc_datetime(observed_at, field_name="observed_at")
+    except ValueError as exc:
+        raise JobValidationError(str(exc)) from None
+
+    if status == WorkerStatus.OFFLINE.value:
+        return False, False
+
+    cutoff = obs_utc - timedelta(seconds=stale_threshold_seconds)
+    if hb_utc < cutoff:
+        return False, True
+    return True, False

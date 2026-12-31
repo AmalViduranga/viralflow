@@ -14,6 +14,7 @@ Verifies that ``backend/scripts/verify_ci_job_queue_concurrency.py``:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -21,8 +22,16 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.jobs.contracts import QueuePolicyConfig
+from app.jobs.policies import DEFAULT_JOB_TYPE_REGISTRY
+from app.models.channel import Channel
+from app.models.channel_settings import ChannelSettings
+from app.models.user import User
 from scripts import verify_ci_job_queue_concurrency as verifier
 from scripts.verify_ci_migrations import (
     EXPECTED_HEAD_APP_TABLES,
@@ -50,6 +59,7 @@ EXPECTED_SCENARIO_NAMES: tuple[str, ...] = (
     "short_timeout_clamps_lease_expiry",
     "production_mode_excludes_previously_queued_mock_jobs",
     "fairness_priority_aging_and_deterministic_tie_breaking",
+    "worker_heartbeat_atomic_upsert_and_stale_threshold",
 )
 
 
@@ -104,10 +114,10 @@ def test_job_queue_concurrency_verifier_fails_closed_outside_ci_never_skips(
     assert expected_fragment in combined
 
 
-def test_job_queue_scenario_registry_covers_all_14_required_vf039_scenarios() -> None:
+def test_job_queue_scenario_registry_covers_all_15_required_vf039_scenarios() -> None:
     names = tuple(name for name, _ in verifier.SCENARIOS)
     assert names == EXPECTED_SCENARIO_NAMES
-    assert len(set(names)) == 14
+    assert len(set(names)) == 15
     for name, fn in verifier.SCENARIOS:
         assert callable(fn), f"Scenario {name!r} must be callable."
 
@@ -234,3 +244,155 @@ def test_authorized_scenario_failure_runs_cleanup_and_preserves_primary_error(
     )
     assert "RuntimeError" in capsys.readouterr().err
     mock_engine.dispose.assert_called_once()
+
+
+def test_seed_owner_and_channels_populates_all_required_not_null_columns() -> None:
+    """Regression test for CI Run #31: _seed_owner_and_channels populates non-null categories."""
+    orig_bind = postgresql.ARRAY.bind_processor
+    orig_result = postgresql.ARRAY.result_processor
+
+    def _patched_bind(self: postgresql.ARRAY[object], dialect: object) -> object:
+        if getattr(dialect, "name", "") == "sqlite":
+            return lambda value: json.dumps(list(value)) if value is not None else None
+        return orig_bind(self, dialect)
+
+    def _patched_result(
+        self: postgresql.ARRAY[object], dialect: object, coltype: object
+    ) -> object:
+        if getattr(dialect, "name", "") == "sqlite":
+            return lambda value: json.loads(value) if isinstance(value, str) else value
+        return orig_result(self, dialect, coltype)
+
+    engine = create_engine("sqlite:///:memory:")
+    event.listen(
+        engine,
+        "connect",
+        lambda dbapi_conn, _record: dbapi_conn.execute("PRAGMA foreign_keys = ON"),
+    )
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE users (
+                        id CHAR(32) PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT 1,
+                        last_login_at DATETIME,
+                        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE channels (
+                        id CHAR(32) PRIMARY KEY,
+                        owner_id CHAR(32) NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+                        slug TEXT NOT NULL UNIQUE,
+                        display_name TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'draft',
+                        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        description TEXT,
+                        branding_config JSON NOT NULL DEFAULT '{}',
+                        activated_at DATETIME,
+                        paused_at DATETIME,
+                        archived_at DATETIME,
+                        version INTEGER NOT NULL DEFAULT 1
+                    )
+                    """
+                )
+            )
+            # Mirrors PostgreSQL NOT NULL with NO default on categories!
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE channel_settings (
+                        channel_id CHAR(32) PRIMARY KEY REFERENCES channels(id) ON DELETE RESTRICT,
+                        language TEXT NOT NULL DEFAULT 'en',
+                        timezone TEXT NOT NULL DEFAULT 'Asia/Colombo',
+                        categories JSON NOT NULL,
+                        daily_target INTEGER NOT NULL DEFAULT 2,
+                        time_windows JSON NOT NULL DEFAULT '[]',
+                        retention_hours INTEGER NOT NULL DEFAULT 24,
+                        auto_publish BOOLEAN NOT NULL DEFAULT 0,
+                        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        target_regions JSON NOT NULL DEFAULT '["US"]',
+                        custom_niches JSON NOT NULL DEFAULT '[]',
+                        automation_mode TEXT NOT NULL DEFAULT 'manual',
+                        auto_generate BOOLEAN NOT NULL DEFAULT 0,
+                        require_manual_review BOOLEAN NOT NULL DEFAULT 1,
+                        daily_generation_limit INTEGER NOT NULL DEFAULT 3,
+                        min_duration_seconds INTEGER NOT NULL DEFAULT 20,
+                        target_duration_seconds INTEGER NOT NULL DEFAULT 35,
+                        max_duration_seconds INTEGER NOT NULL DEFAULT 55,
+                        schedule_optimization_enabled BOOLEAN NOT NULL DEFAULT 0,
+                        content_preferences JSON NOT NULL DEFAULT '{}',
+                        media_preferences JSON NOT NULL DEFAULT '{}',
+                        version INTEGER NOT NULL DEFAULT 1
+                    )
+                    """
+                )
+            )
+
+        factory = sessionmaker(bind=engine, class_=Session, autoflush=False, expire_on_commit=False)
+        with (
+            patch.object(postgresql.ARRAY, "bind_processor", _patched_bind),
+            patch.object(postgresql.ARRAY, "result_processor", _patched_result),
+        ):
+            owner_id, ch_ids = verifier._seed_owner_and_channels(
+                factory, slugs=("ci-reg-ch1", "ci-reg-ch2")
+            )
+            with factory() as db:
+                owner = db.get(User, owner_id)
+                assert owner is not None
+                for cid in ch_ids:
+                    channel = db.get(Channel, cid)
+                    settings = db.get(ChannelSettings, cid)
+                    assert channel is not None and settings is not None
+                    assert isinstance(settings.categories, list) and len(settings.categories) >= 1
+                    # Verify every non-nullable ORM column on ChannelSettings is populated.
+                    for col in ChannelSettings.__table__.columns:
+                        if not col.nullable:
+                            assert getattr(settings, col.name) is not None, (
+                                f"ChannelSettings.{col.name} must not be None."
+                            )
+    finally:
+        engine.dispose()
+
+
+def test_verifier_payloads_and_production_registry_validate_strictly() -> None:
+    """Regression test: verifier payloads and Scenario 13 registry pass strict validation."""
+    dev_policy = QueuePolicyConfig(app_env="development", enable_mock_jobs=True)
+    prod_policy = QueuePolicyConfig(app_env="production", enable_mock_jobs=False)
+
+    # Validate Scenario 3 & 4 mock_noop payloads against DEFAULT_JOB_TYPE_REGISTRY.
+    for payload in ({"label": "identical"}, {"label": "payload-a"}, {"label": "payload-b"}):
+        spec, canonical = DEFAULT_JOB_TYPE_REGISTRY.validate_for_enqueue(
+            job_type="mock_noop",
+            raw_payload=payload,
+            max_attempts=3,
+            timeout_seconds=300,
+            policy=dev_policy,
+        )
+        assert spec.job_type == "mock_noop"
+        assert canonical == payload
+
+    # Validate Scenario 13 custom registry builds cleanly and accepts content_plan_v1 in prod.
+    prod_registry = verifier._build_production_test_registry()
+    assert prod_registry.is_registered("mock_noop")
+    assert prod_registry.is_registered("content_plan_v1")
+    spec_real, canonical_real = prod_registry.validate_for_enqueue(
+        job_type="content_plan_v1",
+        raw_payload={"topic": "prod-check"},
+        max_attempts=3,
+        timeout_seconds=120,
+        policy=prod_policy,
+    )
+    assert spec_real.job_type == "content_plan_v1"
+    assert canonical_real == {"topic": "prod-check"}

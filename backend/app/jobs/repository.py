@@ -35,6 +35,7 @@ import hmac
 import uuid
 
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,9 @@ from app.jobs.contracts import (
     MIN_LEASE_SECONDS,
     QueueCountsSummary,
     QueuePolicyConfig,
+    UpsertWorkerHeartbeatCommand,
+    WorkerFleetSummary,
+    WorkerHeartbeatSummary,
     ensure_utc_datetime,
 )
 from app.jobs.exceptions import (
@@ -72,7 +76,9 @@ from app.jobs.policies import (
     JobTypeRegistry,
     Milestone05NoopQuotaPolicy,
     compute_request_fingerprint,
+    evaluate_worker_liveness,
     is_mock_job_type,
+    validate_and_canonicalize_json_object,
     validate_idempotency_key,
     validate_worker_identity,
 )
@@ -81,6 +87,12 @@ from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import ChannelSettings
 from app.models.job import ACTIVE_JOB_STATUSES, JOB_TYPE_REGEX, Job, JobStatus
 from app.models.job_attempt import JobAttempt, JobAttemptStatus
+from app.models.worker_heartbeat import (
+    WORKER_RUNTIME_METADATA_APP_MAX_BYTES,
+    WORKER_RUNTIME_METADATA_DB_TEXT_MAX_BYTES,
+    WorkerHeartbeat,
+    WorkerStatus,
+)
 
 # Transaction-scoped PostgreSQL advisory lock key for global enqueue capacity checks.
 # Never use session-scoped advisory locks on pooled connections.
@@ -960,3 +972,269 @@ class JobQueueRepository:
             raise
         except SQLAlchemyError:
             raise JobQueueStorageUnavailableError() from None
+
+    # -----------------------------------------------------------------------
+    # Worker Heartbeat Persistence & Stale Worker Evaluation (VF-039)
+    # -----------------------------------------------------------------------
+
+    def upsert_worker_heartbeat(
+        self,
+        db: Session,
+        command: UpsertWorkerHeartbeatCommand,
+    ) -> WorkerHeartbeatSummary:
+        """Atomically insert or update a worker liveness row in ``worker_heartbeats``.
+
+        Caller owns ``db.commit()`` / ``db.rollback()``. Returns a sanitized
+        ``WorkerHeartbeatSummary`` omitting raw ``worker_id`` and ``runtime_metadata``.
+        """
+        worker_id, worker_name = validate_worker_identity(
+            worker_id=command.worker_id,
+            worker_name=command.worker_name,
+        )
+
+        valid_statuses = {member.value for member in WorkerStatus}
+        if command.status not in valid_statuses:
+            raise JobValidationError(f"Invalid worker status: {command.status!r}.")
+
+        if (
+            command.status in {WorkerStatus.IDLE.value, WorkerStatus.OFFLINE.value}
+            and command.current_job_id is not None
+        ):
+            raise JobValidationError(
+                "current_job_id must be None when worker status is 'idle' or 'offline'."
+            )
+
+        if not (1 <= command.concurrency_limit <= 8):
+            raise JobValidationError("concurrency_limit must be between 1 and 8.")
+
+        unique_types: list[str] = []
+        seen_types: set[str] = set()
+        for raw_type in command.supported_job_types:
+            if not isinstance(raw_type, str) or not JOB_TYPE_REGEX.fullmatch(raw_type):
+                raise JobValidationError(
+                    f"Invalid supported job type format: {raw_type!r}."
+                )
+            if raw_type not in seen_types:
+                seen_types.add(raw_type)
+                unique_types.append(raw_type)
+        if len(unique_types) > 100:
+            raise JobValidationError("supported_job_types cannot exceed 100 entries.")
+
+        canonical_metadata = validate_and_canonicalize_json_object(
+            command.runtime_metadata,
+            app_max_bytes=WORKER_RUNTIME_METADATA_APP_MAX_BYTES,
+            db_text_max_bytes=WORKER_RUNTIME_METADATA_DB_TEXT_MAX_BYTES,
+            field_name="runtime_metadata",
+        )
+
+        explicit_started_at: datetime | None = None
+        if command.started_at is not None:
+            try:
+                explicit_started_at = ensure_utc_datetime(
+                    command.started_at, field_name="started_at"
+                )
+            except ValueError as exc:
+                raise JobValidationError(str(exc)) from None
+
+        try:
+            if command.current_job_id is not None:
+                job_exists = db.execute(
+                    select(Job.id).where(Job.id == command.current_job_id)
+                ).scalar_one_or_none()
+                if job_exists is None:
+                    raise JobNotFoundError()
+
+            db_now = _get_db_now(db, self._now_fn)
+            effective_started_at = explicit_started_at if explicit_started_at is not None else db_now
+            if effective_started_at > db_now:
+                raise JobValidationError("started_at cannot be later than current database time.")
+
+            if _is_postgresql(db):
+                insert_stmt = pg_insert(WorkerHeartbeat).values(
+                    worker_id=worker_id,
+                    worker_name=worker_name,
+                    status=command.status,
+                    current_job_id=command.current_job_id,
+                    concurrency_limit=command.concurrency_limit,
+                    supported_job_types=unique_types,
+                    runtime_metadata=canonical_metadata,
+                    started_at=effective_started_at,
+                    last_heartbeat_at=db_now,
+                    updated_at=db_now,
+                )
+                update_values: dict[str, object] = {
+                    "worker_name": insert_stmt.excluded.worker_name,
+                    "status": insert_stmt.excluded.status,
+                    "current_job_id": insert_stmt.excluded.current_job_id,
+                    "concurrency_limit": insert_stmt.excluded.concurrency_limit,
+                    "supported_job_types": insert_stmt.excluded.supported_job_types,
+                    "runtime_metadata": insert_stmt.excluded.runtime_metadata,
+                    "last_heartbeat_at": db_now,
+                    "updated_at": db_now,
+                }
+                if explicit_started_at is not None:
+                    update_values["started_at"] = explicit_started_at
+                else:
+                    # Preserve original process startup timestamp while ensuring
+                    # last_heartbeat_at >= started_at always holds.
+                    update_values["started_at"] = func.least(
+                        WorkerHeartbeat.started_at,
+                        db_now,
+                    )
+
+                upsert_stmt = insert_stmt.on_conflict_do_update(
+                    index_elements=[WorkerHeartbeat.worker_id],
+                    set_=update_values,
+                ).returning(WorkerHeartbeat)
+                row = db.execute(
+                    upsert_stmt,
+                    execution_options={"populate_existing": True},
+                ).scalar_one()
+            else:
+                row = db.get(WorkerHeartbeat, worker_id)
+                if row is None:
+                    row = WorkerHeartbeat(
+                        worker_id=worker_id,
+                        worker_name=worker_name,
+                        status=command.status,
+                        current_job_id=command.current_job_id,
+                        concurrency_limit=command.concurrency_limit,
+                        supported_job_types=unique_types,
+                        runtime_metadata=canonical_metadata,
+                        started_at=effective_started_at,
+                        last_heartbeat_at=db_now,
+                        updated_at=db_now,
+                    )
+                    db.add(row)
+                else:
+                    row.worker_name = worker_name
+                    row.status = command.status
+                    row.current_job_id = command.current_job_id
+                    row.concurrency_limit = command.concurrency_limit
+                    row.supported_job_types = unique_types
+                    row.runtime_metadata = canonical_metadata
+                    if explicit_started_at is not None:
+                        row.started_at = explicit_started_at
+                    else:
+                        existing_started = _coerce_utc(row.started_at) or db_now
+                        row.started_at = min(existing_started, db_now)
+                    row.last_heartbeat_at = db_now
+                    row.updated_at = db_now
+                db.flush()
+
+            return _to_worker_heartbeat_summary(
+                row,
+                observed_at=db_now,
+                stale_threshold_seconds=self._policy.worker_stale_threshold_seconds,
+            )
+        except JobQueueError:
+            raise
+        except SQLAlchemyError:
+            raise JobQueueStorageUnavailableError() from None
+
+    def list_worker_heartbeats(
+        self,
+        db: Session,
+        *,
+        stale_threshold_seconds: int | None = None,
+        limit: int = 50,
+    ) -> WorkerFleetSummary:
+        """Return bounded sanitized worker heartbeats evaluated against stale threshold."""
+        if not (1 <= limit <= 100):
+            raise JobValidationError("limit must be between 1 and 100.")
+        threshold = (
+            stale_threshold_seconds
+            if stale_threshold_seconds is not None
+            else self._policy.worker_stale_threshold_seconds
+        )
+        # Validate threshold eagerly even when 0 worker rows exist.
+        evaluate_worker_liveness(
+            status=WorkerStatus.OFFLINE.value,
+            last_heartbeat_at=datetime(2026, 1, 1, tzinfo=UTC),
+            observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+            stale_threshold_seconds=threshold,
+        )
+
+        try:
+            observed_at = _get_db_now(db, self._now_fn)
+            rows = (
+                db.execute(
+                    select(WorkerHeartbeat)
+                    .order_by(
+                        WorkerHeartbeat.last_heartbeat_at.desc(),
+                        WorkerHeartbeat.worker_name.asc(),
+                    )
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+            items = tuple(
+                _to_worker_heartbeat_summary(
+                    row,
+                    observed_at=observed_at,
+                    stale_threshold_seconds=threshold,
+                )
+                for row in rows
+            )
+            online_count = sum(1 for item in items if item.is_online)
+            busy_count = sum(
+                1 for item in items if item.is_online and item.status == WorkerStatus.BUSY.value
+            )
+            idle_count = sum(
+                1 for item in items if item.is_online and item.status == WorkerStatus.IDLE.value
+            )
+            draining_count = sum(
+                1
+                for item in items
+                if item.is_online and item.status == WorkerStatus.DRAINING.value
+            )
+            offline_count = sum(
+                1 for item in items if item.status == WorkerStatus.OFFLINE.value
+            )
+            stale_count = sum(1 for item in items if item.is_stale)
+
+            return WorkerFleetSummary(
+                online_count=online_count,
+                busy_count=busy_count,
+                idle_count=idle_count,
+                draining_count=draining_count,
+                offline_count=offline_count,
+                stale_count=stale_count,
+                stale_threshold_seconds=threshold,
+                observed_at=observed_at,
+                items=items,
+            )
+        except JobQueueError:
+            raise
+        except SQLAlchemyError:
+            raise JobQueueStorageUnavailableError() from None
+
+
+def _to_worker_heartbeat_summary(
+    row: WorkerHeartbeat,
+    *,
+    observed_at: datetime,
+    stale_threshold_seconds: int,
+) -> WorkerHeartbeatSummary:
+    started_at = _coerce_utc(row.started_at) or observed_at
+    last_heartbeat_at = _coerce_utc(row.last_heartbeat_at) or observed_at
+    updated_at = _coerce_utc(row.updated_at) or observed_at
+    is_online, is_stale = evaluate_worker_liveness(
+        status=row.status,
+        last_heartbeat_at=last_heartbeat_at,
+        observed_at=observed_at,
+        stale_threshold_seconds=stale_threshold_seconds,
+    )
+    return WorkerHeartbeatSummary(
+        worker_name=row.worker_name,
+        status=row.status,
+        is_online=is_online,
+        is_stale=is_stale,
+        concurrency_limit=row.concurrency_limit,
+        supported_job_types=tuple(row.supported_job_types or ()),
+        current_job_id=row.current_job_id,
+        started_at=started_at,
+        last_heartbeat_at=last_heartbeat_at,
+        updated_at=updated_at,
+    )

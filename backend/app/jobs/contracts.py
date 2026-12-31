@@ -26,6 +26,9 @@ DEFAULT_LEASE_SECONDS = 90
 MIN_LEASE_SECONDS = 5
 MAX_LEASE_SECONDS = 900
 DEFAULT_PRIORITY_AGING_STEP_SECONDS = 300
+DEFAULT_WORKER_STALE_THRESHOLD_SECONDS = 90
+MIN_WORKER_STALE_THRESHOLD_SECONDS = 5
+MAX_WORKER_STALE_THRESHOLD_SECONDS = 3600
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 50
 
@@ -46,6 +49,7 @@ class QueuePolicyConfig:
     max_active_per_channel: int = DEFAULT_MAX_ACTIVE_PER_CHANNEL
     default_lease_seconds: int = DEFAULT_LEASE_SECONDS
     priority_aging_step_seconds: int = DEFAULT_PRIORITY_AGING_STEP_SECONDS
+    worker_stale_threshold_seconds: int = DEFAULT_WORKER_STALE_THRESHOLD_SECONDS
     app_env: str = "development"
     enable_mock_jobs: bool = False
 
@@ -80,6 +84,15 @@ class QueuePolicyConfig:
         if not (60 <= self.priority_aging_step_seconds <= 86_400):
             raise InvalidQueueConfigurationError(
                 "priority_aging_step_seconds must be between 60 and 86400."
+            )
+        if not (
+            MIN_WORKER_STALE_THRESHOLD_SECONDS
+            <= self.worker_stale_threshold_seconds
+            <= MAX_WORKER_STALE_THRESHOLD_SECONDS
+        ):
+            raise InvalidQueueConfigurationError(
+                f"worker_stale_threshold_seconds must be between "
+                f"{MIN_WORKER_STALE_THRESHOLD_SECONDS} and {MAX_WORKER_STALE_THRESHOLD_SECONDS}."
             )
 
     @property
@@ -304,3 +317,51 @@ class QueueCountsSummary:
     @property
     def in_flight_count(self) -> int:
         return self.running + self.cancel_requested
+
+
+@dataclass(frozen=True, slots=True)
+class UpsertWorkerHeartbeatCommand:
+    """Validated repository command for persisting a worker liveness heartbeat."""
+
+    worker_id: str
+    worker_name: str
+    status: str = "idle"
+    current_job_id: uuid.UUID | None = None
+    concurrency_limit: int = 1
+    supported_job_types: tuple[str, ...] = ()
+    runtime_metadata: dict[str, Any] = field(default_factory=dict)
+    started_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerHeartbeatSummary:
+    """Sanitized administrator-facing worker heartbeat status.
+
+    Intentionally omits raw internal ``worker_id`` and ``runtime_metadata``.
+    """
+
+    worker_name: str
+    status: str
+    is_online: bool
+    is_stale: bool
+    concurrency_limit: int
+    supported_job_types: tuple[str, ...]
+    current_job_id: uuid.UUID | None
+    started_at: datetime
+    last_heartbeat_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerFleetSummary:
+    """Aggregate worker availability and sanitized liveness snapshot."""
+
+    online_count: int
+    busy_count: int
+    idle_count: int
+    draining_count: int
+    offline_count: int
+    stale_count: int
+    stale_threshold_seconds: int
+    observed_at: datetime
+    items: tuple[WorkerHeartbeatSummary, ...]
