@@ -12,6 +12,7 @@ from app import APP_DESCRIPTION, APP_TITLE, APP_VERSION
 from app.api.routes.auth import AUTH_ROUTER_PREFIX, NO_STORE_HEADERS, router as auth_router
 from app.api.routes.channels import CHANNELS_ROUTER_PREFIX, router as channels_router
 from app.api.routes.health import router as health_router
+from app.api.routes.jobs import JOBS_ROUTER_PREFIX, router as jobs_router
 from app.auth.cookies import AuthCookieConfig
 from app.auth.sessions import SessionService
 from app.core.config import Settings, get_settings
@@ -57,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.password_hashing_service = None
     application.state.mfa_service = None
     application.state.rate_limit_service = None
+    application.state.job_mutation_rate_limiter = None
     application.state.trusted_origins = resolved_settings.trusted_origins_list
     application.state.trusted_proxies = resolved_settings.trusted_proxy_networks
 
@@ -67,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
+            "Idempotency-Key",
             "X-CSRF-Token",
             "X-ViralFlow-Background-Poll",
         ],
@@ -90,7 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         headers = (
             dict(NO_STORE_HEADERS)
             if request.url.path.startswith(
-                (AUTH_ROUTER_PREFIX, CHANNELS_ROUTER_PREFIX)
+                (AUTH_ROUTER_PREFIX, CHANNELS_ROUTER_PREFIX, JOBS_ROUTER_PREFIX)
             )
             else None
         )
@@ -103,6 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router)
     application.include_router(auth_router)
     application.include_router(channels_router)
+    application.include_router(jobs_router)
 
     logger.info(
         "Initialized %s v%s (env=%s, docs_enabled=%s)",

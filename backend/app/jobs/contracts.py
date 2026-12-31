@@ -220,6 +220,7 @@ class JobAttemptSummary:
     error_message: str | None
     retryable: bool | None
     result_summary: dict[str, Any] | None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +253,8 @@ class JobSummary:
     created_at: datetime
     updated_at: datetime
     version: int
+    idempotency_key: str = ""
+    execution_deadline_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +266,7 @@ class JobDetail:
     input_payload: dict[str, Any]
     result_payload: dict[str, Any] | None
     attempts: tuple[JobAttemptSummary, ...]
+    latest_retry_job_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +276,16 @@ class EnqueueJobResult:
     job: JobSummary
     idempotent_replay: bool
     channel_status_warning: str | None = None
+
+
+VALID_JOB_LIST_SORTS: frozenset[str] = frozenset(
+    {
+        "created_at_desc",
+        "created_at_asc",
+        "priority_desc",
+        "scheduled_for_asc",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,12 +299,15 @@ class JobListFilters:
     created_before: datetime | None = None
     limit: int = DEFAULT_LIST_LIMIT
     offset: int = 0
+    sort: str = "created_at_desc"
 
     def __post_init__(self) -> None:
         if self.limit < 1 or self.limit > MAX_LIST_LIMIT:
             raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
         if self.offset < 0:
             raise ValueError("offset must be >= 0.")
+        if self.sort not in VALID_JOB_LIST_SORTS:
+            raise ValueError(f"Invalid job sort order: {self.sort!r}.")
         valid_statuses = {status.value for status in JobStatus}
         if self.statuses is not None:
             for st in self.statuses:

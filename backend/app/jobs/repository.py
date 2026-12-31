@@ -196,17 +196,20 @@ def _to_job_summary(
         created_at=_coerce_utc(job.created_at) or datetime.now(UTC),
         updated_at=_coerce_utc(job.updated_at) or datetime.now(UTC),
         version=job.version,
+        idempotency_key=job.idempotency_key,
+        execution_deadline_at=_coerce_utc(job.execution_deadline_at),
     )
 
 
 def _to_attempt_summary(attempt: JobAttempt) -> JobAttemptSummary:
     """Project a JobAttempt ORM instance omitting lease_token and raw worker_id."""
+    started_at = _coerce_utc(attempt.started_at) or datetime.now(UTC)
     return JobAttemptSummary(
         id=attempt.id,
         attempt_number=attempt.attempt_number,
         worker_name=attempt.worker_name,
         status=attempt.status,
-        started_at=_coerce_utc(attempt.started_at) or datetime.now(UTC),
+        started_at=started_at,
         finished_at=_coerce_utc(attempt.finished_at),
         duration_ms=attempt.duration_ms,
         error_code=attempt.error_code,
@@ -215,6 +218,7 @@ def _to_attempt_summary(attempt: JobAttempt) -> JobAttemptSummary:
         result_summary=dict(attempt.result_summary)
         if attempt.result_summary is not None
         else None,
+        created_at=_coerce_utc(attempt.created_at) or started_at,
     )
 
 
@@ -851,6 +855,15 @@ class JobQueueRepository:
                 .scalars()
                 .all()
             )
+            latest_retry_job_id = db.execute(
+                select(Job.id)
+                .where(
+                    Job.channel_id == job.channel_id,
+                    Job.retried_from_job_id == job.id,
+                )
+                .order_by(Job.created_at.desc(), Job.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
             return JobDetail(
                 summary=_to_job_summary(
                     job,
@@ -863,6 +876,7 @@ class JobQueueRepository:
                 if job.result_payload is not None
                 else None,
                 attempts=tuple(_to_attempt_summary(a) for a in attempt_rows),
+                latest_retry_job_id=latest_retry_job_id,
             )
         except JobQueueError:
             raise
@@ -892,6 +906,14 @@ class JobQueueRepository:
         try:
             conditions = [Channel.owner_id == owner_id]
             if effective_filters.channel_id is not None:
+                owned_channel = db.execute(
+                    select(Channel.id).where(
+                        Channel.id == effective_filters.channel_id,
+                        Channel.owner_id == owner_id,
+                    )
+                ).scalar_one_or_none()
+                if owned_channel is None:
+                    raise JobChannelNotFoundError()
                 conditions.append(Job.channel_id == effective_filters.channel_id)
             if effective_filters.statuses:
                 conditions.append(Job.status.in_(effective_filters.statuses))
@@ -901,6 +923,15 @@ class JobQueueRepository:
                 conditions.append(Job.created_at >= effective_filters.created_after)
             if effective_filters.created_before is not None:
                 conditions.append(Job.created_at <= effective_filters.created_before)
+
+            if effective_filters.sort == "created_at_asc":
+                order_clause = (Job.created_at.asc(), Job.id.asc())
+            elif effective_filters.sort == "priority_desc":
+                order_clause = (Job.priority.desc(), Job.created_at.desc(), Job.id.desc())
+            elif effective_filters.sort == "scheduled_for_asc":
+                order_clause = (Job.scheduled_for.asc(), Job.id.asc())
+            else:
+                order_clause = (Job.created_at.desc(), Job.id.desc())
 
             total = int(
                 db.execute(
@@ -913,7 +944,7 @@ class JobQueueRepository:
                 select(Job, Channel.slug, Channel.display_name)
                 .join(Channel, Channel.id == Job.channel_id)
                 .where(*conditions)
-                .order_by(Job.created_at.desc(), Job.id.desc())
+                .order_by(*order_clause)
                 .limit(effective_filters.limit)
                 .offset(effective_filters.offset)
             ).all()
@@ -931,6 +962,8 @@ class JobQueueRepository:
                 limit=effective_filters.limit,
                 offset=effective_filters.offset,
             )
+        except JobQueueError:
+            raise
         except SQLAlchemyError:
             raise JobQueueStorageUnavailableError() from None
 

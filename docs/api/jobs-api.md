@@ -1,7 +1,8 @@
 # Background Jobs & Worker Monitoring REST API Contract (`/api/v1/jobs`)
 
-> **Status:** Planned Milestone 05 API specification (**VF-037**).
-> - **Implemented:** None yet. Planned for backend implementation in **`VF-043`** (`#48`), frontend integration in **`VF-044`** (`#49`), and controlled mock E2E verification in **`VF-045`** (`#50`).
+> **Status:** Backend REST API **implemented** in **`VF-043`** (`#48`) on `feature/job-queue-ai-worker`.
+> - **Implemented:** All six `/api/v1/jobs*` backend endpoints (`backend/app/api/routes/jobs.py`), centralized job policy/rate-limit/mock-gate settings (`backend/app/core/config.py`, `backend/.env.example`), `NO_STORE_HEADERS` `422` validation redaction (`backend/app/main.py`), and offline + PostgreSQL 17 integration tests.
+> - **Planned Next:** Frontend Jobs & Worker Dashboard UI in **`VF-044`** (`#49`) and concrete non-production mock execution pipeline handlers in **`VF-045`** (`#50`).
 > - **Not Operational Yet:** Real AI generation, TTS, FFmpeg rendering, OAuth publishing, and analytics job triggers belong to Milestones 06–14 and are intentionally excluded from Milestone 05.
 
 ---
@@ -172,12 +173,15 @@ Returns lightweight queue totals, capacity usage, worker liveness summary, and t
       "busy_count": 1,
       "idle_count": 0,
       "draining_count": 0,
+      "offline_count": 0,
+      "stale_count": 0,
       "stale_threshold_seconds": 90,
       "items": [
         {
           "worker_name": "viralflow-worker-local",
           "status": "busy",
           "is_online": true,
+          "is_stale": false,
           "concurrency_limit": 1,
           "supported_job_types": ["mock_noop", "mock_pipeline_simulation"],
           "current_job_id": "6f3e8c1a-4b2d-4c9e-8a1f-1234567890ab",
@@ -191,7 +195,7 @@ Returns lightweight queue totals, capacity usage, worker liveness summary, and t
     "observed_at": "2026-12-30T14:00:30Z"
   }
   ```
-- **Worker Online Semantics:** `is_online` is `true` iff `status IN ('idle','busy','draining')` AND `last_heartbeat_at >= observed_at - stale_threshold_seconds`. Workers with `status='offline'` or stale heartbeats report `is_online: false`.
+- **Worker Online & Owner Non-Disclosure Semantics:** `is_online` is `true` iff `status IN ('idle','busy','draining')` AND `last_heartbeat_at >= observed_at - stale_threshold_seconds`. Workers with `status='offline'` or stale heartbeats report `is_online: false` (`is_stale: true` for expired active heartbeats). `current_job_id` is included ONLY when the referenced job belongs to the authenticated owner (and optional `channel_id` filter); otherwise it is masked to `null` to prevent cross-owner job disclosure. `capacity.queued_global` is likewise scoped to the authenticated owner's channels, while hard enqueue enforcement continues to guard the global `200`-job ceiling.
 - **Errors:** `401`, `404` (`channel_not_found`), `422`, `503`.
 - **Audit Event:** None (read-only).
 
@@ -317,8 +321,8 @@ Controlled, strictly non-production endpoint for end-to-end verification of the 
     - For `mock_noop`: `{}` (empty object) or `{"label": "string <= 80 chars"}`.
     - For `mock_pipeline_simulation`: `scenario` in `succeed | transient_fail_then_succeed | permanent_fail | timeout | slow_cancellable | temp_file_check`, optional `step_delay_ms` (`0..2000`, default `200`).
 - **Response:**
-  - Newly created: `201 Created` (`{"job": JobSummary, "idempotent_replay": false}` with `is_simulated: true`).
-  - Idempotent replay (same channel, key, and `request_fingerprint`): `200 OK` (`{"job": JobSummary, "idempotent_replay": true}`).
+  - Newly created: `201 Created` (`{"job": JobSummary, "idempotent_replay": false, "channel_status_warning": null | "..."}` with `is_simulated: true`).
+  - Idempotent replay (same channel, key, and `request_fingerprint`): `200 OK` (`{"job": JobSummary, "idempotent_replay": true, "channel_status_warning": null | "..."}`).
 - **Errors:** `401`, `403` (`csrf_failed`, `origin_not_allowed`, `mock_jobs_disabled`), `404` (`channel_not_found`), `409` (`channel_archived`, `job_idempotency_conflict`), `422`, `429` (`queue_capacity_exceeded`, `channel_queue_limit_reached`, `rate_limited`), `503`.
 - **Audit Event:** `job.enqueued` (with `is_simulated: true`, `job_type`, `channel_id`, `job_id`; never raw sensitive payloads).
 
@@ -344,8 +348,8 @@ Controlled, strictly non-production endpoint for end-to-end verification of the 
 | `503` | `service_unavailable` | Database unavailable or storage failure (fail-closed) |
 
 ### Rate Limiting Policy (`VF-043`)
-- Read endpoints (`GET /api/v1/jobs*`) are protected by authenticated session access and bounded pagination (`limit <= 50`).
-- Mutating endpoints (`/cancel`, `/retry`, `/mock`) reuse the PostgreSQL-backed rate limiter (`auth_rate_limits` or bounded per-admin mutation bucket) with a sensible burst cap (e.g., `30` job mutations per minute per admin session) alongside hard queue capacity limits (`25` per channel / `200` global), returning `429` with `Retry-After` when exceeded.
+- Read endpoints (`GET /api/v1/jobs*`) are protected by authenticated MFA session access and bounded pagination (`limit <= 50`).
+- Mutating endpoints (`/cancel`, `/retry`, `/mock`) enforce a bounded, thread-safe per-admin sliding-window rate limiter (`JOBS_MUTATION_RATE_LIMIT_MAX_REQUESTS`, default `30` mutations per `JOBS_MUTATION_RATE_LIMIT_WINDOW_SECONDS`, default `60`s) alongside hard PostgreSQL queue capacity limits (`25` per channel / `200` global), without altering database schema or polluting `auth_rate_limits` login lockout buckets. Exceeding the burst cap returns `429` (`rate_limited`) with `Retry-After` and `Cache-Control: no-store` without extending session activity.
 
 ---
 

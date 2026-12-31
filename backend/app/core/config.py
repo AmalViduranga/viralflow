@@ -1,13 +1,19 @@
 """Centralized, validated environment configuration for the ViralFlow backend."""
 
+from __future__ import annotations
+
 from enum import StrEnum
 from functools import lru_cache
 import ipaddress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
+
+if TYPE_CHECKING:
+    from app.jobs.contracts import QueuePolicyConfig
 
 from app.db.url import (
     PSYCOPG_DRIVER,
@@ -64,6 +70,14 @@ AUTH_PRE_AUTH_CSRF_MIN_TTL_SECONDS = 300
 AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS = 86400
 TOTP_DEFAULT_ISSUER = "ViralFlow"
 TOTP_ISSUER_MAX_LENGTH = 64
+
+JOBS_DEFAULT_MAX_QUEUED_PER_CHANNEL = 25
+JOBS_DEFAULT_MAX_QUEUED_GLOBAL = 200
+JOBS_DEFAULT_MAX_ACTIVE_PER_CHANNEL = 1
+JOBS_DEFAULT_WORKER_STALE_THRESHOLD_SECONDS = 90
+JOBS_DEFAULT_MUTATION_RATE_LIMIT_MAX_REQUESTS = 30
+JOBS_DEFAULT_MUTATION_RATE_LIMIT_WINDOW_SECONDS = 60
+JOBS_DEFAULT_TERMINAL_RETENTION_DAYS = 30
 
 
 class AppEnvironment(StrEnum):
@@ -171,6 +185,28 @@ class Settings(BaseSettings):
     totp_issuer: str = Field(default=TOTP_DEFAULT_ISSUER)
     auth_hash_pepper: SecretStr | None = Field(default=None)
     gemini_api_key: SecretStr | None = Field(default=None)
+    enable_mock_jobs: bool = Field(default=False)
+    jobs_max_queued_per_channel: int = Field(
+        default=JOBS_DEFAULT_MAX_QUEUED_PER_CHANNEL, ge=1, le=1000
+    )
+    jobs_max_queued_global: int = Field(
+        default=JOBS_DEFAULT_MAX_QUEUED_GLOBAL, ge=1, le=10000
+    )
+    jobs_max_active_per_channel: int = Field(
+        default=JOBS_DEFAULT_MAX_ACTIVE_PER_CHANNEL, ge=1, le=20
+    )
+    jobs_worker_stale_threshold_seconds: int = Field(
+        default=JOBS_DEFAULT_WORKER_STALE_THRESHOLD_SECONDS, ge=30, le=900
+    )
+    jobs_mutation_rate_limit_max_requests: int = Field(
+        default=JOBS_DEFAULT_MUTATION_RATE_LIMIT_MAX_REQUESTS, ge=1, le=600
+    )
+    jobs_mutation_rate_limit_window_seconds: int = Field(
+        default=JOBS_DEFAULT_MUTATION_RATE_LIMIT_WINDOW_SECONDS, ge=10, le=3600
+    )
+    jobs_terminal_retention_days: int = Field(
+        default=JOBS_DEFAULT_TERMINAL_RETENTION_DAYS, ge=1, le=365
+    )
 
     @field_validator("app_env", mode="before")
     @classmethod
@@ -272,14 +308,27 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _apply_production_safeguards(self) -> "Settings":
-        """Enforce safe production defaults and forbid production debug mode."""
+        """Enforce safe production defaults and forbid production debug/mock flags."""
         if self.app_env is AppEnvironment.PRODUCTION:
             if self.debug:
                 raise ValueError(
                     "DEBUG must not be enabled when APP_ENV is 'production'."
                 )
+            if self.enable_mock_jobs:
+                raise ValueError(
+                    "ENABLE_MOCK_JOBS must not be enabled when APP_ENV is 'production'."
+                )
             if "api_docs_enabled" not in self.model_fields_set:
                 object.__setattr__(self, "api_docs_enabled", False)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_jobs_queue_settings(self) -> "Settings":
+        """Enforce coherent background job queue capacity bounds."""
+        if self.jobs_max_queued_global < self.jobs_max_queued_per_channel:
+            raise ValueError(
+                "JOBS_MAX_QUEUED_GLOBAL must be >= JOBS_MAX_QUEUED_PER_CHANNEL."
+            )
         return self
 
     @model_validator(mode="after")
@@ -395,6 +444,27 @@ class Settings(BaseSettings):
         from app.auth.security import parse_trusted_proxies
 
         return parse_trusted_proxies(self.trusted_proxies)
+
+    @property
+    def mock_jobs_allowed(self) -> bool:
+        """Return True strictly when non-production AND ENABLE_MOCK_JOBS is true."""
+        return (
+            self.app_env is not AppEnvironment.PRODUCTION
+            and self.enable_mock_jobs
+        )
+
+    def to_queue_policy_config(self) -> QueuePolicyConfig:
+        """Build a validated ``QueuePolicyConfig`` reflecting active backend settings."""
+        from app.jobs.contracts import QueuePolicyConfig
+
+        return QueuePolicyConfig(
+            max_queued_per_channel=self.jobs_max_queued_per_channel,
+            max_queued_global=self.jobs_max_queued_global,
+            max_active_per_channel=self.jobs_max_active_per_channel,
+            worker_stale_threshold_seconds=self.jobs_worker_stale_threshold_seconds,
+            app_env=self.app_env.value,
+            enable_mock_jobs=self.mock_jobs_allowed,
+        )
 
     def get_database_url(self) -> URL | None:
         """Return the normalized SQLAlchemy URL object when DATABASE_URL is set."""
