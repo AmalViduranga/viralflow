@@ -8,19 +8,25 @@ backend/.env, and fails immediately on any unsafe target or schema mismatch.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
+import time
 import uuid
 
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 import psycopg
 from sqlalchemy import Connection, Engine, bindparam, create_engine, select, text
 from sqlalchemy.engine import URL
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -39,7 +45,8 @@ from app.models import (  # noqa: E402
 
 EXPECTED_REVISION = "c6706b1eb6ae"
 EXPECTED_AUTH_REVISION = "41b22b63caf2"
-EXPECTED_HEAD_REVISION = "7e3c9b4d1a2f"
+EXPECTED_CHANNEL_REVISION = "7e3c9b4d1a2f"
+EXPECTED_HEAD_REVISION = "9f4a2c8e6b1d"
 CI_PG_HOST = "127.0.0.1"
 CI_PG_USER = "viralflow_ci_test"
 CI_PG_DATABASE = "viralflow_ci_test"
@@ -64,7 +71,7 @@ EXPECTED_AUTH_APP_TABLES: tuple[str, ...] = (
     *EXPECTED_APP_TABLES,
     *EXPECTED_AUTH_TABLES,
 )
-EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
+EXPECTED_CHANNEL_APP_TABLES: tuple[str, ...] = (
     "users",
     "channels",
     "channel_settings",
@@ -72,11 +79,23 @@ EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
     "social_accounts",
     *EXPECTED_AUTH_TABLES,
 )
+EXPECTED_JOB_QUEUE_TABLES: tuple[str, ...] = (
+    "jobs",
+    "job_attempts",
+    "worker_heartbeats",
+)
+EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
+    *EXPECTED_CHANNEL_APP_TABLES,
+    *EXPECTED_JOB_QUEUE_TABLES,
+)
 EXPECTED_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_APP_TABLES, "alembic_version")
 )
 EXPECTED_AUTH_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_AUTH_APP_TABLES, "alembic_version")
+)
+EXPECTED_CHANNEL_UPGRADED_TABLES: frozenset[str] = frozenset(
+    (*EXPECTED_CHANNEL_APP_TABLES, "alembic_version")
 )
 EXPECTED_HEAD_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_HEAD_APP_TABLES, "alembic_version")
@@ -643,7 +662,7 @@ EXPECTED_AUTH_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
     },
 }
 
-EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+EXPECTED_CHANNEL_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
     **EXPECTED_AUTH_COLUMNS,
     "channels": [
         *EXPECTED_COLUMNS["channels"],
@@ -709,7 +728,7 @@ EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
     ],
 }
 
-EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+EXPECTED_CHANNEL_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
     **EXPECTED_AUTH_CONSTRAINTS,
     "channels": {
         **EXPECTED_CONSTRAINTS["channels"],
@@ -852,7 +871,7 @@ EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
     },
 }
 
-EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
+EXPECTED_CHANNEL_BACKING_INDEXES: frozenset[str] = frozenset(
     (
         EXPECTED_AUTH_BACKING_INDEXES
         - {"uq_social_accounts_platform_external_account_id"}
@@ -863,7 +882,7 @@ EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
     }
 )
 
-EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+EXPECTED_CHANNEL_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
     **EXPECTED_AUTH_EXPLICIT_INDEXES,
     "ux_channels_slug_lower": {
         "table": "channels",
@@ -882,6 +901,413 @@ EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
         "unique": True,
         "columns": ["platform", "external_account_id"],
         "predicate": "external_account_id IS NOT NULL",
+    },
+}
+
+EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+    **EXPECTED_CHANNEL_COLUMNS,
+    "jobs": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("channel_id", "uuid", False, None),
+        ("created_by_user_id", "uuid", True, None),
+        ("retried_from_job_id", "uuid", True, None),
+        ("job_type", "text", False, None),
+        ("status", "text", False, "'queued'"),
+        ("priority", "smallint", False, "50"),
+        ("idempotency_key", "text", False, None),
+        ("request_fingerprint", "text", False, None),
+        ("input_payload", "jsonb", False, "'{}'::jsonb"),
+        ("result_payload", "jsonb", True, None),
+        ("progress_percent", "smallint", False, "0"),
+        ("progress_message", "text", True, None),
+        ("scheduled_for", "timestamp with time zone", False, "now()"),
+        ("expires_at", "timestamp with time zone", True, None),
+        ("attempt_count", "integer", False, "0"),
+        ("max_attempts", "integer", False, "3"),
+        ("timeout_seconds", "integer", False, "300"),
+        ("locked_by", "text", True, None),
+        ("lease_token", "uuid", True, None),
+        ("lease_expires_at", "timestamp with time zone", True, None),
+        ("execution_deadline_at", "timestamp with time zone", True, None),
+        ("last_heartbeat_at", "timestamp with time zone", True, None),
+        ("last_error_code", "text", True, None),
+        ("last_error_message", "text", True, None),
+        ("cancel_requested_at", "timestamp with time zone", True, None),
+        ("cancel_requested_by", "uuid", True, None),
+        ("cancel_reason", "text", True, None),
+        ("started_at", "timestamp with time zone", True, None),
+        ("completed_at", "timestamp with time zone", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+        ("version", "integer", False, "1"),
+    ],
+    "job_attempts": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("job_id", "uuid", False, None),
+        ("channel_id", "uuid", False, None),
+        ("attempt_number", "integer", False, None),
+        ("worker_id", "text", False, None),
+        ("worker_name", "text", False, None),
+        ("lease_token", "uuid", False, None),
+        ("status", "text", False, "'running'"),
+        ("started_at", "timestamp with time zone", False, "now()"),
+        ("finished_at", "timestamp with time zone", True, None),
+        ("duration_ms", "integer", True, None),
+        ("error_code", "text", True, None),
+        ("error_message", "text", True, None),
+        ("retryable", "boolean", True, None),
+        ("result_summary", "jsonb", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+    ],
+    "worker_heartbeats": [
+        ("worker_id", "text", False, None),
+        ("worker_name", "text", False, None),
+        ("status", "text", False, "'idle'"),
+        ("current_job_id", "uuid", True, None),
+        ("concurrency_limit", "smallint", False, "1"),
+        ("supported_job_types", "text[]", False, "'{}'::text[]"),
+        ("runtime_metadata", "jsonb", False, "'{}'::jsonb"),
+        ("started_at", "timestamp with time zone", False, "now()"),
+        ("last_heartbeat_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+}
+
+EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+    **EXPECTED_CHANNEL_CONSTRAINTS,
+    "jobs": {
+        "pk_jobs": {"type": "p", "columns": ["id"]},
+        "fk_jobs_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_jobs_created_by_user_id_users": {
+            "type": "f",
+            "columns": ["created_by_user_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_jobs_cancel_requested_by_users": {
+            "type": "f",
+            "columns": ["cancel_requested_by"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_jobs_channel_retried_from": {
+            "type": "f",
+            "columns": ["channel_id", "retried_from_job_id"],
+            "ref_table": "jobs",
+            "ref_columns": ["channel_id", "id"],
+            "delete_rule": "r",
+        },
+        "uq_jobs_channel_id_id": {"type": "u", "columns": ["channel_id", "id"]},
+        "uq_jobs_channel_id_idempotency_key": {
+            "type": "u",
+            "columns": ["channel_id", "idempotency_key"],
+        },
+        "ck_jobs_no_self_retry": {
+            "type": "c",
+            "tokens": ("retried_from_job_id", "id"),
+        },
+        "ck_jobs_job_type_format": {
+            "type": "c",
+            "tokens": ("job_type", "^[a-z][a-z0-9_]{1,63}$"),
+        },
+        "ck_jobs_status": {
+            "type": "c",
+            "tokens": (
+                "status",
+                "'queued'",
+                "'running'",
+                "'retry_scheduled'",
+                "'cancel_requested'",
+                "'completed'",
+                "'failed'",
+                "'cancelled'",
+            ),
+        },
+        "ck_jobs_priority_bounds": {"type": "c", "tokens": ("priority", "1", "100")},
+        "ck_jobs_idempotency_key_format": {
+            "type": "c",
+            "tokens": ("idempotency_key", "128"),
+        },
+        "ck_jobs_request_fingerprint_format": {
+            "type": "c",
+            "tokens": ("request_fingerprint", "^[0-9a-f]{64}$"),
+        },
+        "ck_jobs_input_payload_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(input_payload)", "24576"),
+        },
+        "ck_jobs_result_payload_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(result_payload)", "49152"),
+        },
+        "ck_jobs_progress_percent_bounds": {
+            "type": "c",
+            "tokens": ("progress_percent", "0", "100"),
+        },
+        "ck_jobs_progress_message_length": {
+            "type": "c",
+            "tokens": ("progress_message", "200"),
+        },
+        "ck_jobs_expires_at_gt_created_at": {
+            "type": "c",
+            "tokens": ("expires_at", "created_at"),
+        },
+        "ck_jobs_attempt_count_bounds": {
+            "type": "c",
+            "tokens": ("attempt_count", "max_attempts"),
+        },
+        "ck_jobs_max_attempts_bounds": {
+            "type": "c",
+            "tokens": ("max_attempts", "1", "10"),
+        },
+        "ck_jobs_timeout_seconds_bounds": {
+            "type": "c",
+            "tokens": ("timeout_seconds", "5", "3600"),
+        },
+        "ck_jobs_locked_by_length": {
+            "type": "c",
+            "tokens": ("locked_by", "128"),
+        },
+        "ck_jobs_lease_status_consistency": {
+            "type": "c",
+            "tokens": (
+                "locked_by",
+                "lease_token",
+                "lease_expires_at",
+                "execution_deadline_at",
+            ),
+        },
+        "ck_jobs_active_requires_started_and_attempt": {
+            "type": "c",
+            "tokens": ("started_at", "attempt_count"),
+        },
+        "ck_jobs_execution_deadline_gte_started_at": {
+            "type": "c",
+            "tokens": ("execution_deadline_at", "started_at"),
+        },
+        "ck_jobs_last_heartbeat_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("last_heartbeat_at", "created_at"),
+        },
+        "ck_jobs_last_error_code_length": {
+            "type": "c",
+            "tokens": ("last_error_code", "64"),
+        },
+        "ck_jobs_last_error_message_length": {
+            "type": "c",
+            "tokens": ("last_error_message", "500"),
+        },
+        "ck_jobs_cancel_reason_length": {
+            "type": "c",
+            "tokens": ("cancel_reason", "200"),
+        },
+        "ck_jobs_cancel_metadata_consistency": {
+            "type": "c",
+            "tokens": ("cancel_requested_at", "cancel_requested_by", "cancel_reason"),
+        },
+        "ck_jobs_started_at_gte_created_at": {
+            "type": "c",
+            "tokens": ("started_at", "created_at"),
+        },
+        "ck_jobs_terminal_completed_at": {
+            "type": "c",
+            "tokens": ("completed_at", "'completed'", "'failed'", "'cancelled'"),
+        },
+        "ck_jobs_version_positive": {"type": "c", "tokens": ("version", ">= 1")},
+    },
+    "job_attempts": {
+        "pk_job_attempts": {"type": "p", "columns": ["id"]},
+        "fk_job_attempts_channel_job": {
+            "type": "f",
+            "columns": ["channel_id", "job_id"],
+            "ref_table": "jobs",
+            "ref_columns": ["channel_id", "id"],
+            "delete_rule": "r",
+        },
+        "uq_job_attempts_job_id_attempt_number": {
+            "type": "u",
+            "columns": ["job_id", "attempt_number"],
+        },
+        "uq_job_attempts_job_id_lease_token": {
+            "type": "u",
+            "columns": ["job_id", "lease_token"],
+        },
+        "ck_job_attempts_attempt_number_positive": {
+            "type": "c",
+            "tokens": ("attempt_number", ">= 1"),
+        },
+        "ck_job_attempts_worker_id_length": {
+            "type": "c",
+            "tokens": ("worker_id", "128"),
+        },
+        "ck_job_attempts_worker_name_length": {
+            "type": "c",
+            "tokens": ("worker_name", "80"),
+        },
+        "ck_job_attempts_status": {
+            "type": "c",
+            "tokens": (
+                "status",
+                "'running'",
+                "'succeeded'",
+                "'retryable_failed'",
+                "'permanent_failed'",
+                "'timed_out'",
+                "'cancelled'",
+                "'lease_expired'",
+            ),
+        },
+        "ck_job_attempts_finished_status_consistency": {
+            "type": "c",
+            "tokens": ("status", "finished_at", "duration_ms", "started_at"),
+        },
+        "ck_job_attempts_duration_ms_non_negative": {
+            "type": "c",
+            "tokens": ("duration_ms", ">= 0"),
+        },
+        "ck_job_attempts_error_code_length": {
+            "type": "c",
+            "tokens": ("error_code", "64"),
+        },
+        "ck_job_attempts_error_message_length": {
+            "type": "c",
+            "tokens": ("error_message", "500"),
+        },
+        "ck_job_attempts_result_summary_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(result_summary)", "12288"),
+        },
+    },
+    "worker_heartbeats": {
+        "pk_worker_heartbeats": {"type": "p", "columns": ["worker_id"]},
+        "fk_worker_heartbeats_current_job_id_jobs": {
+            "type": "f",
+            "columns": ["current_job_id"],
+            "ref_table": "jobs",
+            "ref_columns": ["id"],
+            "delete_rule": "n",
+        },
+        "ck_worker_heartbeats_worker_id_format": {
+            "type": "c",
+            "tokens": ("worker_id", "128"),
+        },
+        "ck_worker_heartbeats_worker_name_length": {
+            "type": "c",
+            "tokens": ("worker_name", "80"),
+        },
+        "ck_worker_heartbeats_status": {
+            "type": "c",
+            "tokens": ("status", "'idle'", "'busy'", "'draining'", "'offline'"),
+        },
+        "ck_worker_heartbeats_status_current_job": {
+            "type": "c",
+            "tokens": ("status", "'idle'", "'offline'", "current_job_id"),
+        },
+        "ck_worker_heartbeats_concurrency_limit_bounds": {
+            "type": "c",
+            "tokens": ("concurrency_limit", "1", "8"),
+        },
+        "ck_worker_heartbeats_supported_job_types_max": {
+            "type": "c",
+            "tokens": ("cardinality(supported_job_types)", "100"),
+        },
+        "ck_worker_heartbeats_runtime_metadata_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(runtime_metadata)", "6144"),
+        },
+        "ck_worker_heartbeats_heartbeat_gte_started_at": {
+            "type": "c",
+            "tokens": ("last_heartbeat_at", "started_at"),
+        },
+    },
+}
+
+EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
+    EXPECTED_CHANNEL_BACKING_INDEXES
+    | {
+        "pk_jobs",
+        "uq_jobs_channel_id_id",
+        "uq_jobs_channel_id_idempotency_key",
+        "pk_job_attempts",
+        "uq_job_attempts_job_id_attempt_number",
+        "uq_job_attempts_job_id_lease_token",
+        "pk_worker_heartbeats",
+    }
+)
+
+EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+    **EXPECTED_CHANNEL_EXPLICIT_INDEXES,
+    "ix_jobs_claimable": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["priority", "scheduled_for", "created_at", "id"],
+        "expression_contains": "priority desc",
+        "predicate_tokens": ("status", "'queued'", "'retry_scheduled'"),
+    },
+    "ix_jobs_running_lease_expires": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["lease_expires_at"],
+        "predicate_tokens": ("status", "'running'", "'cancel_requested'"),
+    },
+    "ix_jobs_channel_active": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["channel_id"],
+        "predicate_tokens": ("status", "'running'", "'cancel_requested'"),
+    },
+    "ix_jobs_channel_status_created": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["channel_id", "status", "created_at"],
+        "expression_contains": "created_at desc",
+        "predicate": None,
+    },
+    "ix_jobs_status_type_created": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["status", "job_type", "created_at"],
+        "expression_contains": "created_at desc",
+        "predicate": None,
+    },
+    "ix_jobs_retried_from_job_id": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["retried_from_job_id"],
+        "predicate": "retried_from_job_id IS NOT NULL",
+    },
+    "ix_jobs_terminal_completed_at": {
+        "table": "jobs",
+        "unique": False,
+        "columns": ["completed_at"],
+        "predicate_tokens": ("status", "'completed'", "'failed'", "'cancelled'"),
+    },
+    "ux_job_attempts_one_running_per_job": {
+        "table": "job_attempts",
+        "unique": True,
+        "columns": ["job_id"],
+        "predicate": "status = 'running'",
+    },
+    "ix_job_attempts_job_id_started_at": {
+        "table": "job_attempts",
+        "unique": False,
+        "columns": ["job_id", "started_at"],
+        "predicate": None,
+    },
+    "ix_worker_heartbeats_last_heartbeat": {
+        "table": "worker_heartbeats",
+        "unique": False,
+        "columns": ["last_heartbeat_at"],
+        "expression_contains": "last_heartbeat_at desc",
+        "predicate": None,
     },
 }
 
@@ -1273,7 +1699,7 @@ def _verify_schema_snapshot(
                 if actual["delete_rule"] != expected_spec["delete_rule"]:
                     raise VerificationError(
                         f"FK '{con_name}' delete rule mismatch: "
-                        f"expected 'r' (RESTRICT), got {actual['delete_rule']!r}."
+                        f"expected {expected_spec['delete_rule']!r}, got {actual['delete_rule']!r}."
                     )
             if expected_spec["type"] == "c":
                 condef = str(actual["condef"])
@@ -1812,16 +2238,31 @@ def verify_auth_schema(conn: Connection) -> None:
     )
 
 
+def verify_channel_schema(conn: Connection) -> None:
+    """Introspect PostgreSQL catalogs to verify revision 7e3c9b4d1a2f (11 tables)."""
+    _verify_schema_snapshot(
+        conn,
+        expected_revision=EXPECTED_CHANNEL_REVISION,
+        expected_app_tables=EXPECTED_CHANNEL_APP_TABLES,
+        expected_columns=EXPECTED_CHANNEL_COLUMNS,
+        expected_column_count=129,
+        expected_constraints=EXPECTED_CHANNEL_CONSTRAINTS,
+        expected_constraint_count=85,
+        expected_backing_indexes=EXPECTED_CHANNEL_BACKING_INDEXES,
+        expected_explicit_indexes=EXPECTED_CHANNEL_EXPLICIT_INDEXES,
+    )
+
+
 def verify_head_schema(conn: Connection) -> None:
-    """Introspect PostgreSQL catalogs to verify head revision 7e3c9b4d1a2f (11 tables)."""
+    """Introspect PostgreSQL catalogs to verify head revision 9f4a2c8e6b1d (14 tables)."""
     _verify_schema_snapshot(
         conn,
         expected_revision=EXPECTED_HEAD_REVISION,
         expected_app_tables=EXPECTED_HEAD_APP_TABLES,
         expected_columns=EXPECTED_HEAD_COLUMNS,
-        expected_column_count=129,
+        expected_column_count=188,
         expected_constraints=EXPECTED_HEAD_CONSTRAINTS,
-        expected_constraint_count=85,
+        expected_constraint_count=141,
         expected_backing_indexes=EXPECTED_HEAD_BACKING_INDEXES,
         expected_explicit_indexes=EXPECTED_HEAD_EXPLICIT_INDEXES,
     )
@@ -2192,7 +2633,11 @@ def verify_channel_legacy_upgrade_and_preflight(
                 {"c": legacy_channel_id},
             ).scalar_one()
 
-        run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password_to_redact)
+        run_alembic(
+            ["upgrade", EXPECTED_CHANNEL_REVISION],
+            alembic_env,
+            password_to_redact=password_to_redact,
+        )
 
         with engine.connect() as conn:
             ch_legacy = conn.execute(
@@ -2583,6 +3028,937 @@ def verify_channel_downgrade_safeguard(
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
 
 
+def verify_job_queue_populated_upgrade(
+    engine: Engine,
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> None:
+    """Upgrade 7e3c9b4d1a2f -> 9f4a2c8e6b1d with populated legacy rows and assert zero alteration."""
+    uid: uuid.UUID | None = None
+    cid: uuid.UUID | None = None
+    slot_id: uuid.UUID | None = None
+    acc_id: uuid.UUID | None = None
+    audit_id: uuid.UUID | None = None
+    try:
+        with engine.begin() as conn:
+            uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m05-legacy@example.invalid', 'h-m05') RETURNING id"
+                )
+            ).scalar_one()
+            cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm05-legacy-ch', 'M05 Legacy Channel', 'active', now()) RETURNING id"
+                ),
+                {"u": uid},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO channel_settings (channel_id, categories) "
+                    "VALUES (:c, ARRAY['comedy_memes']::text[])"
+                ),
+                {"c": cid},
+            )
+            slot_id = conn.execute(
+                text(
+                    "INSERT INTO channel_schedule_slots (channel_id, day_of_week, slot_time_local) "
+                    "VALUES (:c, 1, '10:00:00') RETURNING id"
+                ),
+                {"c": cid},
+            ).scalar_one()
+            acc_id = conn.execute(
+                text(
+                    "INSERT INTO social_accounts (channel_id, platform, display_name) "
+                    "VALUES (:c, 'youtube', 'M05 Legacy YT') RETURNING id"
+                ),
+                {"c": cid},
+            ).scalar_one()
+            audit_id = conn.execute(
+                text(
+                    "INSERT INTO audit_logs (actor_id, channel_id, action, entity_type, entity_id, details) "
+                    "VALUES (:u, :c, 'channel.activated', 'channel', :c, '{\"source\": \"ci\"}'::jsonb) RETURNING id"
+                ),
+                {"u": uid, "c": cid},
+            ).scalar_one()
+
+        run_alembic(
+            ["upgrade", EXPECTED_HEAD_REVISION],
+            alembic_env,
+            password_to_redact=password_to_redact,
+        )
+
+        with engine.connect() as conn:
+            if (
+                conn.execute(text("SELECT slug FROM channels WHERE id = :c"), {"c": cid}).scalar_one()
+                != "m05-legacy-ch"
+            ):
+                raise VerificationError("Populated channel row altered unexpectedly during VF-038 upgrade.")
+            if (
+                conn.execute(
+                    text("SELECT automation_mode, auto_publish FROM channel_settings WHERE channel_id = :c"),
+                    {"c": cid},
+                ).one()
+                != ("manual", False)
+            ):
+                raise VerificationError("Populated channel_settings altered unexpectedly during VF-038 upgrade.")
+            if (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM channel_schedule_slots WHERE id = :s"),
+                    {"s": slot_id},
+                ).scalar_one()
+                != 1
+            ):
+                raise VerificationError("Populated channel_schedule_slots lost during VF-038 upgrade.")
+            if (
+                conn.execute(
+                    text("SELECT status FROM social_accounts WHERE id = :a"),
+                    {"a": acc_id},
+                ).scalar_one()
+                != "pending"
+            ):
+                raise VerificationError("Populated social_accounts altered unexpectedly during VF-038 upgrade.")
+            if (
+                conn.execute(
+                    text("SELECT action FROM audit_logs WHERE id = :aid"),
+                    {"aid": audit_id},
+                ).scalar_one()
+                != "channel.activated"
+            ):
+                raise VerificationError("Populated audit_logs altered unexpectedly during VF-038 upgrade.")
+    finally:
+        with engine.begin() as conn:
+            if audit_id is not None:
+                conn.execute(text("DELETE FROM audit_logs WHERE id = :id"), {"id": audit_id})
+            if acc_id is not None:
+                conn.execute(text("DELETE FROM social_accounts WHERE id = :id"), {"id": acc_id})
+            if slot_id is not None:
+                conn.execute(text("DELETE FROM channel_schedule_slots WHERE id = :id"), {"id": slot_id})
+            if cid is not None:
+                conn.execute(text("DELETE FROM channel_settings WHERE channel_id = :c"), {"c": cid})
+                conn.execute(text("DELETE FROM channels WHERE id = :c"), {"c": cid})
+            if uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})
+
+
+def verify_job_queue_head_runtime_constraints(engine: Engine) -> None:
+    """Verify Milestone 05 VF-038 jobs, job_attempts, and worker_heartbeats constraints on PG 17."""
+    fp = "a" * 64
+    now = datetime.now(UTC)
+
+    # Part A: Single-connection transactional constraint, FK, JSONB, and SET NULL checks.
+    with engine.connect() as conn:
+        outer_tx = conn.begin()
+        try:
+            user_id = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m05-owner@example.invalid', 'h-m05-rt') RETURNING id"
+                )
+            ).scalar_one()
+            ch1_id = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm05-ch-one', 'M05 Channel One', 'active', now()) RETURNING id"
+                ),
+                {"u": user_id},
+            ).scalar_one()
+            ch2_id = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm05-ch-two', 'M05 Channel Two', 'active', now()) RETURNING id"
+                ),
+                {"u": user_id},
+            ).scalar_one()
+
+            # 1. Valid queued job & server defaults.
+            j1_row = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, created_by_user_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, :u, 'mock_noop', 'idem-1', :fp) "
+                    "RETURNING id, status, priority, progress_percent, attempt_count, max_attempts, timeout_seconds, version"
+                ),
+                {"c": ch1_id, "u": user_id, "fp": fp},
+            ).one()
+            j1_id = j1_row[0]
+            if j1_row[1:] != ("queued", 50, 0, 0, 3, 300, 1):
+                raise VerificationError(f"Unexpected jobs server defaults: {j1_row!r}.")
+
+            # Same idempotency_key on a DIFFERENT channel succeeds.
+            j_ch2_id = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, 'mock_noop', 'idem-1', :fp) RETURNING id"
+                ),
+                {"c": ch2_id, "fp": fp},
+            ).scalar_one()
+
+            # Duplicate (channel_id, idempotency_key) rejected.
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'idem-1', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23505",
+                expected_constraint="uq_jobs_channel_id_idempotency_key",
+                case_name="duplicate per-channel idempotency_key rejected",
+            )
+
+            # Invalid job_type, status, priority, idempotency_key, fingerprint, attempts, timeout, progress, version.
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'Bad-Type', 'idem-bad-type', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_job_type_format",
+                case_name="invalid job_type format rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'paused', 'idem-bad-status', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_status",
+                case_name="invalid job status rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, priority, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 101, 'idem-bad-prio', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_priority_bounds",
+                case_name="priority > 100 rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'bad key with space', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_idempotency_key_format",
+                case_name="idempotency_key with whitespace rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'idem-bad-fp', 'NOT-A-SHA256')",
+                {"c": ch1_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_request_fingerprint_format",
+                case_name="invalid request_fingerprint rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, attempt_count, max_attempts, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 4, 3, 'idem-bad-att', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_attempt_count_bounds",
+                case_name="attempt_count > max_attempts rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, timeout_seconds, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 4, 'idem-bad-to', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_timeout_seconds_bounds",
+                case_name="timeout_seconds < 5 rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, progress_percent, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 101, 'idem-bad-prog', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_progress_percent_bounds",
+                case_name="progress_percent > 100 rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, created_at, expires_at, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', :t2, :t1, 'idem-bad-exp', :fp)",
+                {"c": ch1_id, "t1": now, "t2": now + timedelta(seconds=10), "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_expires_at_gt_created_at",
+                case_name="expires_at <= created_at rejected",
+            )
+
+            # Lease, deadline, terminal, and cancel metadata invariants.
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, attempt_count, started_at, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'running', 1, now(), 'idem-run-nolease', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_lease_status_consistency",
+                case_name="running job missing lease fields rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, locked_by, lease_token, lease_expires_at, execution_deadline_at, started_at, attempt_count, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'running', 'w-1', gen_random_uuid(), :t2, :t1, :t0, 1, 'idem-lease-gt-dl', :fp)",
+                {
+                    "c": ch1_id,
+                    "t0": now,
+                    "t1": now + timedelta(seconds=60),
+                    "t2": now + timedelta(seconds=90),
+                    "fp": fp,
+                },
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_lease_status_consistency",
+                case_name="lease_expires_at > execution_deadline_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, locked_by, lease_token, lease_expires_at, execution_deadline_at, created_at, started_at, attempt_count, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'running', 'w-1', gen_random_uuid(), :t1, :t1, :t0, :t2, 1, 'idem-dl-lt-start', :fp)",
+                {
+                    "c": ch1_id,
+                    "t0": now,
+                    "t1": now + timedelta(seconds=10),
+                    "t2": now + timedelta(seconds=20),
+                    "fp": fp,
+                },
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_execution_deadline_gte_started_at",
+                case_name="execution_deadline_at < started_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'completed', 'idem-comp-nots', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_terminal_completed_at",
+                case_name="completed job missing completed_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, locked_by, lease_token, lease_expires_at, execution_deadline_at, started_at, attempt_count, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'cancel_requested', 'w-1', gen_random_uuid(), :t1, :t2, :t0, 1, 'idem-cancel-nots', :fp)",
+                {
+                    "c": ch1_id,
+                    "t0": now,
+                    "t1": now + timedelta(seconds=30),
+                    "t2": now + timedelta(seconds=60),
+                    "fp": fp,
+                },
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_cancel_metadata_consistency",
+                case_name="cancel_requested without cancel_requested_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, cancel_reason, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'orphan reason', 'idem-cancel-reason-nots', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_cancel_metadata_consistency",
+                case_name="cancel_reason without cancel_requested_at rejected",
+            )
+
+            # JSONB boundary, whitespace expansion, multibyte UTF-8, and numeric expansion tests.
+            dense_16k = json.dumps({"a": [0] * 8_180}, separators=(",", ":"))
+            unicode_ok = json.dumps({"t": "අ" * 2_000 + "🎬" * 1_000}, ensure_ascii=False, separators=(",", ":"))
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, job_type, input_payload, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, 'mock_noop', CAST(:p1 AS jsonb), 'idem-dense-16k', :fp), "
+                    "       (:c, 'mock_noop', CAST(:p2 AS jsonb), 'idem-unicode-ok', :fp)"
+                ),
+                {"c": ch1_id, "p1": dense_16k, "p2": unicode_ok, "fp": fp},
+            )
+            oversized_input = json.dumps({"x": "a" * 24_600})
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, input_payload, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', CAST(:p AS jsonb), 'idem-big-in', :fp)",
+                {"c": ch1_id, "p": oversized_input, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_input_payload_valid",
+                case_name="oversized input_payload rejected by PG octet_length check",
+            )
+            # Scientific notation numeric expansion exceeding 24 KiB in PG JSONB::text!
+            sci_expand = '{"nums":[' + ",".join(["1e1000"] * 30) + "]}"
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, input_payload, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', CAST(:p AS jsonb), 'idem-sci-expand', :fp)",
+                {"c": ch1_id, "p": sci_expand, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_input_payload_valid",
+                case_name="scientific-notation JSONB expansion past 24 KiB rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, input_payload, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', '[1,2,3]'::jsonb, 'idem-array-in', :fp)",
+                {"c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_input_payload_valid",
+                case_name="non-object input_payload rejected",
+            )
+            oversized_result = json.dumps({"r": "b" * 49_200})
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, job_type, status, completed_at, result_payload, idempotency_key, request_fingerprint) "
+                "VALUES (:c, 'mock_noop', 'completed', now(), CAST(:p AS jsonb), 'idem-big-res', :fp)",
+                {"c": ch1_id, "p": oversized_result, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_result_payload_valid",
+                case_name="oversized result_payload rejected",
+            )
+
+            # Self-referencing retry and cross-channel retry rejected; same-channel retry succeeds.
+            self_id = uuid.uuid4()
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (id, channel_id, retried_from_job_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:jid, :c, :jid, 'mock_noop', 'idem-self-retry', :fp)",
+                {"jid": self_id, "c": ch1_id, "fp": fp},
+                expected_sqlstate="23514",
+                expected_constraint="ck_jobs_no_self_retry",
+                case_name="self-referencing retried_from_job_id rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO jobs (channel_id, retried_from_job_id, job_type, idempotency_key, request_fingerprint) "
+                "VALUES (:c2, :parent_ch1, 'mock_noop', 'idem-cross-retry', :fp)",
+                {"c2": ch2_id, "parent_ch1": j1_id, "fp": fp},
+                expected_sqlstate="23503",
+                expected_constraint="fk_jobs_channel_retried_from",
+                case_name="cross-channel retried_from_job_id rejected by composite FK",
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, retried_from_job_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c1, :parent_ch1, 'mock_noop', 'idem-valid-retry', :fp)"
+                ),
+                {"c1": ch1_id, "parent_ch1": j1_id, "fp": fp},
+            )
+            # Parent job with retry child cannot be deleted (ON DELETE RESTRICT).
+            _expect_pg_error(
+                conn,
+                "DELETE FROM jobs WHERE id = :jid",
+                {"jid": j1_id},
+                expected_sqlstate="23503",
+                expected_constraint="fk_jobs_channel_retried_from",
+                case_name="ON DELETE RESTRICT blocks deleting parent job referenced by retry child",
+            )
+
+            # 2. job_attempts composite FK, uniques, single-running index, and ON DELETE RESTRICT.
+            tok1 = uuid.uuid4()
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token) "
+                "VALUES (:jid, :wrong_c, 1, 'w-1', 'worker-1', :tok)",
+                {"jid": j1_id, "wrong_c": ch2_id, "tok": tok1},
+                expected_sqlstate="23503",
+                expected_constraint="fk_job_attempts_channel_job",
+                case_name="cross-channel job_attempt rejected by composite FK",
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token) "
+                    "VALUES (:jid, :c, 1, 'w-1', 'worker-1', :tok)"
+                ),
+                {"jid": j_ch2_id, "c": ch2_id, "tok": tok1},
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status, finished_at) "
+                "VALUES (:jid, :c, 1, 'w-2', 'worker-2', gen_random_uuid(), 'succeeded', now())",
+                {"jid": j_ch2_id, "c": ch2_id},
+                expected_sqlstate="23505",
+                expected_constraint="uq_job_attempts_job_id_attempt_number",
+                case_name="duplicate (job_id, attempt_number) rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status, finished_at) "
+                "VALUES (:jid, :c, 2, 'w-2', 'worker-2', :tok, 'succeeded', now())",
+                {"jid": j_ch2_id, "c": ch2_id, "tok": tok1},
+                expected_sqlstate="23505",
+                expected_constraint="uq_job_attempts_job_id_lease_token",
+                case_name="duplicate (job_id, lease_token) rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status) "
+                "VALUES (:jid, :c, 2, 'w-2', 'worker-2', gen_random_uuid(), 'running')",
+                {"jid": j_ch2_id, "c": ch2_id},
+                expected_sqlstate="23505",
+                expected_constraint="ux_job_attempts_one_running_per_job",
+                case_name="second running attempt rejected by ux_job_attempts_one_running_per_job",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status, finished_at, duration_ms) "
+                "VALUES (:jid, :c, 3, 'w-1', 'worker-1', gen_random_uuid(), 'succeeded', now(), -1)",
+                {"jid": j_ch2_id, "c": ch2_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_job_attempts_duration_ms_non_negative",
+                case_name="negative attempt duration_ms rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status, finished_at) "
+                "VALUES (:jid, :c, 4, 'w-1', 'worker-1', gen_random_uuid(), 'running', now())",
+                {"jid": j1_id, "c": ch1_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_job_attempts_finished_status_consistency",
+                case_name="running attempt with finished_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "DELETE FROM jobs WHERE id = :jid",
+                {"jid": j_ch2_id},
+                expected_sqlstate="23503",
+                expected_constraint="fk_job_attempts_channel_job",
+                case_name="ON DELETE RESTRICT blocks deleting parent job while job_attempts exist",
+            )
+
+            # 3. worker_heartbeats bounds, status checks, and ON DELETE SET NULL compatibility.
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, status) "
+                "VALUES ('bad id', 'worker', 'idle')",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_worker_id_format",
+                case_name="worker_id with whitespace rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, status) "
+                "VALUES ('w-bad-st', 'worker', 'crashed')",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_status",
+                case_name="invalid worker status rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, concurrency_limit) "
+                "VALUES ('w-bad-conc', 'worker', 9)",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_concurrency_limit_bounds",
+                case_name="concurrency_limit > 8 rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, status, current_job_id) "
+                "VALUES ('w-idle-job', 'worker', 'idle', :jid)",
+                {"jid": j1_id},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_status_current_job",
+                case_name="idle worker with current_job_id rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, started_at, last_heartbeat_at) "
+                "VALUES ('w-bad-ts', 'worker', :t2, :t1)",
+                {"t1": now, "t2": now + timedelta(seconds=30)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_heartbeat_gte_started_at",
+                case_name="last_heartbeat_at < started_at rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO worker_heartbeats (worker_id, worker_name, runtime_metadata) "
+                "VALUES ('w-big-meta', 'worker', CAST(:m AS jsonb))",
+                {"m": json.dumps({"k": "z" * 6_200})},
+                expected_sqlstate="23514",
+                expected_constraint="ck_worker_heartbeats_runtime_metadata_valid",
+                case_name="oversized runtime_metadata rejected",
+            )
+
+            # Verify ON DELETE SET NULL clears current_job_id cleanly on a busy worker row!
+            j_ephem_id = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, 'mock_noop', 'idem-set-null', :fp) RETURNING id"
+                ),
+                {"c": ch2_id, "fp": fp},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO worker_heartbeats (worker_id, worker_name, status, current_job_id, supported_job_types) "
+                    "VALUES ('w-busy-setnull', 'worker-local', 'busy', :jid, ARRAY['mock_noop']::text[])"
+                ),
+                {"jid": j_ephem_id},
+            )
+            conn.execute(text("DELETE FROM jobs WHERE id = :jid"), {"jid": j_ephem_id})
+            hb_after = conn.execute(
+                text("SELECT status, current_job_id FROM worker_heartbeats WHERE worker_id = 'w-busy-setnull'")
+            ).one()
+            if hb_after != ("busy", None):
+                raise VerificationError(
+                    f"Expected ON DELETE SET NULL to clear current_job_id on busy worker, got {hb_after!r}."
+                )
+        finally:
+            outer_tx.rollback()
+
+    # Part B: Real multi-connection concurrent race on ux_job_attempts_one_running_per_job.
+    c_uid: uuid.UUID | None = None
+    c_cid: uuid.UUID | None = None
+    c_jid: uuid.UUID | None = None
+    try:
+        with engine.begin() as conn:
+            c_uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m05-race@example.invalid', 'h-race') RETURNING id"
+                )
+            ).scalar_one()
+            c_cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm05-race-ch', 'M05 Race Channel', 'active', now()) RETURNING id"
+                ),
+                {"u": c_uid},
+            ).scalar_one()
+            c_jid = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, 'mock_noop', 'idem-race', :fp) RETURNING id"
+                ),
+                {"c": c_cid, "fp": fp},
+            ).scalar_one()
+
+        barrier = threading.Barrier(2, timeout=10.0)
+
+        def _race_insert(attempt_num: int) -> tuple[str, str | None, str | None]:
+            with engine.connect() as worker_conn:
+                tx = worker_conn.begin()
+                try:
+                    barrier.wait()
+                    worker_conn.execute(
+                        text(
+                            "INSERT INTO job_attempts "
+                            "(job_id, channel_id, attempt_number, worker_id, worker_name, lease_token, status) "
+                            "VALUES (:jid, :cid, :num, :wid, 'worker-race', gen_random_uuid(), 'running')"
+                        ),
+                        {"jid": c_jid, "cid": c_cid, "num": attempt_num, "wid": f"w-race-{attempt_num}"},
+                    )
+                    tx.commit()
+                    return ("committed", None, None)
+                except IntegrityError as exc:
+                    tx.rollback()
+                    orig = exc.orig
+                    if isinstance(orig, psycopg.errors.Error):
+                        return ("rejected", orig.sqlstate, orig.diag.constraint_name)
+                    return ("rejected", None, None)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_race_insert, 1)
+            f2 = pool.submit(_race_insert, 2)
+            outcomes = [f1.result(timeout=15.0), f2.result(timeout=15.0)]
+
+        committed = [o for o in outcomes if o[0] == "committed"]
+        rejected = [o for o in outcomes if o[0] == "rejected"]
+        if len(committed) != 1 or rejected != [("rejected", "23505", "ux_job_attempts_one_running_per_job")]:
+            raise VerificationError(
+                f"Concurrent ux_job_attempts_one_running_per_job race produced unexpected outcomes: {outcomes!r}."
+            )
+    finally:
+        with engine.begin() as conn:
+            if c_jid is not None:
+                conn.execute(text("DELETE FROM job_attempts WHERE job_id = :jid"), {"jid": c_jid})
+                conn.execute(text("DELETE FROM jobs WHERE id = :jid"), {"jid": c_jid})
+            if c_cid is not None:
+                conn.execute(text("DELETE FROM channels WHERE id = :cid"), {"cid": c_cid})
+            if c_uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": c_uid})
+
+    with engine.connect() as conn:
+        for table_name in EXPECTED_HEAD_APP_TABLES:
+            count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
+            if count != 0:
+                raise VerificationError(
+                    f"Expected 0 rows in '{table_name}' after job queue constraint cleanup, found {count}."
+                )
+
+
+def verify_job_queue_downgrade_safeguard(
+    engine: Engine,
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> None:
+    """Verify 9f4a2c8e6b1d downgrade fails closed whenever job_attempts, jobs, or worker_heartbeats has rows."""
+    uid: uuid.UUID | None = None
+    cid: uuid.UUID | None = None
+    jid: uuid.UUID | None = None
+    aid: uuid.UUID | None = None
+    wid = "w-dg-guard"
+    try:
+        with engine.begin() as conn:
+            uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m05-dg@example.invalid', 'h-m05-dg') RETURNING id"
+                )
+            ).scalar_one()
+            cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name) "
+                    "VALUES (:u, 'm05-dg-ch', 'M05 DG Channel') RETURNING id"
+                ),
+                {"u": uid},
+            ).scalar_one()
+            jid = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                    "VALUES (:c, 'mock_noop', 'idem-dg', :fp) RETURNING id"
+                ),
+                {"c": cid, "fp": "b" * 64},
+            ).scalar_one()
+            aid = conn.execute(
+                text(
+                    "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, worker_name, lease_token) "
+                    "VALUES (:j, :c, 1, 'w-dg', 'worker-dg', gen_random_uuid()) RETURNING id"
+                ),
+                {"j": jid, "c": cid},
+            ).scalar_one()
+
+        # 1. Blocked by job_attempts row (and preserves row).
+        res1 = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", EXPECTED_CHANNEL_REVISION],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out1 = _redact(f"{res1.stdout}\n{res1.stderr}", password_to_redact)
+        if res1.returncode == 0 or "job_attempts" not in out1:
+            raise VerificationError(f"Expected VF-038 downgrade guard on job_attempts.\n{out1}")
+        with engine.connect() as conn:
+            if conn.execute(text("SELECT COUNT(*) FROM job_attempts WHERE id = :id"), {"id": aid}).scalar_one() != 1:
+                raise VerificationError("Failed downgrade unexpectedly deleted job_attempts row.")
+
+        # 2. Remove attempt; populated jobs row still blocks downgrade!
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM job_attempts WHERE id = :id"), {"id": aid})
+            aid = None
+        res2 = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", EXPECTED_CHANNEL_REVISION],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out2 = _redact(f"{res2.stdout}\n{res2.stderr}", password_to_redact)
+        if res2.returncode == 0 or "jobs" not in out2:
+            raise VerificationError(f"Expected VF-038 downgrade guard on jobs.\n{out2}")
+
+        # 3. Remove job; populated worker_heartbeats row still blocks downgrade!
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": jid})
+            jid = None
+            conn.execute(
+                text(
+                    "INSERT INTO worker_heartbeats (worker_id, worker_name, status) "
+                    "VALUES (:wid, 'worker-dg', 'idle')"
+                ),
+                {"wid": wid},
+            )
+        res3 = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", EXPECTED_CHANNEL_REVISION],
+            cwd=BACKEND_DIR,
+            env=dict(alembic_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out3 = _redact(f"{res3.stdout}\n{res3.stderr}", password_to_redact)
+        if res3.returncode == 0 or "worker_heartbeats" not in out3:
+            raise VerificationError(f"Expected VF-038 downgrade guard on worker_heartbeats.\n{out3}")
+
+        # Clear worker_heartbeats so all 3 tables are empty for concurrent locking regression tests.
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"), {"wid": wid})
+
+        # 4. Concurrent TOCTOU regression: an in-flight INSERT on jobs that commits while
+        # downgrade waits for ACCESS EXCLUSIVE MUST be observed post-lock and cause 22023 rejection
+        # (never silently dropped!).
+        race_jid: uuid.UUID | None = None
+        with engine.connect() as writer_conn:
+            writer_tx = writer_conn.begin()
+            try:
+                race_jid = writer_conn.execute(
+                    text(
+                        "INSERT INTO jobs (channel_id, job_type, idempotency_key, request_fingerprint) "
+                        "VALUES (:c, 'mock_noop', 'idem-dg-race', :fp) RETURNING id"
+                    ),
+                    {"c": cid, "fp": "c" * 64},
+                ).scalar_one()
+
+                downgrade_result: dict[str, subprocess.CompletedProcess[str]] = {}
+
+                def _run_concurrent_downgrade() -> None:
+                    downgrade_result["res"] = subprocess.run(
+                        [sys.executable, "-m", "alembic", "downgrade", EXPECTED_CHANNEL_REVISION],
+                        cwd=BACKEND_DIR,
+                        env=dict(alembic_env),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                dg_thread = threading.Thread(target=_run_concurrent_downgrade, daemon=True)
+                dg_thread.start()
+
+                # Wait deterministically until PostgreSQL reports the downgrade session is blocked
+                # waiting for an AccessExclusiveLock on jobs (proving LOCK TABLE ran BEFORE COUNT(*)).
+                lock_wait_observed = False
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    with engine.connect() as probe_conn:
+                        waiter_count = probe_conn.execute(
+                            text(
+                                "SELECT COUNT(*) "
+                                "FROM pg_locks l "
+                                "JOIN pg_class c ON c.oid = l.relation "
+                                "WHERE c.relname = 'jobs' "
+                                "  AND l.mode = 'AccessExclusiveLock' "
+                                "  AND NOT l.granted"
+                            )
+                        ).scalar_one()
+                    if waiter_count >= 1:
+                        lock_wait_observed = True
+                        break
+                    if not dg_thread.is_alive():
+                        break
+                    time.sleep(0.05)
+
+                if not lock_wait_observed:
+                    writer_tx.rollback()
+                    dg_thread.join(timeout=10.0)
+                    raise VerificationError(
+                        "Expected concurrent downgrade to block waiting for AccessExclusiveLock on jobs."
+                    )
+
+                # Commit the in-flight insert while downgrade is waiting on the lock!
+                writer_tx.commit()
+                dg_thread.join(timeout=10.0)
+                if dg_thread.is_alive() or "res" not in downgrade_result:
+                    raise VerificationError("Concurrent downgrade thread did not finish in time.")
+
+                res_race = downgrade_result["res"]
+                out_race = _redact(f"{res_race.stdout}\n{res_race.stderr}", password_to_redact)
+                if res_race.returncode == 0 or "Refusing downgrade to 7e3c9b4d1a2f" not in out_race or "jobs" not in out_race:
+                    raise VerificationError(
+                        f"Concurrent in-flight INSERT was not caught by post-lock downgrade guard.\n{out_race}"
+                    )
+                with engine.connect() as verify_conn:
+                    surviving = verify_conn.execute(
+                        text("SELECT COUNT(*) FROM jobs WHERE id = :jid"),
+                        {"jid": race_jid},
+                    ).scalar_one()
+                    if surviving != 1:
+                        raise VerificationError(
+                            f"Committed concurrent job row was lost during failed downgrade (count={surviving})."
+                        )
+                    versions = [
+                        r[0]
+                        for r in verify_conn.execute(text("SELECT version_num FROM alembic_version")).all()
+                    ]
+                    if versions != [EXPECTED_HEAD_REVISION]:
+                        raise VerificationError(
+                            f"Expected alembic_version to stay at {EXPECTED_HEAD_REVISION}, got {versions!r}."
+                        )
+            except BaseException:
+                if writer_tx.is_active:
+                    writer_tx.rollback()
+                raise
+            finally:
+                if race_jid is not None:
+                    with engine.begin() as cleanup_conn:
+                        cleanup_conn.execute(text("DELETE FROM jobs WHERE id = :jid"), {"jid": race_jid})
+
+        # 5. Bounded lock_timeout fail-safe: when a blocking transaction holds a conflicting lock
+        # past lock_timeout, downgrade fails cleanly with SQLSTATE 55P03 leaving schema intact.
+        with engine.connect() as blocker_conn:
+            blocker_tx = blocker_conn.begin()
+            try:
+                blocker_conn.execute(text("SELECT COUNT(*) FROM jobs")).scalar_one()
+                with engine.connect() as timed_conn:
+                    timed_conn.execute(text("SET lock_timeout = '250ms'"))
+                    timed_conn.commit()
+                    cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                    cfg.attributes["configure_logger"] = False
+                    cfg.attributes["connection"] = timed_conn
+                    try:
+                        alembic_command.downgrade(cfg, EXPECTED_CHANNEL_REVISION)
+                    except DBAPIError as exc:
+                        orig = exc.orig
+                        if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "55P03":
+                            raise VerificationError(
+                                f"Expected SQLSTATE 55P03 on downgrade lock timeout, got: {exc!r}."
+                            ) from exc
+                    else:
+                        raise VerificationError(
+                            "Expected downgrade to fail with 55P03 when jobs is locked past lock_timeout."
+                        )
+            finally:
+                blocker_tx.rollback()
+
+        # 6. Isolation guard: REPEATABLE READ isolation fails closed (SQLSTATE 25001) so a
+        # pre-lock snapshot can never hide concurrent commits.
+        rr_engine = create_engine(
+            engine.url,
+            poolclass=NullPool,
+            isolation_level="REPEATABLE READ",
+            hide_parameters=True,
+        )
+        try:
+            with rr_engine.connect() as rr_conn:
+                cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                cfg.attributes["configure_logger"] = False
+                cfg.attributes["connection"] = rr_conn
+                try:
+                    alembic_command.downgrade(cfg, EXPECTED_CHANNEL_REVISION)
+                except DBAPIError as exc:
+                    orig = exc.orig
+                    if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "25001":
+                        raise VerificationError(
+                            f"Expected SQLSTATE 25001 under REPEATABLE READ downgrade, got: {exc!r}."
+                        ) from exc
+                else:
+                    raise VerificationError(
+                        "Expected downgrade under REPEATABLE READ isolation to fail closed."
+                    )
+        finally:
+            rr_engine.dispose()
+
+        # Confirm schema and revision are completely intact after all failed downgrade attempts.
+        with engine.connect() as verify_conn:
+            verify_head_schema(verify_conn)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"), {"wid": wid})
+            if aid is not None:
+                conn.execute(text("DELETE FROM job_attempts WHERE id = :id"), {"id": aid})
+            if jid is not None:
+                conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": jid})
+            if cid is not None:
+                conn.execute(text("DELETE FROM channels WHERE id = :id"), {"id": cid})
+            if uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": uid})
+
+
 def main() -> int:
     """Run full isolated PostgreSQL 17 migration verification end-to-end."""
     url = build_ci_database_url(os.environ)
@@ -2634,8 +4010,19 @@ def main() -> int:
             "10 tables, 96 columns, 62 constraints, 18 backing + 21 explicit indexes."
         )
 
-        # 6. Verify 7e3c9b4d1a2f preflight rejection + populated legacy upgrade to head.
+        # 6. Verify 7e3c9b4d1a2f preflight rejection + populated legacy upgrade to 7e3c9b4d1a2f.
         verify_channel_legacy_upgrade_and_preflight(
+            engine, alembic_env, password_to_redact=password
+        )
+        with engine.connect() as conn:
+            verify_channel_schema(conn)
+        print(
+            f"OK: Upgraded {EXPECTED_AUTH_REVISION} -> {EXPECTED_CHANNEL_REVISION} (populated legacy path) "
+            "and verified 11 tables, 129 columns, 85 constraints, 19 backing + 24 explicit indexes."
+        )
+
+        # 7. Populated upgrade 7e3c9b4d1a2f -> 9f4a2c8e6b1d (VF-038) preserving all legacy rows.
+        verify_job_queue_populated_upgrade(
             engine, alembic_env, password_to_redact=password
         )
         head_out = run_alembic(
@@ -2649,30 +4036,44 @@ def main() -> int:
         with engine.connect() as conn:
             verify_head_schema(conn)
         print(
-            f"OK: Upgraded {EXPECTED_AUTH_REVISION} -> {EXPECTED_HEAD_REVISION} (populated legacy path) "
-            "and verified 11 tables, 129 columns, 85 constraints, 19 backing + 24 explicit indexes."
+            f"OK: Upgraded {EXPECTED_CHANNEL_REVISION} -> {EXPECTED_HEAD_REVISION} (populated legacy path) "
+            "and verified 14 tables, 188 columns, 141 constraints, 26 backing + 34 explicit indexes."
         )
 
-        # 7. Head runtime constraint checks (auth + channel management).
+        # 8. Head runtime constraint checks (auth + channel + background job queue & concurrent race).
         verify_head_runtime_constraints(engine)
         verify_channel_head_runtime_constraints(engine)
+        verify_job_queue_head_runtime_constraints(engine)
         print(
-            "OK: Verified auth & channel runtime constraints, safe defaults, partial uniques, "
-            "schedule slot uniqueness, and rollback cleanup."
+            "OK: Verified auth, channel, and VF-038 job queue runtime constraints, JSONB boundaries, "
+            "composite FKs, concurrent ux_job_attempts_one_running_per_job, and SET NULL compatibility."
         )
 
-        # 8. Verify downgrade data-loss safeguard, then clean step-down to 41b22b63caf2 -> c6706b1eb6ae -> base.
-        verify_channel_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
+        # 9. Verify VF-038 downgrade safeguard, then clean step-down 9f4a2c8e6b1d -> 7e3c9b4d1a2f.
+        verify_job_queue_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
         with engine.connect() as conn:
             verify_target_identity(
                 conn,
                 require_empty_schema=False,
                 allowed_tables=EXPECTED_HEAD_UPGRADED_TABLES,
             )
+        run_alembic(["downgrade", EXPECTED_CHANNEL_REVISION], alembic_env, password_to_redact=password)
+        with engine.connect() as conn:
+            verify_channel_schema(conn)
+        print(f"OK: Downgraded {EXPECTED_HEAD_REVISION} -> {EXPECTED_CHANNEL_REVISION} preserving 11 tables.")
+
+        # 10. Verify Milestone 04 downgrade safeguard and clean step-down to 41b22b63caf2 -> c6706b1eb6ae -> base.
+        verify_channel_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
+        with engine.connect() as conn:
+            verify_target_identity(
+                conn,
+                require_empty_schema=False,
+                allowed_tables=EXPECTED_CHANNEL_UPGRADED_TABLES,
+            )
         run_alembic(["downgrade", EXPECTED_AUTH_REVISION], alembic_env, password_to_redact=password)
         with engine.connect() as conn:
             verify_auth_schema(conn)
-        print(f"OK: Downgraded {EXPECTED_HEAD_REVISION} -> {EXPECTED_AUTH_REVISION} preserving 10 tables.")
+        print(f"OK: Downgraded {EXPECTED_CHANNEL_REVISION} -> {EXPECTED_AUTH_REVISION} preserving 10 tables.")
 
         run_alembic(["downgrade", EXPECTED_REVISION], alembic_env, password_to_redact=password)
         with engine.connect() as conn:
@@ -2691,7 +4092,7 @@ def main() -> int:
             verify_downgraded_schema(conn)
         print("OK: Revalidated target, downgraded to base, and verified clean removal.")
 
-        # 9. Upgrade empty base -> head directly and repeat complete 11-table verification.
+        # 11. Upgrade empty base -> head directly and repeat complete 14-table verification.
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
         reupgrade_current = run_alembic(
             ["current"], alembic_env, password_to_redact=password
@@ -2703,9 +4104,9 @@ def main() -> int:
             )
         with engine.connect() as conn:
             verify_head_schema(conn)
-        print(f"OK: Re-upgraded empty base -> {EXPECTED_HEAD_REVISION} and re-verified full 11-table schema.")
+        print(f"OK: Re-upgraded empty base -> {EXPECTED_HEAD_REVISION} and re-verified full 14-table schema.")
 
-        # 10. Run alembic check for ORM metadata drift across all 11 tables.
+        # 12. Run alembic check for ORM metadata drift across all 14 tables.
         run_alembic(["check"], alembic_env, password_to_redact=password)
         print("OK: 'alembic check' confirmed zero schema drift against ORM metadata.")
     finally:

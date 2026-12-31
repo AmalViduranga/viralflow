@@ -70,7 +70,13 @@ EXPECTED_AUTH_TABLES: tuple[str, ...] = (
     "audit_logs",
 )
 EXPECTED_ALL_TABLES: frozenset[str] = frozenset(
-    (*EXPECTED_CORE_TABLES, *EXPECTED_AUTH_TABLES)
+    (
+        *EXPECTED_CORE_TABLES,
+        *EXPECTED_AUTH_TABLES,
+        "jobs",
+        "job_attempts",
+        "worker_heartbeats",
+    )
 )
 
 FORBIDDEN_PLAINTEXT_COLUMNS: frozenset[str] = frozenset(

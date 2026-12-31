@@ -1,16 +1,16 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAppQueryClient } from "@/app/queryClient";
 import { ROUTES } from "@/app/routes";
 import { ThemeProvider } from "@/app/ThemeProvider";
-import { AppShell } from "@/components/layout";
 import { AuthGuardBoundary } from "@/features/auth/AuthGuardBoundary";
 import { AuthProvider } from "@/features/auth/AuthProvider";
 import { LoginPage } from "@/features/auth/LoginPage";
+import { ActiveChannelProvider } from "@/features/channels/ActiveChannelProvider";
 import { ChannelDetailPage } from "@/features/channels/ChannelDetailPage";
 import { ChannelsDashboardPage } from "@/features/channels/ChannelsDashboardPage";
 import { ChannelWizardPage } from "@/features/channels/wizard/ChannelWizardPage";
@@ -403,8 +403,11 @@ function createMockChannelsApi(overrides?: Partial<ChannelsApiClient>): Channels
   };
 }
 
+const activeQueryClients: ReturnType<typeof createAppQueryClient>[] = [];
+
 function renderWizardApp(channelsApi: ChannelsApiClient, initialPath: string = ROUTES.CHANNEL_NEW) {
   const queryClient = createAppQueryClient();
+  activeQueryClients.push(queryClient);
   const authApi = createTestAuthApi();
 
   return {
@@ -412,12 +415,20 @@ function renderWizardApp(channelsApi: ChannelsApiClient, initialPath: string = R
     ...render(
       <ThemeProvider>
         <QueryClientProvider client={queryClient}>
-          <AuthProvider api={authApi}>
+          <AuthProvider api={authApi} pollIntervalMs={600_000}>
             <MemoryRouter initialEntries={[initialPath]}>
               <Routes>
                 <Route path={ROUTES.LOGIN} element={<LoginPage />} />
                 <Route element={<AuthGuardBoundary />}>
-                  <Route element={<AppShell />}>
+                  <Route
+                    element={
+                      <ActiveChannelProvider api={channelsApi}>
+                        <main>
+                          <Outlet />
+                        </main>
+                      </ActiveChannelProvider>
+                    }
+                  >
                     <Route
                       path={ROUTES.CHANNELS}
                       element={<ChannelsDashboardPage api={channelsApi} />}
@@ -451,199 +462,224 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
     window.sessionStorage.clear();
   });
 
-  it("completes full 8-step draft creation with shared settings/schedule versions, DST preview, pre-OAuth platforms, and explicit activation confirmation", async () => {
-    const user = userEvent.setup();
-    const api = createMockChannelsApi();
-    renderWizardApp(api, ROUTES.CHANNEL_NEW);
-
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Create channel" }),
-    ).toBeInTheDocument();
-
-    // All 8 steps are registered in navigation.
-    const stepNav = screen.getByRole("navigation", { name: "Channel setup steps" });
-    for (const label of [
-      /general/i,
-      /audience/i,
-      /content/i,
-      /video/i,
-      /automation/i,
-      /schedule/i,
-      /platforms/i,
-      /review/i,
-    ]) {
-      expect(within(stepNav).getByRole("button", { name: label })).toBeInTheDocument();
+  afterEach(() => {
+    while (activeQueryClients.length > 0) {
+      activeQueryClients.pop()?.clear();
     }
+  });
 
-    // Step 1: General — auto-slug stops overwriting after manual edit; no POST until explicit click.
-    const nameInput = screen.getByLabelText(/channel display name/i);
-    const slugInput = screen.getByLabelText(/channel slug/i);
-    await user.type(nameInput, "Midnight Riddles");
-    expect(slugInput).toHaveValue("midnight-riddles");
-    await user.clear(slugInput);
-    await user.type(slugInput, "riddle-vault");
-    await user.type(nameInput, " Studio");
-    expect(slugInput).toHaveValue("riddle-vault");
-    expect(api.createChannel).not.toHaveBeenCalled();
+  it("completes full 8-step draft creation with shared settings/schedule versions, DST preview, pre-OAuth platforms, and explicit activation confirmation", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createMockChannelsApi();
+    const { queryClient } = renderWizardApp(api, ROUTES.CHANNEL_NEW);
+    try {
+      expect(
+        await screen.findByRole("heading", { level: 1, name: "Create channel" }),
+      ).toBeInTheDocument();
+      const main = screen.getByRole("main");
 
-    await user.click(screen.getByRole("button", { name: /create draft & continue/i }));
-    await waitFor(() => expect(api.createChannel).toHaveBeenCalledTimes(1));
+      // All 8 steps are registered in navigation (single DOM role scan).
+      const stepNav = within(main).getByRole("navigation", { name: "Channel setup steps" });
+      const stepButtonNames = within(stepNav)
+        .getAllByRole("button")
+        .map((btn) => btn.textContent ?? "");
+      for (const label of [
+        /general/i,
+        /audience/i,
+        /content/i,
+        /video/i,
+        /automation/i,
+        /schedule/i,
+        /platforms/i,
+        /review/i,
+      ]) {
+        expect(stepButtonNames.some((name) => label.test(name))).toBe(true);
+      }
 
-    // Back to Step 1 -> edit -> PATCH (never duplicate POST).
-    expect(await screen.findByText("Language & target markets")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Previous" }));
-    await user.type(screen.getByLabelText(/channel display name/i), " HQ");
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-    await waitFor(() => expect(api.updateChannel).toHaveBeenCalledTimes(1));
-    expect(api.createChannel).toHaveBeenCalledTimes(1);
+      // Step 1: General — auto-slug stops overwriting after manual edit; no POST until explicit click.
+      const nameInput = within(main).getByLabelText(/channel display name/i);
+      const slugInput = within(main).getByLabelText(/channel slug/i);
+      await user.click(nameInput);
+      await user.paste("Midnight Riddles");
+      expect(slugInput).toHaveValue("midnight-riddles");
+      await user.clear(slugInput);
+      await user.click(slugInput);
+      await user.paste("riddle-vault");
+      await user.click(nameInput);
+      await user.paste(" Studio");
+      expect(slugInput).toHaveValue("riddle-vault");
+      expect(api.createChannel).not.toHaveBeenCalled();
 
-    // Step 2: Audience (version 1 -> 2)
-    expect(await screen.findByText("Language & target markets")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /united kingdom/i }));
-    await user.type(screen.getByLabelText(/search iana timezones/i), "New_York");
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: /^iana timezone/i }),
-      "America/New_York",
-    );
-    await user.click(screen.getByRole("radio", { name: /teens & adults/i }));
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-    await waitFor(() =>
-      expect(api.updateChannelSettings).toHaveBeenCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        expect.objectContaining({ version: 1, timezone: "America/New_York" }),
-      ),
-    );
+      await user.click(within(main).getByRole("button", { name: /create draft & continue/i }));
+      await waitFor(() => expect(api.createChannel).toHaveBeenCalledTimes(1));
 
-    // Step 3: Content (version 2 -> 3)
-    expect(await screen.findByText("Content niches")).toBeInTheDocument();
-    await user.type(screen.getByLabelText(/custom niche label/i), "Deep Sea Mysteries");
-    await user.click(screen.getByRole("button", { name: "Add custom niche" }));
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-    await waitFor(() =>
-      expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        expect.objectContaining({ version: 2 }),
-      ),
-    );
+      // Back to Step 1 -> edit -> PATCH (never duplicate POST).
+      expect(await within(main).findByText("Language & target markets")).toBeInTheDocument();
+      await user.click(within(main).getByRole("button", { name: "Previous" }));
+      const editNameInput = within(main).getByLabelText(/channel display name/i);
+      await user.click(editNameInput);
+      await user.paste(" HQ");
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+      await waitFor(() => expect(api.updateChannel).toHaveBeenCalledTimes(1));
+      expect(api.createChannel).toHaveBeenCalledTimes(1);
 
-    // Step 4: Video Style (version 3 -> 4)
-    expect(await screen.findByText("Duration & framing")).toBeInTheDocument();
-    await user.selectOptions(screen.getByLabelText(/music mood/i), "none");
-    expect(screen.queryByLabelText(/music mix volume/i)).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-    await waitFor(() =>
-      expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        expect.objectContaining({ version: 3 }),
-      ),
-    );
+      // Step 2: Audience (version 1 -> 2)
+      expect(await within(main).findByText("Language & target markets")).toBeInTheDocument();
+      await user.click(within(main).getByRole("button", { name: /united kingdom/i }));
+      const timezoneSearchInput = within(main).getByLabelText(/search iana timezones/i);
+      await user.click(timezoneSearchInput);
+      await user.paste("New_York");
+      await user.selectOptions(within(main).getByLabelText(/^iana timezone/i), "America/New_York");
+      await user.click(within(main).getByRole("radio", { name: /teens & adults/i }));
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+      await waitFor(() =>
+        expect(api.updateChannelSettings).toHaveBeenCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          expect.objectContaining({ version: 1, timezone: "America/New_York" }),
+        ),
+      );
 
-    // Step 5: Automation — switching to Fully Automatic never auto-enables auto_publish!
-    expect(await screen.findByText("Operating mode")).toBeInTheDocument();
-    await user.click(screen.getByRole("radio", { name: /fully automatic/i }));
-    expect(screen.getByLabelText(/automatic publishing/i)).not.toBeChecked();
-    expect(screen.getByLabelText(/require manual approval/i)).toBeChecked();
+      // Step 3: Content (version 2 -> 3)
+      expect(await within(main).findByText("Content niches")).toBeInTheDocument();
+      const customNicheInput = within(main).getByLabelText(/custom niche label/i);
+      await user.click(customNicheInput);
+      await user.paste("Deep Sea Mysteries");
+      await user.click(within(main).getByRole("button", { name: "Add custom niche" }));
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+      await waitFor(() =>
+        expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          expect.objectContaining({ version: 2 }),
+        ),
+      );
 
-    // Enabling auto_publish while manual approval is checked triggers validation error.
-    await user.click(screen.getByLabelText(/automatic publishing/i));
-    expect(
-      screen.getByText(/automatic publishing cannot be enabled while manual approval is required/i),
-    ).toBeInTheDocument();
+      // Step 4: Video Style (version 3 -> 4)
+      expect(await within(main).findByText("Duration & framing")).toBeInTheDocument();
+      await user.selectOptions(within(main).getByLabelText(/music mood/i), "none");
+      expect(within(main).queryByLabelText(/music mix volume/i)).not.toBeInTheDocument();
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+      await waitFor(() =>
+        expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          expect.objectContaining({ version: 3 }),
+        ),
+      );
 
-    // Switch back to Semi-Automatic (valid, auto_publish=false, manual review required) & save (version 4 -> 5).
-    await user.click(screen.getByRole("radio", { name: /semi-automatic/i }));
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-    await waitFor(() =>
-      expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        expect.objectContaining({
-          version: 4,
-          automation_mode: "semi_auto",
-          auto_generate: true,
-          auto_publish: false,
-          require_manual_review: true,
-        }),
-      ),
-    );
+      // Step 5: Automation — switching to Fully Automatic never auto-enables auto_publish!
+      expect(await within(main).findByText("Operating mode")).toBeInTheDocument();
+      await user.click(within(main).getByRole("radio", { name: /fully automatic/i }));
+      expect(within(main).getByLabelText(/automatic publishing/i)).not.toBeChecked();
+      expect(within(main).getByLabelText(/require manual approval/i)).toBeChecked();
 
-    // Step 6: Schedule — add Monday slot, check duplicate prevention, copy to all days, save with shared version 5!
-    expect(await screen.findByText("Weekly publishing schedule")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Add slot to Monday" }));
-    // Duplicate same time on Monday rejected.
-    await user.click(screen.getByRole("button", { name: "Add slot to Monday" }));
-    expect(screen.getByText(/monday already has a publishing slot at 12:00/i)).toBeInTheDocument();
+      // Enabling auto_publish while manual approval is checked triggers validation error.
+      await user.click(within(main).getByLabelText(/automatic publishing/i));
+      expect(
+        within(main).getByText(
+          /automatic publishing cannot be enabled while manual approval is required/i,
+        ),
+      ).toBeInTheDocument();
 
-    // Apply Monday schedule to all 7 days.
-    await user.click(screen.getByRole("button", { name: "Apply Monday schedule to all days" }));
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
-
-    await waitFor(() =>
-      expect(api.replaceChannelSchedule).toHaveBeenCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        {
-          version: 5,
-          slots: [0, 1, 2, 3, 4, 5, 6].map((day) => ({
-            day_of_week: day,
-            slot_time_local: "12:00",
-            enabled: true,
-          })),
-        },
-      ),
-    );
-
-    // Step 7: Platforms — configure YouTube Shorts (pending, never connected) and advance to Review.
-    expect(await screen.findByText("Platform publishing defaults")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /configure youtube shorts/i }));
-    await user.click(screen.getByRole("button", { name: /add youtube shorts/i }));
-    await waitFor(() =>
-      expect(api.createChannelDestination).toHaveBeenCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        expect.objectContaining({
-          platform: "youtube",
-          daily_publish_limit: 2,
-          platform_config: expect.objectContaining({
-            schema_version: 1,
-            default_privacy: "private",
-            made_for_kids: false,
-            notify_subscribers: true,
-            allow_comments: true,
+      // Switch back to Semi-Automatic (valid, auto_publish=false, manual review required) & save (version 4 -> 5).
+      await user.click(within(main).getByRole("radio", { name: /semi-automatic/i }));
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+      await waitFor(() =>
+        expect(api.updateChannelSettings).toHaveBeenLastCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          expect.objectContaining({
+            version: 4,
+            automation_mode: "semi_auto",
+            auto_generate: true,
+            auto_publish: false,
+            require_manual_review: true,
           }),
-        }),
-      ),
-    );
-    expect(screen.getAllByText("Pending authorization").length).toBeGreaterThanOrEqual(2);
-    expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+        ),
+      );
 
-    await user.click(screen.getByRole("button", { name: /save & continue/i }));
+      // Step 6: Schedule — add Monday slot, check duplicate prevention, copy to all days, save with shared version 5!
+      expect(await within(main).findByText("Weekly publishing schedule")).toBeInTheDocument();
+      await user.click(within(main).getByRole("button", { name: "Add slot to Monday" }));
+      // Duplicate same time on Monday rejected.
+      await user.click(within(main).getByRole("button", { name: "Add slot to Monday" }));
+      expect(
+        within(main).getByText(/monday already has a publishing slot at 12:00/i),
+      ).toBeInTheDocument();
 
-    // Step 8: Review — shows readiness, blocking reasons, Save as Draft & explicit Activate confirmation.
-    expect(await screen.findByText("Execution readiness")).toBeInTheDocument();
-    expect(screen.getByText(/workers are not yet deployed/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /save as draft/i })).toBeInTheDocument();
+      // Apply Monday schedule to all 7 days.
+      await user.click(
+        within(main).getByRole("button", { name: "Apply Monday schedule to all days" }),
+      );
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
 
-    // Never auto-activated! Clicking Activate opens confirmation dialog.
-    expect(api.runLifecycleAction).not.toHaveBeenCalled();
-    await user.click(screen.getAllByRole("button", { name: /activate channel/i })[0]!);
-    const confirmDialog = screen.getByRole("dialog");
-    expect(within(confirmDialog).getByText(/permanently immutable/i)).toBeInTheDocument();
+      await waitFor(() =>
+        expect(api.replaceChannelSchedule).toHaveBeenCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          {
+            version: 5,
+            slots: [0, 1, 2, 3, 4, 5, 6].map((day) => ({
+              day_of_week: day,
+              slot_time_local: "12:00",
+              enabled: true,
+            })),
+          },
+        ),
+      );
 
-    await user.click(within(confirmDialog).getByRole("button", { name: "Activate channel" }));
-    await waitFor(() =>
-      expect(api.runLifecycleAction).toHaveBeenCalledWith(
-        "99999999-1111-1111-1111-111111111111",
-        "activate",
-        { version: 2, reason: undefined },
-      ),
-    );
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Midnight Riddles Studio HQ" }),
-    ).toBeInTheDocument();
-    expect(window.localStorage.length).toBe(0);
-    expect(window.sessionStorage.length).toBe(0);
+      // Step 7: Platforms — configure YouTube Shorts (pending, never connected) and advance to Review.
+      expect(await within(main).findByText("Platform publishing defaults")).toBeInTheDocument();
+      await user.click(within(main).getByRole("button", { name: /configure youtube shorts/i }));
+      await user.click(within(main).getByRole("button", { name: /add youtube shorts/i }));
+      await waitFor(() =>
+        expect(api.createChannelDestination).toHaveBeenCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          expect.objectContaining({
+            platform: "youtube",
+            daily_publish_limit: 2,
+            platform_config: expect.objectContaining({
+              schema_version: 1,
+              default_privacy: "private",
+              made_for_kids: false,
+              notify_subscribers: true,
+              allow_comments: true,
+            }),
+          }),
+        ),
+      );
+      expect(within(main).getAllByText("Pending authorization").length).toBeGreaterThanOrEqual(2);
+      expect(within(main).queryByText("Connected")).not.toBeInTheDocument();
+
+      await user.click(within(main).getByRole("button", { name: /save & continue/i }));
+
+      // Step 8: Review — shows readiness, blocking reasons, Save as Draft & explicit Activate confirmation.
+      expect(await within(main).findByText("Execution readiness")).toBeInTheDocument();
+      expect(within(main).getByText(/workers are not yet deployed/i)).toBeInTheDocument();
+      expect(within(main).getByRole("button", { name: /save as draft/i })).toBeInTheDocument();
+
+      // Never auto-activated! Clicking Activate opens confirmation dialog.
+      expect(api.runLifecycleAction).not.toHaveBeenCalled();
+      await user.click(within(main).getAllByRole("button", { name: /activate channel/i })[0]!);
+      const confirmDialog = screen.getByRole("dialog");
+      expect(within(confirmDialog).getByText(/permanently immutable/i)).toBeInTheDocument();
+
+      await user.click(within(confirmDialog).getByRole("button", { name: "Activate channel" }));
+      await waitFor(() =>
+        expect(api.runLifecycleAction).toHaveBeenCalledWith(
+          "99999999-1111-1111-1111-111111111111",
+          "activate",
+          { version: 2, reason: undefined },
+        ),
+      );
+      expect(
+        await within(main).findByRole("heading", { level: 1, name: "Midnight Riddles Studio HQ" }),
+      ).toBeInTheDocument();
+      expect(window.localStorage.length).toBe(0);
+      expect(window.sessionStorage.length).toBe(0);
+    } finally {
+      queryClient.clear();
+    }
   });
 
   it("handles independent destination save failures by retaining YouTube success and retrying only Facebook, plus local disconnect", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let failFacebookOnce = true;
 
     const baseApi = createMockChannelsApi();
@@ -706,7 +742,7 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
   });
 
   it("renders server DST adjustment previews and supports clearing schedule with confirmation", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const api = createMockChannelsApi({
       getChannelSchedule: vi.fn(async () =>
         makeScheduleResponse({
@@ -749,7 +785,7 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
   });
 
   it("reverts discarded unsaved step edits (VF-034A review fix), locks slug on active channels, preserves Finish Setup without reverting to draft, and resolves 409 conflicts", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let serverVersion = 3;
     let firstPatch = true;
 
@@ -850,7 +886,7 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
   });
 
   it("validates duplicate slug 409, duration ordering, manual automation guardrails, and preserves edits on 503 offline/network failure", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let failOnce = true;
 
     const api = createMockChannelsApi({

@@ -24,6 +24,16 @@ export const CHANNELS_QUERY_KEYS = {
   destinations: (channelId: string) => ["channels", "destinations", channelId] as const,
 };
 
+export const JOBS_QUERY_KEYS = {
+  all: ["jobs"] as const,
+  lists: () => ["jobs", "list"] as const,
+  list: (params: Record<string, unknown>) => ["jobs", "list", params] as const,
+  summaries: () => ["jobs", "summary"] as const,
+  summary: (channelId: string | null) => ["jobs", "summary", channelId] as const,
+  details: () => ["jobs", "detail"] as const,
+  detail: (jobId: string) => ["jobs", "detail", jobId] as const,
+};
+
 /**
  * Create a conservative TanStack Query client aligned with ViralFlow security rules:
  * - Never automatically retries failed mutations (prevents duplicate POST/DELETE replays).

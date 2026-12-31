@@ -1,28 +1,34 @@
 """Centralized, validated environment configuration for the ViralFlow backend."""
 
+from __future__ import annotations
+
 from enum import StrEnum
 from functools import lru_cache
 import ipaddress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
+
+if TYPE_CHECKING:
+    from app.jobs.contracts import QueuePolicyConfig
+
+from app.db.url import (
+    PSYCOPG_DRIVER,
+    SECURE_REMOTE_SSL_MODES,
+    SUPPORTED_DATABASE_DRIVERS,
+    VALID_LIBPQ_SSL_MODES,
+    _get_single_query_param,
+    _is_loopback_host,
+    _is_remote_database_target,
+    _validate_database_tls,
+    normalize_database_url,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_FILE = BACKEND_DIR / ".env"
-
-SUPPORTED_DATABASE_DRIVERS: frozenset[str] = frozenset(
-    {"postgresql", "postgresql+psycopg"}
-)
-PSYCOPG_DRIVER = "postgresql+psycopg"
-VALID_LIBPQ_SSL_MODES: frozenset[str] = frozenset(
-    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-)
-SECURE_REMOTE_SSL_MODES: frozenset[str] = frozenset(
-    {"require", "verify-ca", "verify-full"}
-)
 
 ARGON2_DEFAULT_MEMORY_COST_KIB = 19456
 ARGON2_DEFAULT_TIME_COST = 2
@@ -65,120 +71,13 @@ AUTH_PRE_AUTH_CSRF_MAX_TTL_SECONDS = 86400
 TOTP_DEFAULT_ISSUER = "ViralFlow"
 TOTP_ISSUER_MAX_LENGTH = 64
 
-
-def _get_single_query_param(url: URL, key: str) -> str | None:
-    """Return a single query parameter value, rejecting duplicate definitions."""
-    if key not in url.query:
-        return None
-    raw_value = url.query[key]
-    if isinstance(raw_value, tuple):
-        raise ValueError(
-            f"DATABASE_URL must not specify duplicate '{key}' query parameters."
-        )
-    return raw_value.strip()
-
-
-def _is_loopback_host(host: str) -> bool:
-    """Return True only for localhost or IPv4/IPv6 loopback addresses."""
-    candidate = host.strip().lower()
-    if candidate == "localhost":
-        return True
-    if candidate.startswith("[") and candidate.endswith("]"):
-        candidate = candidate[1:-1]
-    try:
-        return ipaddress.ip_address(candidate).is_loopback
-    except ValueError:
-        return False
-
-
-def _is_remote_database_target(url: URL) -> bool:
-    """Determine whether any effective host or hostaddr target is non-loopback."""
-    query_host = _get_single_query_param(url, "host")
-    query_hostaddr = _get_single_query_param(url, "hostaddr")
-
-    effective_hosts: list[str] = []
-    if url.host:
-        effective_hosts.extend(part.strip() for part in url.host.split(",") if part.strip())
-    if query_host:
-        for part in query_host.split(","):
-            cleaned = part.strip()
-            if not cleaned:
-                continue
-            # Unix domain socket directory paths (e.g., /var/run/postgresql) are local.
-            if cleaned.startswith("/"):
-                continue
-            effective_hosts.append(cleaned)
-    if query_hostaddr:
-        effective_hosts.extend(
-            part.strip() for part in query_hostaddr.split(",") if part.strip()
-        )
-
-    if not effective_hosts:
-        # Local Unix domain socket connection (no TCP host or hostaddr specified).
-        return False
-
-    return any(not _is_loopback_host(host) for host in effective_hosts)
-
-
-def _validate_database_tls(url: URL) -> None:
-    """Enforce secure TLS modes for remote TCP connections and valid libpq combinations."""
-    raw_sslmode = _get_single_query_param(url, "sslmode")
-    sslmode = raw_sslmode.lower() if raw_sslmode else None
-
-    if raw_sslmode is not None and (not sslmode or sslmode not in VALID_LIBPQ_SSL_MODES):
-        raise ValueError(
-            "DATABASE_URL contains an unsupported 'sslmode' value."
-        )
-
-    raw_sslrootcert = _get_single_query_param(url, "sslrootcert")
-    sslrootcert = raw_sslrootcert.lower() if raw_sslrootcert else None
-
-    if sslrootcert == "system" and sslmode != "verify-full":
-        raise ValueError(
-            "DATABASE_URL cannot combine 'sslrootcert=system' with this 'sslmode'; "
-            "PostgreSQL/libpq requires 'sslmode=verify-full' when 'sslrootcert=system' is set."
-        )
-    if sslrootcert is not None and sslmode == "disable":
-        raise ValueError(
-            "DATABASE_URL cannot combine 'sslrootcert' with 'sslmode=disable'."
-        )
-
-    raw_channel_binding = _get_single_query_param(url, "channel_binding")
-    channel_binding = raw_channel_binding.lower() if raw_channel_binding else None
-    if channel_binding == "require" and sslmode == "disable":
-        raise ValueError(
-            "DATABASE_URL cannot combine 'channel_binding=require' with 'sslmode=disable'."
-        )
-
-    if _is_remote_database_target(url) and sslmode not in SECURE_REMOTE_SSL_MODES:
-        raise ValueError(
-            "Remote PostgreSQL connections must specify a secure 'sslmode' "
-            "('require', 'verify-ca', or 'verify-full')."
-        )
-
-
-def normalize_database_url(raw_url: str) -> URL:
-    """Validate and normalize a PostgreSQL URL to the Psycopg 3 SQLAlchemy dialect."""
-    try:
-        parsed = make_url(raw_url)
-    except ArgumentError as exc:
-        raise ValueError(
-            "DATABASE_URL is not a valid PostgreSQL connection URL."
-        ) from exc
-
-    if parsed.drivername not in SUPPORTED_DATABASE_DRIVERS:
-        raise ValueError(
-            "Unsupported DATABASE_URL scheme. Supported schemes are "
-            "'postgresql://' and 'postgresql+psycopg://'."
-        )
-
-    if not parsed.host and not parsed.database:
-        raise ValueError(
-            "DATABASE_URL must specify a valid PostgreSQL host or database name."
-        )
-
-    _validate_database_tls(parsed)
-    return parsed.set(drivername=PSYCOPG_DRIVER)
+JOBS_DEFAULT_MAX_QUEUED_PER_CHANNEL = 25
+JOBS_DEFAULT_MAX_QUEUED_GLOBAL = 200
+JOBS_DEFAULT_MAX_ACTIVE_PER_CHANNEL = 1
+JOBS_DEFAULT_WORKER_STALE_THRESHOLD_SECONDS = 90
+JOBS_DEFAULT_MUTATION_RATE_LIMIT_MAX_REQUESTS = 30
+JOBS_DEFAULT_MUTATION_RATE_LIMIT_WINDOW_SECONDS = 60
+JOBS_DEFAULT_TERMINAL_RETENTION_DAYS = 30
 
 
 class AppEnvironment(StrEnum):
@@ -286,6 +185,28 @@ class Settings(BaseSettings):
     totp_issuer: str = Field(default=TOTP_DEFAULT_ISSUER)
     auth_hash_pepper: SecretStr | None = Field(default=None)
     gemini_api_key: SecretStr | None = Field(default=None)
+    enable_mock_jobs: bool = Field(default=False)
+    jobs_max_queued_per_channel: int = Field(
+        default=JOBS_DEFAULT_MAX_QUEUED_PER_CHANNEL, ge=1, le=1000
+    )
+    jobs_max_queued_global: int = Field(
+        default=JOBS_DEFAULT_MAX_QUEUED_GLOBAL, ge=1, le=10000
+    )
+    jobs_max_active_per_channel: int = Field(
+        default=JOBS_DEFAULT_MAX_ACTIVE_PER_CHANNEL, ge=1, le=20
+    )
+    jobs_worker_stale_threshold_seconds: int = Field(
+        default=JOBS_DEFAULT_WORKER_STALE_THRESHOLD_SECONDS, ge=30, le=900
+    )
+    jobs_mutation_rate_limit_max_requests: int = Field(
+        default=JOBS_DEFAULT_MUTATION_RATE_LIMIT_MAX_REQUESTS, ge=1, le=600
+    )
+    jobs_mutation_rate_limit_window_seconds: int = Field(
+        default=JOBS_DEFAULT_MUTATION_RATE_LIMIT_WINDOW_SECONDS, ge=10, le=3600
+    )
+    jobs_terminal_retention_days: int = Field(
+        default=JOBS_DEFAULT_TERMINAL_RETENTION_DAYS, ge=1, le=365
+    )
 
     @field_validator("app_env", mode="before")
     @classmethod
@@ -387,14 +308,27 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _apply_production_safeguards(self) -> "Settings":
-        """Enforce safe production defaults and forbid production debug mode."""
+        """Enforce safe production defaults and forbid production debug/mock flags."""
         if self.app_env is AppEnvironment.PRODUCTION:
             if self.debug:
                 raise ValueError(
                     "DEBUG must not be enabled when APP_ENV is 'production'."
                 )
+            if self.enable_mock_jobs:
+                raise ValueError(
+                    "ENABLE_MOCK_JOBS must not be enabled when APP_ENV is 'production'."
+                )
             if "api_docs_enabled" not in self.model_fields_set:
                 object.__setattr__(self, "api_docs_enabled", False)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_jobs_queue_settings(self) -> "Settings":
+        """Enforce coherent background job queue capacity bounds."""
+        if self.jobs_max_queued_global < self.jobs_max_queued_per_channel:
+            raise ValueError(
+                "JOBS_MAX_QUEUED_GLOBAL must be >= JOBS_MAX_QUEUED_PER_CHANNEL."
+            )
         return self
 
     @model_validator(mode="after")
@@ -510,6 +444,27 @@ class Settings(BaseSettings):
         from app.auth.security import parse_trusted_proxies
 
         return parse_trusted_proxies(self.trusted_proxies)
+
+    @property
+    def mock_jobs_allowed(self) -> bool:
+        """Return True strictly when non-production AND ENABLE_MOCK_JOBS is true."""
+        return (
+            self.app_env is not AppEnvironment.PRODUCTION
+            and self.enable_mock_jobs
+        )
+
+    def to_queue_policy_config(self) -> QueuePolicyConfig:
+        """Build a validated ``QueuePolicyConfig`` reflecting active backend settings."""
+        from app.jobs.contracts import QueuePolicyConfig
+
+        return QueuePolicyConfig(
+            max_queued_per_channel=self.jobs_max_queued_per_channel,
+            max_queued_global=self.jobs_max_queued_global,
+            max_active_per_channel=self.jobs_max_active_per_channel,
+            worker_stale_threshold_seconds=self.jobs_worker_stale_threshold_seconds,
+            app_env=self.app_env.value,
+            enable_mock_jobs=self.mock_jobs_allowed,
+        )
 
     def get_database_url(self) -> URL | None:
         """Return the normalized SQLAlchemy URL object when DATABASE_URL is set."""

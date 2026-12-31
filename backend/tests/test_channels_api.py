@@ -39,6 +39,7 @@ from app.models.audit_log import AuditLog
 from app.models.auth_session import AuthSession
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import AutomationMode, ChannelSettings
+from app.models.job import Job, JobStatus
 from app.models.social_account import SocialAccount, SocialAccountStatus
 from app.models.user import User
 
@@ -312,6 +313,47 @@ def _create_sqlite_factory() -> tuple[sessionmaker[Session], object]:
                 entity_id CHAR(36),
                 details JSON NOT NULL DEFAULT '{}',
                 created_at TIMESTAMP NOT NULL
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE jobs (
+                id CHAR(36) PRIMARY KEY,
+                channel_id CHAR(36) NOT NULL REFERENCES channels(id) ON DELETE RESTRICT,
+                created_by_user_id CHAR(36) REFERENCES users(id) ON DELETE RESTRICT,
+                retried_from_job_id CHAR(36),
+                job_type TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                priority INTEGER NOT NULL DEFAULT 50,
+                idempotency_key TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                input_payload JSON NOT NULL DEFAULT '{}',
+                result_payload JSON,
+                progress_percent INTEGER NOT NULL DEFAULT 0,
+                progress_message TEXT,
+                scheduled_for TIMESTAMP NOT NULL,
+                expires_at TIMESTAMP,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                timeout_seconds INTEGER NOT NULL DEFAULT 300,
+                locked_by TEXT,
+                lease_token CHAR(36),
+                lease_expires_at TIMESTAMP,
+                execution_deadline_at TIMESTAMP,
+                last_heartbeat_at TIMESTAMP,
+                last_error_code TEXT,
+                last_error_message TEXT,
+                cancel_requested_at TIMESTAMP,
+                cancel_requested_by CHAR(36),
+                cancel_reason TEXT,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (channel_id, id),
+                UNIQUE (channel_id, idempotency_key)
             )
             """
         )
@@ -1127,3 +1169,135 @@ def test_session_activity_extension_and_atomic_rollback(
         ):
             with pytest.raises(ChannelSlugConflictError):
                 create_channel(race_db, owner_id=admin.id, payload=payload, now=clock())
+
+
+def test_archive_channel_atomically_cancels_queued_and_flags_running_jobs(
+    env: tuple[sessionmaker[Session], Session, TestClient, _MutableClock, User],
+) -> None:
+    """VF-040: Archiving a channel via API cancels queued/retry jobs and flags running jobs."""
+    factory, _db, client, clock, admin = env
+    session_cookie, csrf_token = _sign_in_full_mfa(client, clock)
+    cookies = {"__Host-vf_session": session_cookie}
+    headers = _auth_headers(csrf_token)
+
+    created = _send(
+        client,
+        "POST",
+        "/api/v1/channels",
+        cookies=cookies,
+        headers=headers,
+        json_body={"display_name": "Archive Jobs Brand", "slug": "archive-jobs-brand"},
+    )
+    assert created.status_code == 201
+    ch_id = uuid.UUID(created.json()["id"])
+
+    activated = _send(
+        client,
+        "POST",
+        f"/api/v1/channels/{ch_id}/activate",
+        cookies=cookies,
+        headers=headers,
+        json_body={"version": 1},
+    )
+    assert activated.status_code == 200
+    assert activated.json()["version"] == 2
+
+    # Seed queued, retry_scheduled, running, and completed jobs on this channel.
+    now = clock()
+    fp = "a" * 64
+    with factory() as seed_db:
+        j_queued = Job(
+            id=uuid.uuid4(),
+            channel_id=ch_id,
+            created_by_user_id=admin.id,
+            job_type="mock_noop",
+            status=JobStatus.QUEUED.value,
+            priority=50,
+            idempotency_key="arch-q",
+            request_fingerprint=fp,
+            input_payload={},
+            scheduled_for=now,
+            created_at=now,
+            updated_at=now,
+        )
+        j_retry = Job(
+            id=uuid.uuid4(),
+            channel_id=ch_id,
+            created_by_user_id=admin.id,
+            job_type="mock_noop",
+            status=JobStatus.RETRY_SCHEDULED.value,
+            priority=50,
+            idempotency_key="arch-r",
+            request_fingerprint=fp,
+            input_payload={},
+            attempt_count=1,
+            scheduled_for=now + timedelta(minutes=2),
+            created_at=now,
+            updated_at=now,
+        )
+        j_running = Job(
+            id=uuid.uuid4(),
+            channel_id=ch_id,
+            created_by_user_id=admin.id,
+            job_type="mock_noop",
+            status=JobStatus.RUNNING.value,
+            priority=50,
+            idempotency_key="arch-run",
+            request_fingerprint=fp,
+            input_payload={},
+            attempt_count=1,
+            locked_by="w-1",
+            lease_token=uuid.uuid4(),
+            lease_expires_at=now + timedelta(seconds=90),
+            execution_deadline_at=now + timedelta(seconds=300),
+            started_at=now,
+            scheduled_for=now,
+            created_at=now,
+            updated_at=now,
+        )
+        j_done = Job(
+            id=uuid.uuid4(),
+            channel_id=ch_id,
+            created_by_user_id=admin.id,
+            job_type="mock_noop",
+            status=JobStatus.COMPLETED.value,
+            priority=50,
+            idempotency_key="arch-done",
+            request_fingerprint=fp,
+            input_payload={},
+            result_payload={"ok": True},
+            progress_percent=100,
+            attempt_count=1,
+            started_at=now,
+            completed_at=now,
+            scheduled_for=now,
+            created_at=now,
+            updated_at=now,
+        )
+        seed_db.add_all([j_queued, j_retry, j_running, j_done])
+        seed_db.commit()
+        ids = (j_queued.id, j_retry.id, j_running.id, j_done.id)
+
+    archived = _send(
+        client,
+        "POST",
+        f"/api/v1/channels/{ch_id}/archive",
+        cookies=cookies,
+        headers=headers,
+        json_body={"version": 2},
+    )
+    assert archived.status_code == 200
+    assert archived.json()["status"] == "archived"
+
+    with factory() as check_db:
+        q_row = check_db.get(Job, ids[0])
+        r_row = check_db.get(Job, ids[1])
+        run_row = check_db.get(Job, ids[2])
+        done_row = check_db.get(Job, ids[3])
+        assert q_row is not None and q_row.status == JobStatus.CANCELLED.value
+        assert q_row.cancel_reason == "channel_archived" and q_row.completed_at is not None
+        assert r_row is not None and r_row.status == JobStatus.CANCELLED.value
+        assert r_row.cancel_reason == "channel_archived"
+        assert run_row is not None and run_row.status == JobStatus.CANCEL_REQUESTED.value
+        assert run_row.cancel_reason == "channel_archived" and run_row.lease_token is not None
+        assert done_row is not None and done_row.status == JobStatus.COMPLETED.value

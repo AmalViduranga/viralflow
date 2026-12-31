@@ -41,10 +41,35 @@ def test_database_settings_defaults() -> None:
     assert settings.get_database_url() is None
     assert settings.db_pool_size == 2
     assert settings.db_max_overflow == 1
+    assert settings.db_pool_size + settings.db_max_overflow == 3
     assert settings.db_pool_timeout == 10
     assert settings.db_connect_timeout == 10
     assert settings.db_statement_timeout == 5
     assert settings.db_echo is False
+
+
+def test_database_manager_enforces_conservative_connection_pool_budget() -> None:
+    """FastAPI engine passes pool_size=2, max_overflow=1 (max 3/process; 5 w/ 1 worker, 8 w/ 2)."""
+    settings = Settings(
+        database_url="postgresql+psycopg://fakeuser:fakepass@127.0.0.1:5432/viralflow_test",
+        _env_file=None,
+    )
+    manager = DatabaseManager(settings)
+    fake_engine = MagicMock()
+    with patch("app.db.session.create_engine", return_value=fake_engine) as mock_create:
+        engine = manager.get_engine()
+        assert engine is fake_engine
+        _, kwargs = mock_create.call_args
+        assert kwargs["pool_size"] == 2
+        assert kwargs["max_overflow"] == 1
+        assert kwargs["pool_pre_ping"] is True
+        assert kwargs["hide_parameters"] is True
+        fastapi_max = kwargs["pool_size"] + kwargs["max_overflow"]
+        worker_max = 2  # WorkerSettings defaults: pool_size=2, max_overflow=0
+        assert fastapi_max == 3
+        assert fastapi_max + worker_max == 5
+        assert (2 * fastapi_max) + worker_max == 8
+    manager.dispose()
 
 
 def test_blank_database_url_normalizes_to_none() -> None:

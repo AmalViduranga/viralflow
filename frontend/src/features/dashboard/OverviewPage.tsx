@@ -5,9 +5,11 @@ import {
   Bot,
   CalendarClock,
   CheckCircle2,
+  Cpu,
   Database,
   Edit3,
   Layers,
+  ListChecks,
   MonitorSmartphone,
   Plus,
   RefreshCw,
@@ -46,16 +48,25 @@ import {
 import { DestinationReadinessRow } from "@/features/channels/PlatformBadges";
 import { useChannelSchedulePreview } from "@/features/channels/useChannels";
 import { useSystemHealth } from "@/features/dashboard/useSystemHealth";
+import {
+  classifyWorkerFleet,
+  formatJobApiError,
+  formatJobTimestampCompact,
+  formatJobTimestampUtc,
+} from "@/features/jobs/jobFormatters";
+import { useJobsSummary } from "@/features/jobs/useJobs";
 import { useActiveChannel } from "@/hooks/useActiveChannel";
 import { useAuth } from "@/hooks/useAuth";
 import { isAuthFailureError } from "@/services/apiError";
 import type { ChannelsApiClient } from "@/services/channelsApi";
 import type { HealthApiClient } from "@/services/healthApi";
+import type { JobsApiClient } from "@/services/jobsApi";
 import type { OverallSystemStatus, ServiceCheckState } from "@/types/health";
 
 export interface OverviewPageProps {
   readonly healthApi?: HealthApiClient;
   readonly channelsApi?: ChannelsApiClient;
+  readonly jobsApi?: JobsApiClient;
   readonly pollIntervalMs?: number;
 }
 
@@ -67,7 +78,29 @@ function getBrowserTimezoneName(): string {
   }
 }
 
-function formatDestinationBreakdown(active: number, pending: number, total: number): string {
+function toFiniteNonNegativeInt(value: unknown): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    return null;
+  }
+  return value;
+}
+
+function formatDestinationBreakdown(
+  activeRaw: unknown,
+  pendingRaw: unknown,
+  totalRaw: unknown,
+): string {
+  const active = toFiniteNonNegativeInt(activeRaw);
+  const pending = toFiniteNonNegativeInt(pendingRaw);
+  const total = toFiniteNonNegativeInt(totalRaw);
+  if (active === null || pending === null || total === null) {
+    return "Unavailable";
+  }
   if (total === 0) {
     return "0 configured";
   }
@@ -93,7 +126,9 @@ function formatTimestamp(iso: string | null | undefined): string {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  }).format(parsed);
+  })
+    .format(parsed)
+    .replace(/\s+(AM|PM)$/i, "\u00A0$1");
 }
 
 function getOverallStatusMeta(
@@ -152,7 +187,12 @@ function formatIntervalLabel(intervalMs: number, isOnline: boolean, isVisible: b
   return `Every ${seconds}s`;
 }
 
-export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: OverviewPageProps = {}) {
+export function OverviewPage({
+  healthApi,
+  channelsApi,
+  jobsApi,
+  pollIntervalMs,
+}: OverviewPageProps = {}) {
   const { user, session } = useAuth();
   const {
     snapshot,
@@ -193,6 +233,17 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
     channelsApi,
   );
 
+  // Passive owner-scoped background queue & worker summary (no continuous idle polling on Overview).
+  const jobsSummaryQuery = useJobsSummary(selectedChannelId, {
+    api: jobsApi,
+    backgroundPollDefault: true,
+  });
+  const jobsSummary =
+    jobsSummaryQuery.data && jobsSummaryQuery.data.scope.channel_id === selectedChannelId
+      ? jobsSummaryQuery.data
+      : undefined;
+  const workerFleetMeta = classifyWorkerFleet(jobsSummary?.workers);
+
   // Guard against stale responses from an earlier channel selection.
   const selectedSchedule =
     selectedScheduleQuery.data && selectedScheduleQuery.data.channel_id === selectedChannelId
@@ -225,22 +276,51 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
   const lowRecoveryCodes = recoveryCodesCount <= 2;
   const browserTimezone = getBrowserTimezoneName();
 
-  // Workspace aggregates computed from loaded channel summaries (zero N+1 queries).
-  // When `hasMoreChannels` is true, UI explicitly scopes these totals to loaded channels only.
+  // Workspace aggregates computed defensively from loaded channel summaries (zero N+1 queries).
+  // Any missing or non-finite numeric field yields `null` ("Unavailable") rather than `NaN` or fabricated 0.
   const nonArchivedChannels = channels.filter((c) => c.status !== "archived");
-  const workspaceDailyTargetSum = nonArchivedChannels.reduce((acc, ch) => acc + ch.daily_target, 0);
-  const workspaceDestinations = nonArchivedChannels.reduce(
-    (acc, ch) => ({
-      total: acc.total + ch.destination_summary.total,
-      active: acc.active + ch.destination_summary.active,
-      pending: acc.pending + ch.destination_summary.pending,
-    }),
+  const workspaceDailyTargetSum = nonArchivedChannels.reduce<number | null>((acc, ch) => {
+    if (acc === null) return null;
+    const dailyTarget = toFiniteNonNegativeInt(ch.daily_target);
+    return dailyTarget === null ? null : acc + dailyTarget;
+  }, 0);
+  const workspaceDestinations = nonArchivedChannels.reduce<{
+    total: number;
+    active: number;
+    pending: number;
+  } | null>(
+    (acc, ch) => {
+      if (acc === null) return null;
+      const summary = ch.destination_summary as Partial<typeof ch.destination_summary> | undefined;
+      const total = toFiniteNonNegativeInt(summary?.total);
+      const active = toFiniteNonNegativeInt(summary?.active);
+      const pending = toFiniteNonNegativeInt(summary?.pending);
+      if (total === null || active === null || pending === null) {
+        return null;
+      }
+      return {
+        total: acc.total + total,
+        active: acc.active + active,
+        pending: acc.pending + pending,
+      };
+    },
     { total: 0, active: 0, pending: 0 },
   );
-  const workspaceInactiveDestinations = Math.max(
-    0,
-    workspaceDestinations.total - workspaceDestinations.active - workspaceDestinations.pending,
-  );
+  const workspaceInactiveDestinations =
+    workspaceDestinations !== null
+      ? Math.max(
+          0,
+          workspaceDestinations.total -
+            workspaceDestinations.active -
+            workspaceDestinations.pending,
+        )
+      : 0;
+
+  const isQueueSnapshotStale = Boolean(jobsSummary) && (jobsSummaryQuery.isError || !isOnline);
+  const isHealthDegradedWhileQueueCached =
+    Boolean(jobsSummary) &&
+    !isQueueSnapshotStale &&
+    (snapshot?.overallStatus === "unavailable" || snapshot?.overallStatus === "degraded");
 
   const selectedReadiness = selectedSchedule?.execution_readiness ?? null;
   const selectedStatusMeta = selectedChannel ? CHANNEL_STATUS_META[selectedChannel.status] : null;
@@ -249,10 +329,11 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
   async function handleRefreshAll() {
     await refresh();
     if (isOnline) {
-      await refreshChannels();
-      if (selectedChannelId) {
-        await selectedScheduleQuery.refetch();
-      }
+      await Promise.all([
+        refreshChannels(),
+        jobsSummaryQuery.refetch(),
+        selectedChannelId ? selectedScheduleQuery.refetch() : Promise.resolve(),
+      ]);
     }
   }
 
@@ -558,10 +639,20 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                       Daily video quotas
                     </p>
                     <p className="mt-1 font-display text-lg font-semibold text-foreground">
-                      {selectedSchedule?.daily_target ?? selectedChannel.daily_target} target
-                      {selectedSchedule
-                        ? ` · ${selectedSchedule.daily_generation_limit} max/day`
-                        : " / day"}
+                      {(() => {
+                        const target = toFiniteNonNegativeInt(
+                          selectedSchedule?.daily_target ?? selectedChannel.daily_target,
+                        );
+                        const genLimit = toFiniteNonNegativeInt(
+                          selectedSchedule?.daily_generation_limit,
+                        );
+                        if (target === null) {
+                          return "Unavailable";
+                        }
+                        return genLimit !== null
+                          ? `${target} target · ${genLimit} max/day`
+                          : `${target} target / day`;
+                      })()}
                     </p>
                     <p className="mt-0.5 text-xs text-foreground-secondary">
                       Evaluated in {selectedChannel.timezone}
@@ -883,20 +974,21 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                           )}
                         </div>
                         <p className="mt-1.5 font-display text-lg font-semibold text-foreground">
-                          {workspaceDailyTargetSum} video{workspaceDailyTargetSum === 1 ? "" : "s"}{" "}
-                          / day
+                          {workspaceDailyTargetSum !== null
+                            ? `${workspaceDailyTargetSum} video${workspaceDailyTargetSum === 1 ? "" : "s"} / day`
+                            : "Unavailable"}
                         </p>
                         <p className="mt-0.5 text-xs text-foreground-secondary">
-                          Across {nonArchivedChannels.length} loaded non-archived channel
-                          {nonArchivedChannels.length === 1 ? "" : "s"}. Automated workers are not
-                          active yet.
+                          {workspaceDailyTargetSum !== null
+                            ? `Across ${nonArchivedChannels.length} loaded non-archived channel${nonArchivedChannels.length === 1 ? "" : "s"}. Automated generation and live publishing remain disabled until configured per channel.`
+                            : "Daily video target summary could not be verified from the API response."}
                         </p>
                       </div>
 
                       <div className="rounded-xl border border-border bg-background p-3.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                            {workspaceDestinations.active > 0 ? (
+                            {workspaceDestinations && workspaceDestinations.active > 0 ? (
                               <CheckCircle2
                                 className="h-4 w-4 text-[var(--vf-success-fg)]"
                                 aria-hidden="true"
@@ -920,19 +1012,27 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                           )}
                         </div>
                         <p className="mt-1.5 font-display text-lg font-semibold text-foreground">
-                          {formatDestinationBreakdown(
-                            workspaceDestinations.active,
-                            workspaceDestinations.pending,
-                            workspaceDestinations.total,
-                          )}
+                          {workspaceDestinations
+                            ? formatDestinationBreakdown(
+                                workspaceDestinations.active,
+                                workspaceDestinations.pending,
+                                workspaceDestinations.total,
+                              )
+                            : "Unavailable"}
                         </p>
                         <p className="mt-0.5 text-xs text-foreground-secondary">
-                          {workspaceDestinations.total} total across{" "}
-                          {hasMoreChannels ? "loaded channels" : "workspace"}
-                          {workspaceInactiveDestinations > 0
-                            ? ` (${workspaceInactiveDestinations} disabled or disconnected)`
-                            : ""}
-                          . OAuth authorization is not enabled yet.
+                          {workspaceDestinations ? (
+                            <>
+                              {workspaceDestinations.total} total across{" "}
+                              {hasMoreChannels ? "loaded channels" : "workspace"}
+                              {workspaceInactiveDestinations > 0
+                                ? ` (${workspaceInactiveDestinations} disabled or disconnected)`
+                                : ""}
+                              . OAuth authorization is not enabled yet.
+                            </>
+                          ) : (
+                            "Destination counts could not be verified from the API response."
+                          )}
                         </p>
                       </div>
                     </div>
@@ -970,8 +1070,13 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
                                       <Badge variant={st.variant}>{st.label}</Badge>
                                     </div>
                                     <p className="truncate text-[11px] text-foreground-muted">
-                                      {ch.daily_target}/day ·{" "}
-                                      {AUTOMATION_MODE_LABELS[ch.automation_mode]} · {ch.timezone}
+                                      {(() => {
+                                        const dailyTarget = toFiniteNonNegativeInt(ch.daily_target);
+                                        return dailyTarget !== null
+                                          ? `${dailyTarget}/day`
+                                          : "Target unavailable";
+                                      })()}{" "}
+                                      · {AUTOMATION_MODE_LABELS[ch.automation_mode]} · {ch.timezone}
                                     </p>
                                   </div>
                                 </button>
@@ -1006,55 +1111,194 @@ export function OverviewPage({ healthApi, channelsApi, pollIntervalMs }: Overvie
           )}
         </div>
 
-        <Card className="h-fit">
-          <CardHeader>
-            <div className="flex items-center justify-between gap-2">
-              <CardTitle>Monitoring &amp; Session</CardTitle>
-              <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
-            </div>
-            <CardDescription>
-              Live health polling and session expiry timings (browser time: {browserTimezone}).
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <dl className="space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
-                <dt className="text-foreground-muted">Last healthy check</dt>
-                <dd className="text-right font-medium text-foreground">
-                  {lastSuccessfulCheckAt ? (
-                    <time dateTime={lastSuccessfulCheckAt}>
-                      {formatTimestamp(lastSuccessfulCheckAt)}
-                    </time>
-                  ) : (
-                    "Not checked yet"
+        <div className="space-y-4">
+          <Card aria-label="Background queue and worker status" className="h-fit">
+            <CardHeader className="pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ListChecks className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <CardTitle>Background Queue &amp; Workers</CardTitle>
+                </div>
+                <Link
+                  to={ROUTES.JOBS}
+                  className="inline-flex min-h-[36px] items-center gap-1 text-xs font-medium text-accent hover:underline"
+                >
+                  <span>Open Jobs</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+              <CardDescription>
+                {selectedChannel
+                  ? `Queue status for ${selectedChannel.display_name} and platform worker availability.`
+                  : "Workspace-wide background queue counts and AI worker availability."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {jobsSummaryQuery.isLoading && !jobsSummary ? (
+                <div className="space-y-2.5" aria-busy="true">
+                  <div className="grid grid-cols-3 gap-2">
+                    <Skeleton className="h-14 rounded-xl" />
+                    <Skeleton className="h-14 rounded-xl" />
+                    <Skeleton className="h-14 rounded-xl" />
+                  </div>
+                  <Skeleton className="h-10 w-full rounded-xl" />
+                </div>
+              ) : jobsSummaryQuery.isError && !jobsSummary ? (
+                <Alert variant="warning" title="Queue status unavailable">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {formatJobApiError(
+                        jobsSummaryQuery.error,
+                        "Unable to load background queue summary.",
+                      )}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={!isOnline || jobsSummaryQuery.isFetching}
+                      onClick={() => void jobsSummaryQuery.refetch()}
+                      className="h-8 text-xs"
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                </Alert>
+              ) : (
+                <>
+                  {isQueueSnapshotStale && (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--vf-warning-border)] bg-[var(--vf-warning-bg)] px-2.5 py-2 text-[11px] text-[var(--vf-warning-fg)]"
+                    >
+                      <span>
+                        {!isOnline
+                          ? "Showing last known queue snapshot while offline."
+                          : "Showing last known queue snapshot — live refresh failed."}
+                      </span>
+                      {isOnline && (
+                        <button
+                          type="button"
+                          onClick={() => void jobsSummaryQuery.refetch()}
+                          className="cursor-pointer font-semibold underline underline-offset-2"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
                   )}
-                </dd>
+
+                  {isHealthDegradedWhileQueueCached && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-[var(--vf-info-border)] bg-[var(--vf-info-bg)] px-2.5 py-2 text-[11px] text-[var(--vf-info-fg)]"
+                    >
+                      Queue data was last fetched independently at{" "}
+                      <time
+                        dateTime={jobsSummary?.observed_at}
+                        title={formatJobTimestampUtc(jobsSummary?.observed_at)}
+                        className="font-medium whitespace-nowrap"
+                      >
+                        {formatJobTimestampCompact(jobsSummary?.observed_at)}
+                      </time>
+                      . Refresh after health probes recover.
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-xl border border-border bg-surface-secondary/50 p-2.5">
+                      <span className="block text-[11px] text-foreground-muted">Queued</span>
+                      <p className="mt-0.5 font-display text-lg font-semibold tabular-nums text-foreground">
+                        {jobsSummary?.counts_by_status.queued ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-border bg-surface-secondary/50 p-2.5">
+                      <span className="block text-[11px] text-foreground-muted">Running</span>
+                      <p className="mt-0.5 font-display text-lg font-semibold tabular-nums text-foreground">
+                        {jobsSummary?.counts_by_status.running ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-border bg-surface-secondary/50 p-2.5">
+                      <span className="block text-[11px] text-foreground-muted">Failed</span>
+                      <p className="mt-0.5 font-display text-lg font-semibold tabular-nums text-foreground">
+                        {jobsSummary?.counts_by_status.failed ?? 0}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <Cpu className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                      <span>Workers</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {isQueueSnapshotStale && <Badge variant="warning">Last known</Badge>}
+                      <Badge variant={workerFleetMeta.variant}>{workerFleetMeta.label}</Badge>
+                    </div>
+                  </div>
+
+                  {(jobsSummary?.unclaimable_queued_count ?? 0) > 0 && (
+                    <p className="rounded-lg border border-[var(--vf-warning-border)] bg-[var(--vf-warning-bg)] px-3 py-2 text-[11px] text-[var(--vf-warning-fg)]">
+                      {jobsSummary?.unclaimable_queued_count}{" "}
+                      {jobsSummary?.unclaimable_queued_count === 1 ? "job is" : "jobs are"} waiting
+                      for an active channel or a compatible worker.
+                    </p>
+                  )}
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card className="h-fit">
+            <CardHeader>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle>Monitoring &amp; Session</CardTitle>
+                <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
               </div>
-              <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
-                <dt className="text-foreground-muted">Auto-refresh</dt>
-                <dd className="text-right font-medium text-foreground">
-                  {formatIntervalLabel(effectiveIntervalMs, isOnline, isVisible)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
-                <dt className="text-foreground-muted">Idle expiry</dt>
-                <dd className="text-right font-medium text-foreground">
-                  {formatTimestamp(session?.idle_expires_at)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-foreground-muted">Absolute expiry</dt>
-                <dd className="text-right font-medium text-foreground">
-                  {formatTimestamp(session?.absolute_expires_at)}
-                </dd>
-              </div>
-            </dl>
-            <p className="rounded-lg bg-surface-secondary px-3 py-2 text-[11px] leading-relaxed text-foreground-muted">
-              Background health checks pause when offline or hidden and never extend your idle
-              session timeout.
-            </p>
-          </CardContent>
-        </Card>
+              <CardDescription>
+                Live health polling and session expiry timings (browser time: {browserTimezone}).
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <dl className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
+                  <dt className="text-foreground-muted">Last healthy check</dt>
+                  <dd className="text-right font-medium text-foreground">
+                    {lastSuccessfulCheckAt ? (
+                      <time dateTime={lastSuccessfulCheckAt}>
+                        {formatTimestamp(lastSuccessfulCheckAt)}
+                      </time>
+                    ) : (
+                      "Not checked yet"
+                    )}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
+                  <dt className="text-foreground-muted">Auto-refresh</dt>
+                  <dd className="text-right font-medium text-foreground">
+                    {formatIntervalLabel(effectiveIntervalMs, isOnline, isVisible)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 border-b border-border pb-2.5">
+                  <dt className="text-foreground-muted">Idle expiry</dt>
+                  <dd className="text-right font-medium text-foreground">
+                    {formatTimestamp(session?.idle_expires_at)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-foreground-muted">Absolute expiry</dt>
+                  <dd className="text-right font-medium text-foreground">
+                    {formatTimestamp(session?.absolute_expires_at)}
+                  </dd>
+                </div>
+              </dl>
+              <p className="rounded-lg bg-surface-secondary px-3 py-2 text-[11px] leading-relaxed text-foreground-muted">
+                Background health checks pause when offline or hidden and never extend your idle
+                session timeout.
+              </p>
+            </CardContent>
+          </Card>
+        </div>
       </div>
     </PageContainer>
   );
