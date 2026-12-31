@@ -180,7 +180,16 @@ class WorkerSettings(BaseSettings):
         """Return the validated, normalized Psycopg 3 SQLAlchemy URL if configured."""
         if self.database_url is None:
             return None
-        return normalize_database_url(self.database_url.get_secret_value())
+        validated = normalize_database_url(self.database_url.get_secret_value())
+        return URL.create(
+            drivername=validated.drivername,
+            username=validated.username,
+            password=validated.password,
+            host=validated.host,
+            port=validated.port,
+            database=validated.database,
+            query=validated.query,
+        )
 
     def build_worker_id(self, *, instance_suffix: str | None = None) -> str:
         """Generate a valid process-unique ``worker_id`` (<= 128 chars, no whitespace)."""

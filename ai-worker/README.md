@@ -139,6 +139,25 @@ python -W error -m pytest -v
 
 ---
 
+## IDE & Static Analysis Setup (Pyrefly)
+
+- **Virtual Environment Selection:** Keep `ai-worker/.venv` separate from `backend/.venv`. `ai-worker/requirements.txt` installs `../backend` in editable mode (`viralflow-backend` via `backend/pyproject.toml`) without pulling FastAPI or authentication dependencies into the worker environment.
+- **Pyrefly Import Resolution (`ai-worker/pyrefly.toml`):** Setuptools PEP 660 editable installs use a runtime `sys.meta_path` import hook (`__editable__.viralflow_backend-0.1.0.pth`) rather than a static filesystem path entry. To let static analyzers resolve both `worker.*` and shared `app.*` modules portably across Windows and Linux (whether opening the monorepo root `viralflow/` or `ai-worker/` independently), `ai-worker/pyrefly.toml` configures:
+  ```toml
+  python-version = "3.13"
+  search-path = [".", "../backend"]
+  ```
+- **Focused Local Static Analysis:**
+  ```powershell
+  # From repository root (or inside ai-worker/ using `worker`)
+  pyrefly dump-config ai-worker/worker/config.py backend/app/jobs/repository.py
+  pyrefly check ai-worker/worker
+  pyrefly check backend/app/jobs/repository.py
+  ```
+- **Refreshing IDE Diagnostics:** After pulling `ai-worker/pyrefly.toml` or rebuilding `ai-worker/.venv`, run **Developer: Reload Window** (or restart the Pyrefly language server) in your IDE so the updated configuration and interpreter mapping are picked up cleanly.
+
+---
+
 ## Development vs Production Profiles
 
 - **Development (`APP_ENV=development`):** Designed for Neon Free's fixed 5-minute auto-suspend via `--once` and `--idle-exit-seconds 120` (CLI flags prepared in `VF-041`; loop implemented in `VF-042`). `--check-config` never opens a database connection and never wakes Neon.

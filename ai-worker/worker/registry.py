@@ -42,10 +42,17 @@ from worker.exceptions import (
 class JobHandler(Protocol):
     """Protocol implemented by all allowlisted ViralFlow background job handlers."""
 
-    job_type: str
-    input_model: type[BaseModel]
-    output_model: type[BaseModel]
-    is_simulated: bool
+    @property
+    def job_type(self) -> str: ...
+
+    @property
+    def input_model(self) -> type[BaseModel]: ...
+
+    @property
+    def output_model(self) -> type[BaseModel]: ...
+
+    @property
+    def is_simulated(self) -> bool: ...
 
     def execute(
         self,

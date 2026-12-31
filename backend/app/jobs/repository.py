@@ -1062,7 +1062,7 @@ class JobQueueRepository:
                 # so a writer waiting on a row lock can never overwrite a newer
                 # last_heartbeat_at or updated_at with an older pre-lock timestamp.
                 use_sql_clock = self._now_fn is None
-                write_ts: Any = func.clock_timestamp() if use_sql_clock else db_now
+                write_ts = func.clock_timestamp() if use_sql_clock else db_now
                 monotonic_hb = func.greatest(WorkerHeartbeat.last_heartbeat_at, write_ts)
                 monotonic_updated = func.greatest(WorkerHeartbeat.updated_at, write_ts)
 
