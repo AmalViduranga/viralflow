@@ -48,7 +48,9 @@ from app.jobs.contracts import (
     QueuePolicyConfig,
     RenewJobLeaseCommand,
     RetryJobCommand,
+    UpdateJobProgressCommand,
     UpsertWorkerHeartbeatCommand,
+    WorkerJobTransitionResult,
     WorkerLeaseProof,
 )
 from app.jobs.exceptions import (
@@ -2187,6 +2189,230 @@ def scenario_retention_cleanup_with_linked_retry_chains(
         _assert(db.get(WorkerHeartbeat, "ci-s24-hb-old-busy") is not None, "Busy heartbeat with current_job_id must be preserved.")
 
 
+# ---------------------------------------------------------------------------
+# Scenario 25 (VF-041): SQLAlchemy identity-map freshness under FOR UPDATE
+# ---------------------------------------------------------------------------
+
+
+def scenario_identity_map_freshness_under_for_update(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify FOR UPDATE reads with populate_existing=True never use stale ORM cache."""
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s25-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    with factory() as db:
+        repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s25-fresh"))
+        c1 = repo.claim_next_job(
+            db, ClaimJobCommand("ci-s25-w1", "w1", ("mock_noop",), lease_seconds=60)
+        )
+        _assert(c1 is not None, "Expected initial claim in s25.")
+        db.commit()
+
+    proof = WorkerLeaseProof(c1.job_id, c1.attempt_id, c1.lease_token)
+
+    # Part A: Session A loads & retains Job/JobAttempt in its identity map (status='running');
+    # Session B cancels (status='cancel_requested', version+1) and commits;
+    # Session A calls renew_job_lease WITHOUT expire_all() -> MUST observe cancel_requested=True!
+    with factory() as db_a:
+        cached_job = db_a.get(Job, c1.job_id)
+        cached_attempt = db_a.get(JobAttempt, c1.attempt_id)
+        _assert(
+            cached_job is not None
+            and cached_job.status == JobStatus.RUNNING.value
+            and cached_attempt is not None
+            and cached_attempt.status == JobAttemptStatus.RUNNING.value,
+            "Session A failed to pre-populate ORM identity map.",
+        )
+
+        with factory() as db_b:
+            svc.cancel_job(
+                db_b,
+                CancelJobCommand(actor, c1.job_id, expected_version=c1.version, reason="Cancel B"),
+            )
+            db_b.commit()
+
+        # Without expire_all(), Session A still holds stale cached_job.status == 'running',
+        # yet renew_job_lease's FOR UPDATE + populate_existing=True MUST observe 'cancel_requested'!
+        renewed = svc.renew_job_lease(db_a, RenewJobLeaseCommand(lease=proof, lease_seconds=60))
+        db_a.commit()
+        _assert(
+            renewed.cancel_requested is True
+            and renewed.status == JobStatus.CANCEL_REQUESTED.value,
+            f"Stale identity map hid concurrent cancel_requested: {renewed!r}.",
+        )
+
+    # Part B: Session A loads & retains Job/JobAttempt again; Session B completes cooperative cancel
+    # (clearing lease_token and finishing attempt) and commits; Session A attempts complete_job ->
+    # MUST observe authoritative DB state and raise JobLeaseLostError!
+    with factory() as db_a2:
+        _ = db_a2.get(Job, c1.job_id)
+        _ = db_a2.get(JobAttempt, c1.attempt_id)
+
+        with factory() as db_b2:
+            fin = svc.finalize_cancelled_job(db_b2, FinalizeCancelledJobCommand(lease=proof))
+            _assert(isinstance(fin, WorkerJobTransitionResult), "Expected WorkerJobTransitionResult.")
+            db_b2.commit()
+
+        rejected = False
+        try:
+            svc.complete_job(db_a2, CompleteJobCommand(lease=proof, result_payload={"stale": True}))
+        except JobLeaseLostError:
+            rejected = True
+            db_a2.rollback()
+        _assert(rejected, "Stale identity map allowed late complete_job after Session B cancelled.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 26 (VF-041): Least-privilege worker PostgreSQL role verification
+# ---------------------------------------------------------------------------
+
+
+def scenario_least_privilege_worker_role_verification(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    """Verify all worker-facing operations succeed under the exact least-privilege DB role."""
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s26-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service(retry_base_delay_seconds=1.0, retry_max_delay_seconds=10.0)
+    actor = QueueActorContext(owner_id=owner_id)
+    role_name = "viralflow_ci_restricted_worker"
+
+    # Seed 4 jobs as control-plane owner before testing under restricted worker role.
+    with factory() as db:
+        j_complete = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s26-comp"))
+        j_fail = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s26-fail", max_attempts=2))
+        j_cancel = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s26-cancel"))
+        j_expire = repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor,
+                ch_id,
+                "mock_noop",
+                "s26-expire",
+                expires_at=_db_clock_now(engine) + timedelta(seconds=1),
+            ),
+        )
+        db.commit()
+
+    # Create temporary non-superuser restricted role inside disposable CI PostgreSQL ONLY.
+    with engine.begin() as conn:
+        conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+        conn.execute(text(f"CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"))
+        conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role_name}"))
+        conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {role_name}"))
+        conn.execute(text(f"GRANT SELECT (id, owner_id, status, version) ON TABLE channels TO {role_name}"))
+        conn.execute(text(f"GRANT SELECT ON TABLE channel_settings TO {role_name}"))
+        conn.execute(text(f"GRANT SELECT, INSERT, UPDATE ON TABLE jobs, job_attempts, worker_heartbeats TO {role_name}"))
+        conn.execute(text(f"GRANT INSERT ON TABLE audit_logs TO {role_name}"))
+
+    try:
+        # 1. Worker heartbeats, claim, renewal, progress, and complete_job under restricted role.
+        with factory() as db:
+            db.execute(text(f"SET LOCAL ROLE {role_name}"))
+            hb = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="ci-s26-worker",
+                    worker_name="worker-s26",
+                    status=WorkerStatus.IDLE.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            _assert(hb.is_online, "Restricted worker heartbeat failed.")
+
+            c1 = repo.claim_next_job(db, ClaimJobCommand("ci-s26-worker", "worker-s26", ("mock_noop",)))
+            _assert(c1 is not None and c1.job_id == j_complete.job.id, "Restricted worker claim 1 failed.")
+            p1 = WorkerLeaseProof(c1.job_id, c1.attempt_id, c1.lease_token)
+            svc.update_job_progress(db, UpdateJobProgressCommand(lease=p1, progress_percent=50, progress_message="Half"))
+            svc.renew_job_lease(db, RenewJobLeaseCommand(lease=p1, lease_seconds=60))
+            done = svc.complete_job(db, CompleteJobCommand(lease=p1, result_payload={"ok": True}))
+            _assert(isinstance(done, WorkerJobTransitionResult) and done.status == JobStatus.COMPLETED.value, "Restricted complete_job failed.")
+            db.commit()
+
+        # 2. fail_job (transient -> retry_scheduled, permanent -> failed + audit_logs INSERT) under restricted role.
+        with factory() as db:
+            db.execute(text(f"SET LOCAL ROLE {role_name}"))
+            c2 = repo.claim_next_job(db, ClaimJobCommand("ci-s26-worker", "worker-s26", ("mock_noop",)))
+            _assert(c2 is not None and c2.job_id == j_fail.job.id, "Restricted worker claim 2 failed.")
+            f2 = svc.fail_job(
+                db,
+                FailJobCommand(
+                    lease=WorkerLeaseProof(c2.job_id, c2.attempt_id, c2.lease_token),
+                    error_code="perm_err",
+                    error_message="Permanent failure under restricted role",
+                    failure_kind=FailureKind.PERMANENT.value,
+                ),
+            )
+            _assert(f2.status == JobStatus.FAILED.value, "Restricted fail_job failed.")
+            db.commit()
+
+        # 3. Claim j_cancel under restricted role, admin requests cancel, restricted worker finalizes cancel.
+        with factory() as db:
+            db.execute(text(f"SET LOCAL ROLE {role_name}"))
+            c3 = repo.claim_next_job(db, ClaimJobCommand("ci-s26-worker", "worker-s26", ("mock_noop",)))
+            _assert(c3 is not None and c3.job_id == j_cancel.job.id, "Restricted worker claim 3 failed.")
+            db.commit()
+
+        with factory() as db_admin:
+            svc.cancel_job(db_admin, CancelJobCommand(actor, c3.job_id, expected_version=c3.version))
+            db_admin.commit()
+
+        with factory() as db:
+            db.execute(text(f"SET LOCAL ROLE {role_name}"))
+            fin3 = svc.finalize_cancelled_job(
+                db, FinalizeCancelledJobCommand(lease=WorkerLeaseProof(c3.job_id, c3.attempt_id, c3.lease_token))
+            )
+            _assert(fin3.status == JobStatus.CANCELLED.value, "Restricted finalize_cancelled_job failed.")
+            db.commit()
+
+        # 4. recover_stale_leases & expire_overdue_jobs under restricted role.
+        deadline = time.monotonic() + 5.0
+        while _db_clock_now(engine) <= j_expire.job.expires_at:  # type: ignore[operator]
+            _assert(time.monotonic() < deadline, "Timed out waiting for j_expire.")
+            time.sleep(0.02)
+
+        with factory() as db:
+            db.execute(text(f"SET LOCAL ROLE {role_name}"))
+            exp_res = svc.expire_overdue_jobs(db, limit=50)
+            rec_res = svc.recover_stale_leases(db, limit=20)
+            _assert(exp_res.expired_count == 1 and rec_res.recovered_count == 0, f"Unexpected restricted sweeps: {exp_res}/{rec_res}.")
+            db.commit()
+
+        # 5. Negative privilege proofs: restricted role MUST fail on unauthorized columns/tables/DELETE!
+        forbidden_queries = (
+            "SELECT slug FROM channels LIMIT 1",
+            "SELECT display_name FROM channels LIMIT 1",
+            "SELECT id FROM users LIMIT 1",
+            "SELECT id FROM auth_sessions LIMIT 1",
+            "SELECT id FROM auth_totp_credentials LIMIT 1",
+            "SELECT id FROM social_accounts LIMIT 1",
+            "SELECT id FROM audit_logs LIMIT 1",
+            "DELETE FROM jobs WHERE false",
+        )
+        for sql_stmt in forbidden_queries:
+            with factory() as db:
+                db.execute(text(f"SET LOCAL ROLE {role_name}"))
+                denied = False
+                try:
+                    db.execute(text(sql_stmt))
+                except Exception as exc:
+                    orig = getattr(exc, "orig", None)
+                    if getattr(orig, "sqlstate", None) == "42501":
+                        denied = True
+                    db.rollback()
+                _assert(denied, f"Restricted worker role unexpectedly permitted: {sql_stmt}")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role_name}"))
+            conn.execute(text(f"REVOKE ALL ON SCHEMA public FROM {role_name}"))
+            conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     (
         "concurrent_claim_single_job_two_workers",
@@ -2283,6 +2509,14 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "retention_cleanup_with_linked_retry_chains",
         scenario_retention_cleanup_with_linked_retry_chains,
+    ),
+    (
+        "identity_map_freshness_under_for_update",
+        scenario_identity_map_freshness_under_for_update,
+    ),
+    (
+        "least_privilege_worker_role_verification",
+        scenario_least_privilege_worker_role_verification,
     ),
 )
 

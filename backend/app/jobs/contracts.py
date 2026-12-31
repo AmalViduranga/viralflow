@@ -484,6 +484,33 @@ class FinalizeCancelledJobCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerJobTransitionResult:
+    """Worker-facing job state transition result for least-privilege DB compatibility.
+
+    Intentionally excludes administrator presentation labels (``channel_slug``,
+    ``channel_display_name``) so worker finalization queries (``complete_job``,
+    ``fail_job``, ``finalize_cancelled_job``) never need SELECT privileges on
+    restricted ``channels`` columns, and never expose ``lease_token``.
+    """
+
+    job_id: uuid.UUID
+    channel_id: uuid.UUID
+    attempt_id: uuid.UUID
+    job_type: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    progress_percent: int
+    scheduled_for: datetime
+    completed_at: datetime | None
+    last_error_code: str | None
+    last_error_message: str | None
+    cancel_reason: str | None
+    version: int
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class CancelJobCommand:
     """Owner-scoped administrator command to cancel a non-terminal job."""
 

@@ -49,6 +49,7 @@ from app.jobs.contracts import (
     RetryJobCommand,
     RetryJobResult,
     UpdateJobProgressCommand,
+    WorkerJobTransitionResult,
     WorkerLeaseProof,
 )
 from app.jobs.exceptions import (
@@ -158,11 +159,29 @@ def _compute_terminal_completed_at(
     return max(db_now, floor_ts)
 
 
-def _load_channel_labels(db: Session, channel_id: uuid.UUID) -> tuple[str, str]:
-    row = db.execute(
-        select(Channel.slug, Channel.display_name).where(Channel.id == channel_id)
-    ).one()
-    return row[0], row[1]
+def _to_worker_job_transition_result(
+    *,
+    job: Job,
+    attempt_id: uuid.UUID,
+) -> WorkerJobTransitionResult:
+    """Map an updated ``Job`` to a least-privilege worker transition result (zero ``channels`` reads)."""
+    return WorkerJobTransitionResult(
+        job_id=job.id,
+        channel_id=job.channel_id,
+        attempt_id=attempt_id,
+        job_type=job.job_type,
+        status=job.status,
+        attempt_count=job.attempt_count,
+        max_attempts=job.max_attempts,
+        progress_percent=job.progress_percent,
+        scheduled_for=_coerce_utc(job.scheduled_for) or datetime.now(UTC),
+        completed_at=_coerce_utc(job.completed_at),
+        last_error_code=job.last_error_code,
+        last_error_message=job.last_error_message,
+        cancel_reason=job.cancel_reason,
+        version=job.version,
+        updated_at=_coerce_utc(job.updated_at) or datetime.now(UTC),
+    )
 
 
 class JobLifecycleService:
@@ -213,7 +232,10 @@ class JobLifecycleService:
         job_stmt = select(Job).where(Job.id == lease.job_id)
         if is_pg:
             job_stmt = job_stmt.with_for_update()
-        job = db.execute(job_stmt).scalar_one_or_none()
+        job = db.execute(
+            job_stmt,
+            execution_options={"populate_existing": True},
+        ).scalar_one_or_none()
         if job is None:
             raise JobLeaseLostError()
 
@@ -224,7 +246,10 @@ class JobLifecycleService:
         )
         if is_pg:
             attempt_stmt = attempt_stmt.with_for_update()
-        attempt = db.execute(attempt_stmt).scalar_one_or_none()
+        attempt = db.execute(
+            attempt_stmt,
+            execution_options={"populate_existing": True},
+        ).scalar_one_or_none()
 
         # Post-lock authoritative PostgreSQL clock_timestamp() (never stale transaction now()).
         db_now = _get_db_now(db, self._now_fn)
@@ -373,7 +398,7 @@ class JobLifecycleService:
         self,
         db: Session,
         command: CompleteJobCommand,
-    ) -> JobSummary:
+    ) -> WorkerJobTransitionResult:
         """Atomically finalize a job as ``completed`` and its running attempt as ``succeeded``.
 
         Permits completing a ``cancel_requested`` job if the worker finished before
@@ -429,12 +454,7 @@ class JobLifecycleService:
             job.version += 1
 
             db.flush()
-            slug, display_name = _load_channel_labels(db, job.channel_id)
-            return _to_job_summary(
-                job,
-                channel_slug=slug,
-                channel_display_name=display_name,
-            )
+            return _to_worker_job_transition_result(job=job, attempt_id=attempt.id)
         except JobQueueError:
             raise
         except SQLAlchemyError:
@@ -448,7 +468,7 @@ class JobLifecycleService:
         self,
         db: Session,
         command: FailJobCommand,
-    ) -> JobSummary:
+    ) -> WorkerJobTransitionResult:
         """Atomically record attempt failure and transition job to retry, failed, or cancelled.
 
         - Transient / timeout failures with remaining attempts schedule ``retry_scheduled``
@@ -593,12 +613,7 @@ class JobLifecycleService:
                 db.add(audit)
             db.flush()
 
-            slug, display_name = _load_channel_labels(db, job.channel_id)
-            return _to_job_summary(
-                job,
-                channel_slug=slug,
-                channel_display_name=display_name,
-            )
+            return _to_worker_job_transition_result(job=job, attempt_id=attempt.id)
         except JobQueueError:
             raise
         except SQLAlchemyError:
@@ -608,7 +623,7 @@ class JobLifecycleService:
         self,
         db: Session,
         command: FinalizeCancelledJobCommand,
-    ) -> JobSummary:
+    ) -> WorkerJobTransitionResult:
         """Cooperatively finalize a ``cancel_requested`` job as ``cancelled`` under lease fencing."""
         sanitized_reason = sanitize_cancel_reason(command.reason)
         canonical_summary: dict[str, object] | None = None
@@ -667,12 +682,7 @@ class JobLifecycleService:
             db.add(audit)
             db.flush()
 
-            slug, display_name = _load_channel_labels(db, job.channel_id)
-            return _to_job_summary(
-                job,
-                channel_slug=slug,
-                channel_display_name=display_name,
-            )
+            return _to_worker_job_transition_result(job=job, attempt_id=attempt.id)
         except JobQueueError:
             raise
         except SQLAlchemyError:
@@ -710,7 +720,10 @@ class JobLifecycleService:
             )
             if is_pg:
                 stmt = stmt.with_for_update(of=Job)
-            row = db.execute(stmt).one_or_none()
+            row = db.execute(
+                stmt,
+                execution_options={"populate_existing": True},
+            ).one_or_none()
             if row is None:
                 raise JobNotFoundError()
 
@@ -845,7 +858,10 @@ class JobLifecycleService:
             )
             if is_pg:
                 channel_stmt = channel_stmt.with_for_update()
-            channel = db.execute(channel_stmt).scalar_one_or_none()
+            channel = db.execute(
+                channel_stmt,
+                execution_options={"populate_existing": True},
+            ).scalar_one_or_none()
             if channel is None:
                 raise JobNotFoundError()
 
@@ -858,7 +874,10 @@ class JobLifecycleService:
             )
             if is_pg:
                 orig_stmt = orig_stmt.with_for_update()
-            original = db.execute(orig_stmt).scalar_one_or_none()
+            original = db.execute(
+                orig_stmt,
+                execution_options={"populate_existing": True},
+            ).scalar_one_or_none()
             if original is None:
                 raise JobNotFoundError()
 
@@ -1088,7 +1107,11 @@ class JobLifecycleService:
             if is_pg:
                 stmt = stmt.with_for_update(skip_locked=True)
 
-            locked_jobs = db.execute(stmt).scalars().all()
+            locked_jobs = (
+                db.execute(stmt, execution_options={"populate_existing": True})
+                .scalars()
+                .all()
+            )
             recovered: list[RecoveredLeaseItem] = []
 
             for job in locked_jobs:
@@ -1116,7 +1139,10 @@ class JobLifecycleService:
                 )
                 if is_pg:
                     attempt_stmt = attempt_stmt.with_for_update()
-                attempt = db.execute(attempt_stmt).scalar_one_or_none()
+                attempt = db.execute(
+                    attempt_stmt,
+                    execution_options={"populate_existing": True},
+                ).scalar_one_or_none()
 
                 hit_hard_timeout = (
                     is_deadline_reached
@@ -1266,7 +1292,11 @@ class JobLifecycleService:
             if is_pg:
                 stmt = stmt.with_for_update(skip_locked=True)
 
-            locked_jobs = db.execute(stmt).scalars().all()
+            locked_jobs = (
+                db.execute(stmt, execution_options={"populate_existing": True})
+                .scalars()
+                .all()
+            )
             expired_ids: list[uuid.UUID] = []
 
             for job in locked_jobs:
@@ -1354,7 +1384,11 @@ class JobLifecycleService:
             if is_pg:
                 stmt = stmt.with_for_update()
 
-            locked_jobs = db.execute(stmt).scalars().all()
+            locked_jobs = (
+                db.execute(stmt, execution_options={"populate_existing": True})
+                .scalars()
+                .all()
+            )
             if not locked_jobs:
                 return ChannelArchiveJobsResult(
                     cancelled_queued_count=0,

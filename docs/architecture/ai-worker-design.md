@@ -1,8 +1,8 @@
 # AI Worker Runtime, Security & Resource Architecture
 
-> **Status:** Planned Milestone 05 architecture specification (**VF-037**).
-> - **Implemented Baseline:** `ai-worker/` currently contains only `ai-worker/README.md`.
-> - **Planned (Milestone 05):** Runtime foundation & handler registry (`VF-041`, `#46`), execution loop/heartbeats/crash recovery (`VF-042`, `#47`), controlled non-production mock handlers (`VF-045`, `#50`), and Linux ARM64 CI & profiling (`VF-046`, `#51`).
+> **Status:** Milestone 05 architecture specification (**VF-037**) + worker runtime foundation (**VF-041** implemented and offline-verified locally).
+> - **Implemented Locally (`VF-041`, `#46`):** Standalone `ai-worker/` Python 3.13 package (`worker/`), clean local backend packaging (`backend/pyproject.toml` + lazy `backend/app/db/__init__.py` + `backend/app/db/url.py` with zero `sys.path` hacks and zero FastAPI/auth imports), `WorkerSettings`, lazy `WorkerDatabaseManager` (`pool_size=2, max_overflow=0`), structured UTC JSON logging with secret redaction, `JobHandler` / `JobHandlerRegistry`, `ExecutionContext`, sandboxed `AttemptWorkspaceManager`, `--check-config` CLI, and real PostgreSQL 17 verification of the least-privilege worker role (`Scenario 26`) and `FOR UPDATE` identity-map freshness (`Scenario 25`).
+> - **Planned (Milestone 05):** Execution loop/heartbeats/crash recovery (`VF-042`, `#47`), controlled non-production mock handlers (`VF-045`, `#50`), and Linux ARM64 worker CI & profiling (`VF-046`, `#51`).
 > - **Deferred (Milestones 06–15):** Real AI/LLM/TTS/image handlers, FFmpeg rendering subprocesses, Google/Meta OAuth token handling, automated publishing, and Docker/EC2 deployment.
 > - **Companion Documents:** [Background Job Queue Design](background-job-queue-design.md) · [Jobs REST API Contract](../api/jobs-api.md) · [ADR-0004](../decisions/0004-background-job-queue-and-worker-architecture.md)
 

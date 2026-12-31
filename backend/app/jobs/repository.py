@@ -335,7 +335,10 @@ class JobQueueRepository:
             )
             if _is_postgresql(db):
                 channel_stmt = channel_stmt.with_for_update()
-            channel = db.execute(channel_stmt).scalar_one_or_none()
+            channel = db.execute(
+                channel_stmt,
+                execution_options={"populate_existing": True},
+            ).scalar_one_or_none()
             if channel is None:
                 raise JobChannelNotFoundError()
 
@@ -680,7 +683,10 @@ class JobQueueRepository:
                     job_lock_stmt = select(Job).where(Job.id == cand_job_id)
                     if is_pg:
                         job_lock_stmt = job_lock_stmt.with_for_update(skip_locked=True)
-                    job = db.execute(job_lock_stmt).scalar_one_or_none()
+                    job = db.execute(
+                        job_lock_stmt,
+                        execution_options={"populate_existing": True},
+                    ).scalar_one_or_none()
                     if job is None:
                         skipped_jobs.add(cand_job_id)
                         continue

@@ -1,0 +1,9 @@
+# ViralFlow AI Worker Runtime Dependencies (VF-041)
+# Minimal, ARM64-compatible Python 3.13 stack with zero FastAPI, Uvicorn,
+# Argon2, or authentication dependencies.
+# Reuses backend domain models and queue services via local editable install.
+psycopg[binary]==3.3.10
+pydantic==2.14.4
+pydantic-settings==2.16.4
+SQLAlchemy==2.1.10
+-e ../backend

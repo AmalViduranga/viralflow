@@ -44,6 +44,7 @@ from app.jobs.contracts import (
     UpsertWorkerHeartbeatCommand,
     WorkerFleetSummary,
     WorkerHeartbeatSummary,
+    WorkerJobTransitionResult,
     WorkerLeaseProof,
     ensure_utc_datetime,
 )
@@ -207,6 +208,7 @@ __all__ = [
     "UpsertWorkerHeartbeatCommand",
     "WorkerFleetSummary",
     "WorkerHeartbeatSummary",
+    "WorkerJobTransitionResult",
     "WorkerLeaseProof",
     "can_transition_job_status",
     "cancel_channel_jobs_on_archive",

@@ -69,6 +69,8 @@ EXPECTED_SCENARIO_NAMES: tuple[str, ...] = (
     "expiration_during_lock_contention",
     "job_and_attempt_rollback_on_forced_failure",
     "retention_cleanup_with_linked_retry_chains",
+    "identity_map_freshness_under_for_update",
+    "least_privilege_worker_role_verification",
 )
 
 
@@ -123,10 +125,10 @@ def test_job_queue_concurrency_verifier_fails_closed_outside_ci_never_skips(
     assert expected_fragment in combined
 
 
-def test_job_queue_scenario_registry_covers_all_24_required_vf039_and_vf040_scenarios() -> None:
+def test_job_queue_scenario_registry_covers_all_26_required_vf039_to_vf041_scenarios() -> None:
     names = tuple(name for name, _ in verifier.SCENARIOS)
     assert names == EXPECTED_SCENARIO_NAMES
-    assert len(set(names)) == 24
+    assert len(set(names)) == 26
     for name, fn in verifier.SCENARIOS:
         assert callable(fn), f"Scenario {name!r} must be callable."
 
