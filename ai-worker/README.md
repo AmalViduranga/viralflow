@@ -2,7 +2,7 @@
 
 Standalone asynchronous background worker service for ViralFlow (`v0.1.0`).
 
-> **Status:** `VF-041` runtime foundation and `VF-042` execution engine (`JobExecutor`, `WorkerRunner`, adaptive polling, heartbeat & lease-renewal supervision, cooperative cancellation, hard execution timeout with `spawn` subprocess isolation, lease-margin self-abort, periodic bounded recovery/expiry sweeps, `SIGINT`/`SIGTERM` graceful shutdown, and `--once`/`--idle-exit-seconds`/`--daemon` CLI) implemented and verified locally (offline + disposable PostgreSQL 17). Controlled non-production mock pipeline handlers are planned for **`VF-045`** (`#50`); full worker CI expansion is planned for **`VF-046`** (`#51`); real AI/TTS/FFmpeg/OAuth publishing handlers belong to Milestones 06–14.
+> **Status:** Complete Milestone 05 AI worker runtime (`VF-041`–`VF-046`) implemented and locally verified on `feature/job-queue-ai-worker` (pending PR review & merge into `dev`; expanded AMD64 & Linux ARM64 CI workflow runs remotely once pushed). Includes `JobExecutor`, `WorkerRunner`, adaptive polling, heartbeat & lease-renewal supervision, cooperative cancellation, hard execution timeout with `subprocess.Popen` isolation and static allowlisted handler factories, lease-margin self-abort, periodic bounded recovery/expiry sweeps, `SIGINT`/`SIGTERM` graceful shutdown, `--once`/`--idle-exit-seconds`/`--daemon` CLI, non-production-gated mock pipeline handlers (`mock_noop`, `mock_pipeline_simulation` — hard-blocked in production), real PostgreSQL 17 stability verification (`scripts/verify_worker_pg17.py`), and Linux ARM64 runtime verification (`scripts/verify_ci_arm64_worker.py`). Real AI/TTS/FFmpeg/OAuth publishing handlers remain planned for Milestones 06–14.
 
 ---
 
@@ -12,7 +12,7 @@ The AI worker executes strictly outside FastAPI HTTP request handlers as an inde
 
 - **Shared Domain Packaging (Zero `sys.path` Hacks):** Reuses authoritative SQLAlchemy 2.x ORM models (`app.models.*`), PostgreSQL URL/TLS validators (`app.db.url`), and FastAPI-independent queue/lifecycle services (`app.jobs.*`) by installing `backend/` locally via `backend/pyproject.toml` (`-e ../backend`). No ORM models or queue logic are duplicated, and `ai-worker` never imports FastAPI, Uvicorn, Argon2, Cryptography, or backend authentication settings.
 - **Short-Lived Transactions Only:** Database sessions are created lazily through `WorkerDatabaseManager.session_scope()` strictly for claim, lease renewal, finalization, heartbeats, and bounded recovery sweeps. Handlers never receive raw SQLAlchemy sessions or internal `lease_token` fencing tokens.
-- **Resource Envelope:** Defaults to `WORKER_MAX_CONCURRENCY=1`, `WORKER_DB_POOL_SIZE=2`, and `WORKER_DB_MAX_OVERFLOW=0` targeting a 2 vCPU / 2 GiB RAM Ubuntu 24.04 LTS ARM64 host.
+- **Resource Envelope & Measured Local Baseline (`VF-046`):** Defaults to `WORKER_MAX_CONCURRENCY=1`, `WORKER_DB_POOL_SIZE=2`, and `WORKER_DB_MAX_OVERFLOW=0` targeting a 2 vCPU / 2 GiB RAM Ubuntu 24.04 LTS ARM64 host. Local Windows 11 AMD64 process-tree RSS measurements (`CreateToolhelp32Snapshot` + `GetProcessMemoryInfo`): worker idle `32.83 MiB`, worker parent peak `79.20 MiB`, isolated handler child peak `65.30 MiB`, combined peak with FastAPI `241.25 MiB`, post-job `0` orphan children and `0` leftover temp files (real Linux ARM64 & future FFmpeg workloads remain unmeasured until Milestones 09–15).
 
 ---
 
@@ -24,9 +24,12 @@ ai-worker/
 ├── README.md                    # Worker runtime guide and operational reference
 ├── requirements.txt             # Pinned lightweight runtime deps + local editable backend package
 ├── requirements-dev.txt         # Runtime deps + pinned pytest
+├── scripts/
+│   ├── verify_ci_arm64_worker.py # Linux ARM64 CI runtime, CLI, subprocess & lockout verifier (VF-046)
+│   └── verify_worker_pg17.py     # Disposable PG17 3x stability, lease & restricted-role verifier
 ├── worker/
 │   ├── __init__.py              # Package metadata & single-source version (0.1.0)
-│   ├── __main__.py              # CLI entrypoint: python -m worker [--help | --check-config | ...]
+│   ├── __main__.py              # CLI entrypoint: python -m worker [--help | --check-config | --once | --idle-exit-seconds N | --daemon]
 │   ├── config.py                # Standalone WorkerSettings (Pydantic v2, TLS & prod mock guards)
 │   ├── context.py               # Safe handler ExecutionContext (cancel_event, progress, temp_dir)
 │   ├── database.py              # Lazy WorkerDatabaseManager (pool_size=2, max_overflow=0, permanent close)
@@ -35,19 +38,12 @@ ai-worker/
 │   ├── logging.py               # Structured UTC JSON stdout logging with secret redaction
 │   ├── registry.py              # Closed allowlist JobHandler protocol & JobHandlerRegistry
 │   ├── runner.py                # WorkerRunner (adaptive backoff, bounded sweeps, SIGINT/SIGTERM draining)
-│   ├── subprocess_entry.py      # Zero-DB spawn subprocess entrypoint for enforceable timeout termination
-│   └── workspace.py             # Sandboxed AttemptWorkspaceManager (traversal/symlink/disk guards)
-└── tests/
-    ├── __init__.py              # Test package marker for spawn subprocess unpickling
-    ├── fake_handlers.py         # Picklable test-only handlers & multi-threaded SQLite test harness
-    ├── test_worker_config.py    # Settings defaults, precedence, TLS, prod mock lockout
-    ├── test_worker_database.py  # Lazy init, pool budget, rollback/close, permission matrix
-    ├── test_worker_executor.py  # Lease fencing, heartbeats, cancellation, self-abort, subprocess kill
-    ├── test_worker_imports.py   # Clean import isolation & CLI behavior tests
-    ├── test_worker_logging.py   # Structured JSON output, idempotency, secret redaction
-    ├── test_worker_registry.py  # Allowlist, strict schemas, size caps, error classes, prod mock block
-    ├── test_worker_runner.py    # Adaptive backoff, --once, idle-exit, recovery sweeps, graceful shutdown
-    └── test_worker_workspace.py # Path traversal, symlink/junction blocks, disk guard, orphan cleanup
+│   ├── subprocess_entry.py      # Zero-DB subprocess.Popen entrypoint with static allowlisted factories
+│   ├── workspace.py             # Sandboxed AttemptWorkspaceManager (traversal/symlink/disk guards)
+│   └── handlers/
+│       ├── __init__.py          # Conditional mock registration (forbidden in production)
+│       └── mock.py              # Deterministic non-production mock_noop & mock_pipeline_simulation (VF-045)
+└── tests/                       # Offline pytest -W error suite (130 tests across 13 files)
 ```
 
 ---
@@ -192,9 +188,6 @@ python -W error -m pytest -v
 
 ---
 
-## Deferred to Later Tasks & Milestones
+## Deferred to Later Milestones
 
-- **`VF-043` / `VF-044` (`#48`, `#49`):** Backend Jobs/Workers REST APIs and frontend Job Queue & Worker monitoring UI.
-- **`VF-045` (`#50`):** Controlled non-production mock pipeline handlers (`mock_noop`, `mock_pipeline_simulation`); until then, the default CLI registry is intentionally empty and never claims unsupported jobs.
-- **`VF-046` (`#51`):** Full worker GitHub Actions CI integration and ARM64 RSS profiling.
-- **Milestones 06–15:** Real AI/LLM/TTS/image adapters, FFmpeg video rendering, Google/YouTube & Meta/Facebook OAuth publishing, Dockerfiles, and AWS EC2/Caddy deployment.
+- **Milestones 06–15:** Real AI/LLM/TTS/image adapters, FFmpeg/FFprobe video rendering, Google/YouTube & Meta/Facebook OAuth publishing, analytics ingestion, Dockerfiles, and AWS EC2/Caddy production deployment.

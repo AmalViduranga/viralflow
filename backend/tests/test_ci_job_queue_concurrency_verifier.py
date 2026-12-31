@@ -71,6 +71,8 @@ EXPECTED_SCENARIO_NAMES: tuple[str, ...] = (
     "retention_cleanup_with_linked_retry_chains",
     "identity_map_freshness_under_for_update",
     "least_privilege_worker_role_verification",
+    "retry_lineage_composite_fk_and_self_retry_rejection",
+    "concurrent_unique_running_attempt_enforcement",
 )
 
 
@@ -125,10 +127,10 @@ def test_job_queue_concurrency_verifier_fails_closed_outside_ci_never_skips(
     assert expected_fragment in combined
 
 
-def test_job_queue_scenario_registry_covers_all_26_required_vf039_to_vf041_scenarios() -> None:
+def test_job_queue_scenario_registry_covers_all_28_required_vf039_to_vf046_scenarios() -> None:
     names = tuple(name for name, _ in verifier.SCENARIOS)
     assert names == EXPECTED_SCENARIO_NAMES
-    assert len(set(names)) == 26
+    assert len(set(names)) == 28
     for name, fn in verifier.SCENARIOS:
         assert callable(fn), f"Scenario {name!r} must be callable."
 
@@ -146,6 +148,8 @@ def test_ci_workflow_executes_job_queue_concurrency_verifier_in_order() -> None:
     content = WORKFLOW_PATH.read_text(encoding="utf-8")
 
     assert "feature/job-queue-ai-worker" in content
+    assert '"ai-worker/**"' in content
+    assert '"backend/pyproject.toml"' in content
     assert "image: postgres:17" in content
     assert "contents: read" in content
     assert "persist-credentials: false" in content
@@ -156,7 +160,8 @@ def test_ci_workflow_executes_job_queue_concurrency_verifier_in_order() -> None:
     migration_pos = content.index("python scripts/verify_ci_migrations.py")
     auth_pos = content.index("python scripts/verify_ci_auth_concurrency.py")
     queue_pos = content.index("python scripts/verify_ci_job_queue_concurrency.py")
-    assert offline_pos < migration_pos < auth_pos < queue_pos
+    worker_pg17_pos = content.index("scripts/verify_worker_pg17.py")
+    assert offline_pos < migration_pos < auth_pos < queue_pos < worker_pg17_pos
 
 
 def _mock_engine_and_url() -> tuple[MagicMock, URL]:

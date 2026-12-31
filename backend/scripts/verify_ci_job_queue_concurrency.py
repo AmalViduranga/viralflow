@@ -994,6 +994,39 @@ def scenario_short_timeout_clamps_lease_expiry(
             "Persisted lease_expires_at / execution_deadline_at mismatch.",
         )
 
+        # Tighten execution_deadline_at + lease_expires_at to ~700ms ahead so we can prove
+        # active heartbeat renewals clamp to execution_deadline_at and reject once it passes.
+        svc = _make_dev_lifecycle_service()
+        short_deadline = _db_clock_now(engine) + timedelta(milliseconds=700)
+        row.execution_deadline_at = short_deadline
+        row.lease_expires_at = short_deadline
+        db.commit()
+
+        proof = WorkerLeaseProof(claimed.job_id, claimed.attempt_id, claimed.lease_token)
+        renewed = svc.renew_job_lease(db, RenewJobLeaseCommand(lease=proof, lease_seconds=90))
+        db.commit()
+        _assert(
+            renewed.lease_expires_at == short_deadline,
+            f"Active heartbeat renewal must stay clamped to execution_deadline_at={short_deadline}, "
+            f"got {renewed.lease_expires_at}.",
+        )
+
+        wait_limit = time.monotonic() + 5.0
+        while _db_clock_now(engine) <= short_deadline:
+            _assert(time.monotonic() < wait_limit, "Timed out waiting for execution_deadline_at.")
+            time.sleep(0.02)
+
+        deadline_rejected = False
+        try:
+            svc.renew_job_lease(db, RenewJobLeaseCommand(lease=proof, lease_seconds=90))
+        except JobLeaseLostError:
+            deadline_rejected = True
+            db.rollback()
+        _assert(
+            deadline_rejected,
+            "Heartbeat renewal must raise JobLeaseLostError once execution_deadline_at passes.",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Scenario 13: Production mode excludes previously queued mock_* jobs
@@ -1619,7 +1652,40 @@ def scenario_renewal_vs_lease_expiration(
         except JobLeaseLostError:
             rejected = True
             db_worker.rollback()
-        _assert(rejected, "Expected JobLeaseLostError when lease expired before recovery sweep.")
+        _assert(rejected, "Expected JobLeaseLostError on renew_job_lease when lease expired before recovery sweep.")
+
+        # Progress update and completion MUST also fail closed BEFORE any recovery sweep runs.
+        progress_rejected = False
+        try:
+            svc.update_job_progress(
+                db_worker,
+                UpdateJobProgressCommand(
+                    lease=proof,
+                    progress_percent=50,
+                    progress_message="Late progress after expiry",
+                ),
+            )
+        except JobLeaseLostError:
+            progress_rejected = True
+            db_worker.rollback()
+        _assert(
+            progress_rejected,
+            "Expected JobLeaseLostError on update_job_progress when lease expired before recovery sweep.",
+        )
+
+        complete_rejected = False
+        try:
+            svc.complete_job(
+                db_worker,
+                CompleteJobCommand(lease=proof, result_payload={"late_pre_sweep": True}),
+            )
+        except JobLeaseLostError:
+            complete_rejected = True
+            db_worker.rollback()
+        _assert(
+            complete_rejected,
+            "Expected JobLeaseLostError on complete_job when lease expired before recovery sweep.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2413,6 +2479,183 @@ def scenario_least_privilege_worker_role_verification(
             conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
 
 
+# ---------------------------------------------------------------------------
+# Scenario 27 (VF-046): Composite same-channel retry FK & self-retry rejection
+# ---------------------------------------------------------------------------
+
+
+def scenario_retry_lineage_composite_fk_and_self_retry_rejection(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_a, ch_b) = _seed_owner_and_channels(
+        factory, slugs=("ci-s27-ch-a", "ci-s27-ch-b")
+    )
+    repo = _make_dev_repo()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    with factory() as db:
+        parent = repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor=actor,
+                channel_id=ch_a,
+                job_type="mock_noop",
+                idempotency_key="s27-parent-a",
+            ),
+        ).job
+        db.commit()
+
+    # 1. Cross-channel retry lineage MUST be rejected by composite FK fk_jobs_retried_from_same_channel (23503).
+    cross_channel_sqlstate: str | None = None
+    with factory() as db:
+        now = _db_clock_now(engine)
+        db.add(
+            Job(
+                id=uuid.uuid4(),
+                channel_id=ch_b,
+                created_by_user_id=owner_id,
+                retried_from_job_id=parent.id,
+                job_type="mock_noop",
+                status=JobStatus.QUEUED.value,
+                priority=50,
+                idempotency_key="s27-cross-channel-retry",
+                request_fingerprint="a" * 64,
+                input_payload={},
+                scheduled_for=now,
+                attempt_count=0,
+                max_attempts=3,
+                timeout_seconds=60,
+                created_at=now,
+                updated_at=now,
+                version=1,
+            )
+        )
+        try:
+            db.flush()
+        except Exception as exc:
+            orig = getattr(exc, "orig", None)
+            cross_channel_sqlstate = getattr(orig, "sqlstate", None)
+            db.rollback()
+    _assert(
+        cross_channel_sqlstate == "23503",
+        f"Expected SQLSTATE 23503 for cross-channel retry FK violation, got {cross_channel_sqlstate!r}.",
+    )
+
+    # 2. Self-referencing retry MUST be rejected by check constraint ck_jobs_no_self_retry (23514).
+    self_retry_sqlstate: str | None = None
+    with factory() as db:
+        now = _db_clock_now(engine)
+        self_id = uuid.uuid4()
+        db.add(
+            Job(
+                id=self_id,
+                channel_id=ch_a,
+                created_by_user_id=owner_id,
+                retried_from_job_id=self_id,
+                job_type="mock_noop",
+                status=JobStatus.QUEUED.value,
+                priority=50,
+                idempotency_key="s27-self-retry",
+                request_fingerprint="b" * 64,
+                input_payload={},
+                scheduled_for=now,
+                attempt_count=0,
+                max_attempts=3,
+                timeout_seconds=60,
+                created_at=now,
+                updated_at=now,
+                version=1,
+            )
+        )
+        try:
+            db.flush()
+        except Exception as exc:
+            orig = getattr(exc, "orig", None)
+            self_retry_sqlstate = getattr(orig, "sqlstate", None)
+            db.rollback()
+    _assert(
+        self_retry_sqlstate == "23514",
+        f"Expected SQLSTATE 23514 for self-referencing retry check violation, got {self_retry_sqlstate!r}.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 28 (VF-046): Concurrent unique running-attempt enforcement (23505)
+# ---------------------------------------------------------------------------
+
+
+def scenario_concurrent_unique_running_attempt_enforcement(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s28-ch",))
+    repo = _make_dev_repo()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    with factory() as db:
+        job = repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor=actor,
+                channel_id=ch_id,
+                job_type="mock_noop",
+                idempotency_key="s28-unique-running-attempt",
+            ),
+        ).job
+        db.commit()
+
+    barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _insert_running_attempt(attempt_num: int) -> str:
+        with factory() as db:
+            now = _db_clock_now(engine)
+            db.add(
+                JobAttempt(
+                    id=uuid.uuid4(),
+                    job_id=job.id,
+                    channel_id=ch_id,
+                    attempt_number=attempt_num,
+                    worker_id=f"ci-s28-worker-{attempt_num}",
+                    worker_name=f"worker-s28-{attempt_num}",
+                    lease_token=uuid.uuid4(),
+                    status=JobAttemptStatus.RUNNING.value,
+                    started_at=now,
+                    created_at=now,
+                )
+            )
+            barrier.wait()
+            try:
+                db.commit()
+                return "inserted"
+            except Exception as exc:
+                orig = getattr(exc, "orig", None)
+                sqlstate = getattr(orig, "sqlstate", None)
+                db.rollback()
+                return f"error:{sqlstate}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_insert_running_attempt, 1)
+        f2 = pool.submit(_insert_running_attempt, 2)
+        outcomes = sorted([f1.result(timeout=_THREAD_TIMEOUT_SECONDS), f2.result(timeout=_THREAD_TIMEOUT_SECONDS)])
+
+    _assert(
+        outcomes == ["error:23505", "inserted"],
+        f"Expected exactly 1 inserted and 1 SQLSTATE 23505 from ux_job_attempts_one_running_per_job, got {outcomes!r}.",
+    )
+
+    with factory() as db:
+        running_count = int(
+            db.execute(
+                select(func.count(JobAttempt.id)).where(
+                    JobAttempt.job_id == job.id,
+                    JobAttempt.status == JobAttemptStatus.RUNNING.value,
+                )
+            ).scalar_one()
+        )
+        _assert(running_count == 1, f"Expected strictly 1 running attempt row, found {running_count}.")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     (
         "concurrent_claim_single_job_two_workers",
@@ -2517,6 +2760,14 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "least_privilege_worker_role_verification",
         scenario_least_privilege_worker_role_verification,
+    ),
+    (
+        "retry_lineage_composite_fk_and_self_retry_rejection",
+        scenario_retry_lineage_composite_fk_and_self_retry_rejection,
+    ),
+    (
+        "concurrent_unique_running_attempt_enforcement",
+        scenario_concurrent_unique_running_attempt_enforcement,
     ),
 )
 

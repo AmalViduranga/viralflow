@@ -1,9 +1,8 @@
 # Background Jobs & Worker Monitoring REST API Contract (`/api/v1/jobs`)
 
-> **Status:** Backend REST API **implemented** in **`VF-043`** (`#48`) on `feature/job-queue-ai-worker`.
-> - **Implemented:** All six `/api/v1/jobs*` backend endpoints (`backend/app/api/routes/jobs.py`), centralized job policy/rate-limit/mock-gate settings (`backend/app/core/config.py`, `backend/.env.example`), `NO_STORE_HEADERS` `422` validation redaction (`backend/app/main.py`), and offline + PostgreSQL 17 integration tests.
-> - **Planned Next:** Frontend Jobs & Worker Dashboard UI in **`VF-044`** (`#49`) and concrete non-production mock execution pipeline handlers in **`VF-045`** (`#50`).
-> - **Not Operational Yet:** Real AI generation, TTS, FFmpeg rendering, OAuth publishing, and analytics job triggers belong to Milestones 06–14 and are intentionally excluded from Milestone 05.
+> **Status:** Milestone 05 backend REST API, frontend UI integration, and controlled mock execution pipeline **implemented** on `feature/job-queue-ai-worker` (**VF-043**–**VF-046**, pending PR review & merge into `dev`).
+> - **Implemented:** All six `/api/v1/jobs*` backend endpoints (`backend/app/api/routes/jobs.py`), centralized job policy/rate-limit/mock-gate settings (`backend/app/core/config.py`, `backend/.env.example`), `NO_STORE_HEADERS` `422` validation redaction (`backend/app/main.py`), responsive `/jobs` + `/jobs/:jobId` + Overview Queue Card + dev-only `Run Mock Job` UI (`frontend/src/features/jobs/`), fail-closed simulated retry capability gating, deterministic non-production mock handlers (`mock_noop`, `mock_pipeline_simulation`), and offline + real PostgreSQL 17 verification.
+> - **Not Operational Yet (Milestones 06–15):** Real AI generation, TTS, FFmpeg rendering, OAuth publishing, and analytics job triggers belong to Milestones 06–14 and are intentionally excluded from Milestone 05.
 
 ---
 
