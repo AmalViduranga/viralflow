@@ -1,4 +1,4 @@
-"""Core, authentication, and channel SQLAlchemy 2.x ORM models for ViralFlow."""
+"""Core, authentication, channel, and background job SQLAlchemy 2.x ORM models."""
 
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
@@ -20,14 +20,38 @@ from app.models.channel_settings import (
     normalize_and_validate_custom_niches,
     normalize_niche_slug,
 )
+from app.models.job import (
+    ACTIVE_JOB_STATUSES,
+    JOB_INPUT_PAYLOAD_APP_MAX_BYTES,
+    JOB_INPUT_PAYLOAD_DB_TEXT_MAX_BYTES,
+    JOB_RESULT_PAYLOAD_APP_MAX_BYTES,
+    JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES,
+    JOB_TYPE_REGEX,
+    TERMINAL_JOB_STATUSES,
+    Job,
+    JobStatus,
+)
+from app.models.job_attempt import (
+    JOB_ATTEMPT_RESULT_SUMMARY_APP_MAX_BYTES,
+    JOB_ATTEMPT_RESULT_SUMMARY_DB_TEXT_MAX_BYTES,
+    JobAttempt,
+    JobAttemptStatus,
+)
 from app.models.social_account import (
     SocialAccount,
     SocialAccountStatus,
     SocialPlatform,
 )
 from app.models.user import User
+from app.models.worker_heartbeat import (
+    WORKER_RUNTIME_METADATA_APP_MAX_BYTES,
+    WORKER_RUNTIME_METADATA_DB_TEXT_MAX_BYTES,
+    WorkerHeartbeat,
+    WorkerStatus,
+)
 
 __all__ = [
+    "ACTIVE_JOB_STATUSES",
     "AuditLog",
     "AuthChallenge",
     "AuthChallengePurpose",
@@ -42,14 +66,30 @@ __all__ = [
     "ChannelScheduleSlot",
     "ChannelSettings",
     "ChannelStatus",
+    "JOB_ATTEMPT_RESULT_SUMMARY_APP_MAX_BYTES",
+    "JOB_ATTEMPT_RESULT_SUMMARY_DB_TEXT_MAX_BYTES",
+    "JOB_INPUT_PAYLOAD_APP_MAX_BYTES",
+    "JOB_INPUT_PAYLOAD_DB_TEXT_MAX_BYTES",
+    "JOB_RESULT_PAYLOAD_APP_MAX_BYTES",
+    "JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES",
+    "JOB_TYPE_REGEX",
+    "Job",
+    "JobAttempt",
+    "JobAttemptStatus",
+    "JobStatus",
     "PREDEFINED_NICHES",
     "ScheduleSlotSource",
     "SocialAccount",
     "SocialAccountStatus",
     "SocialPlatform",
+    "TERMINAL_JOB_STATUSES",
     "TotpAlgorithm",
     "TotpCredentialStatus",
     "User",
+    "WORKER_RUNTIME_METADATA_APP_MAX_BYTES",
+    "WORKER_RUNTIME_METADATA_DB_TEXT_MAX_BYTES",
+    "WorkerHeartbeat",
+    "WorkerStatus",
     "normalize_and_validate_channel_niches",
     "normalize_and_validate_custom_niches",
     "normalize_channel_slug",

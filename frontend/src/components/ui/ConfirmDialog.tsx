@@ -11,6 +11,7 @@ export interface ConfirmDialogProps {
   readonly cancelLabel?: string;
   readonly variant?: "danger" | "warning" | "default";
   readonly isBusy?: boolean;
+  readonly confirmDisabled?: boolean;
   readonly children?: ReactNode;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
@@ -27,6 +28,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   variant = "danger",
   isBusy = false,
+  confirmDisabled = false,
   children,
   onConfirm,
   onCancel,
@@ -133,7 +135,7 @@ export function ConfirmDialog({
           <Button
             type="button"
             variant={variant === "danger" ? "destructive" : "primary"}
-            disabled={isBusy}
+            disabled={isBusy || confirmDisabled}
             onClick={onConfirm}
             className="min-h-[44px]"
           >

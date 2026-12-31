@@ -1,0 +1,3 @@
+# ViralFlow AI Worker Development and Test Dependencies (VF-041)
+-r requirements.txt
+pytest==9.2.0

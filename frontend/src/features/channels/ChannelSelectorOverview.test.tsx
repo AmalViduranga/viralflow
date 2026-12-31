@@ -20,6 +20,7 @@ import { ApiError } from "@/services/apiError";
 import type { AuthApiClient } from "@/services/authApi";
 import type { ChannelsApiClient } from "@/services/channelsApi";
 import { createHealthApi, type HealthApiClient } from "@/services/healthApi";
+import type { JobsApiClient } from "@/services/jobsApi";
 import type {
   ChannelDetail,
   ChannelListItem,
@@ -304,6 +305,61 @@ function createMockChannelsApi(
   };
 }
 
+function createEmptyJobsApi(): JobsApiClient {
+  return {
+    listJobs: vi.fn(async () => ({
+      items: [],
+      pagination: { total: 0, limit: 20, offset: 0 },
+      counts_by_status: {
+        queued: 0,
+        running: 0,
+        retry_scheduled: 0,
+        cancel_requested: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+      },
+    })),
+    getJobsSummary: vi.fn(async (channelId) => ({
+      scope: { channel_id: channelId ?? null },
+      counts_by_status: {
+        queued: 0,
+        running: 0,
+        retry_scheduled: 0,
+        cancel_requested: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+      },
+      active_jobs_count: 0,
+      capacity: {
+        queued_global: 0,
+        max_queued_global: 200,
+        queued_channel: channelId ? 0 : null,
+        max_queued_per_channel: 25,
+        max_active_per_channel: 1,
+      },
+      workers: {
+        online_count: 0,
+        busy_count: 0,
+        idle_count: 0,
+        draining_count: 0,
+        offline_count: 0,
+        stale_count: 0,
+        stale_threshold_seconds: 90,
+        items: [],
+      },
+      unclaimable_queued_count: 0,
+      mock_jobs_enabled: false,
+      observed_at: "2026-12-24T12:00:00Z",
+    })),
+    getJobDetail: vi.fn(),
+    enqueueMockJob: vi.fn(),
+    cancelJob: vi.fn(),
+    retryJob: vi.fn(),
+  };
+}
+
 function renderWorkspace(
   channelsApi: ChannelsApiClient,
   initialPath: string = ROUTES.OVERVIEW,
@@ -311,6 +367,7 @@ function renderWorkspace(
 ) {
   const queryClient = createAppQueryClient();
   const healthApi = createHealthyHealthApi();
+  const jobsApi = createEmptyJobsApi();
 
   return {
     queryClient,
@@ -326,7 +383,13 @@ function renderWorkspace(
                   <Route element={<AppShell channelsApi={channelsApi} />}>
                     <Route
                       path={ROUTES.OVERVIEW}
-                      element={<OverviewPage healthApi={healthApi} channelsApi={channelsApi} />}
+                      element={
+                        <OverviewPage
+                          healthApi={healthApi}
+                          channelsApi={channelsApi}
+                          jobsApi={jobsApi}
+                        />
+                      }
                     />
                     <Route
                       path={ROUTES.CHANNELS}

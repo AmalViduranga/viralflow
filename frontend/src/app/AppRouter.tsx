@@ -12,8 +12,8 @@ import { OverviewPage } from "@/features/dashboard/OverviewPage";
 import { SessionsPage } from "@/features/settings/SessionsPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 
-// Route-level code splitting keeps heavy channel creation/editing forms and detail
-// modules out of the initial login and overview bundles.
+// Route-level code splitting keeps heavy channel creation/editing forms, detail
+// views, and jobs monitoring modules out of the initial login and overview bundles.
 const ChannelDetailPage = lazy(() =>
   import("@/features/channels/ChannelDetailPage").then((mod) => ({
     default: mod.ChannelDetailPage,
@@ -24,10 +24,20 @@ const ChannelWizardPage = lazy(() =>
     default: mod.ChannelWizardPage,
   })),
 );
+const JobsDashboardPage = lazy(() =>
+  import("@/features/jobs/JobsDashboardPage").then((mod) => ({
+    default: mod.JobsDashboardPage,
+  })),
+);
+const JobDetailPage = lazy(() =>
+  import("@/features/jobs/JobDetailPage").then((mod) => ({
+    default: mod.JobDetailPage,
+  })),
+);
 
 function RouteLoadingFallback() {
   return (
-    <PageContainer title="Loading workspace" description="Preparing channel configuration view.">
+    <PageContainer title="Loading workspace" description="Preparing workspace view.">
       <div className="space-y-4" aria-busy="true">
         <Skeleton className="h-24 w-full rounded-2xl" />
         <Skeleton className="h-56 w-full rounded-2xl" />
@@ -69,6 +79,22 @@ export function AppRoutes() {
             element={
               <Suspense fallback={<RouteLoadingFallback />}>
                 <ChannelWizardPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path={ROUTES.JOBS}
+            element={
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <JobsDashboardPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path={ROUTES.JOB_DETAIL}
+            element={
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <JobDetailPage />
               </Suspense>
             }
           />

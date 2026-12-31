@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import Literal
 import uuid
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -57,6 +57,9 @@ from app.channels.schemas import (
     validate_automation_combination,
     validate_daily_quotas,
 )
+from app.jobs.exceptions import JobQueueError
+from app.jobs.repository import channel_claim_lock_key
+from app.jobs.service import cancel_channel_jobs_on_archive
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
@@ -583,6 +586,24 @@ def transition_channel_lifecycle(
 
     settings = _lock_channel_settings(db, channel_id=channel.id)
 
+    # Serialize channel pause/archive transitions with concurrent worker job claiming
+    # using the shared transaction-scoped per-channel advisory lock (consistent lock
+    # order: channels -> channel_settings -> channel_claim_lock_key). This prevents
+    # a concurrent claim_next_job from claiming a job on a channel being paused or
+    # archived without requiring UPDATE privileges on channels for the worker role.
+    if (
+        action in {"pause", "archive"}
+        and db.bind is not None
+        and db.bind.dialect.name == "postgresql"
+    ):
+        try:
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(:ch_key)"),
+                {"ch_key": channel_claim_lock_key(channel.id)},
+            )
+        except SQLAlchemyError:
+            raise ChannelStorageUnavailableError() from None
+
     if action == "activate":
         if settings is None or not settings.categories or settings.daily_target < 1:
             raise ChannelValidationError(
@@ -631,6 +652,19 @@ def transition_channel_lifecycle(
                 settings.require_manual_review = True
                 settings.version += 1
                 settings.updated_at = current_time
+
+        # VF-040: Atomically cancel queued/retry_scheduled jobs and flag running jobs
+        # cancel_requested within the exact same archive transaction (strict lock order:
+        # channels -> channel_settings -> channel_claim_lock_key -> jobs -> audit_logs).
+        try:
+            cancel_channel_jobs_on_archive(
+                db,
+                channel_id=channel.id,
+                actor_id=owner_id,
+                now_utc=current_time,
+            )
+        except JobQueueError:
+            raise ChannelStorageUnavailableError() from None
 
     elif action == "reactivate":
         # Always return to paused (never directly active) and never enable publishing.

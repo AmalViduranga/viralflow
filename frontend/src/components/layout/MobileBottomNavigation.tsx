@@ -8,13 +8,17 @@ import { Button } from "@/components/ui";
 import { cn } from "@/lib/cn";
 
 export function MobileBottomNavigation() {
-  const [moreOpen, setMoreOpen] = useState(false);
+  const { pathname } = useLocation();
+  const [moreOpenPath, setMoreOpenPath] = useState<string | null>(null);
+  const moreOpen = moreOpenPath === pathname;
   const moreTriggerRef = useRef<HTMLButtonElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const dialogTitleId = useId();
-  const { pathname } = useLocation();
 
-  const isSecondaryActive = MOBILE_SECONDARY_NAV_ITEMS.some((item) => item.path === pathname);
+  const isSecondaryActive = MOBILE_SECONDARY_NAV_ITEMS.some(
+    (item) => pathname === item.path || pathname.startsWith(`${item.path}/`),
+  );
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -24,8 +28,26 @@ export function MobileBottomNavigation() {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.preventDefault();
-        setMoreOpen(false);
+        setMoreOpenPath(null);
         moreTriggerRef.current?.focus();
+        return;
+      }
+
+      // Trap keyboard focus inside the More modal dialog while open.
+      if (event.key === "Tab" && dialogRef.current) {
+        const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
       }
     }
 
@@ -36,7 +58,7 @@ export function MobileBottomNavigation() {
   }, [moreOpen]);
 
   function closeSheetAndRestoreFocus() {
-    setMoreOpen(false);
+    setMoreOpenPath(null);
     moreTriggerRef.current?.focus();
   }
 
@@ -50,6 +72,7 @@ export function MobileBottomNavigation() {
             className="fixed inset-0 bg-black/60 backdrop-blur-xs"
           />
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby={dialogTitleId}
@@ -60,7 +83,7 @@ export function MobileBottomNavigation() {
                 id={dialogTitleId}
                 className="font-display text-base font-semibold text-foreground"
               >
-                More destinations
+                More
               </h2>
               <Button
                 ref={closeButtonRef}
@@ -80,7 +103,7 @@ export function MobileBottomNavigation() {
                   key={item.id}
                   item={item}
                   variant="mobile-sheet"
-                  onNavigate={() => setMoreOpen(false)}
+                  onNavigate={() => setMoreOpenPath(null)}
                 />
               ))}
             </nav>
@@ -99,7 +122,7 @@ export function MobileBottomNavigation() {
         <button
           ref={moreTriggerRef}
           type="button"
-          onClick={() => setMoreOpen((prev) => !prev)}
+          onClick={() => setMoreOpenPath((prev) => (prev === pathname ? null : pathname))}
           aria-expanded={moreOpen}
           aria-haspopup="dialog"
           aria-label="More navigation options"

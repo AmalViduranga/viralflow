@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from app.models.audit_log import AuditLog
     from app.models.channel_schedule_slot import ChannelScheduleSlot
     from app.models.channel_settings import ChannelSettings
+    from app.models.job import Job
     from app.models.social_account import SocialAccount
     from app.models.user import User
 
@@ -168,6 +169,12 @@ class Channel(Base):
     audit_logs: Mapped[list[AuditLog]] = relationship(
         "AuditLog",
         back_populates="channel",
+        passive_deletes="all",
+    )
+    jobs: Mapped[list[Job]] = relationship(
+        "Job",
+        back_populates="channel",
+        foreign_keys="[Job.channel_id]",
         passive_deletes="all",
     )
 

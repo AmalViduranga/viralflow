@@ -183,10 +183,24 @@ export function formatPlatformLabel(platform: string): string {
   return PLATFORM_LABELS[platform] ?? platform.replace(/_/g, " ");
 }
 
-export function formatDestinationReadinessLabel(summary: DestinationSummary): {
+function isValidNonNegativeInt(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0
+  );
+}
+
+export function formatDestinationReadinessLabel(summary: DestinationSummary | null | undefined): {
   label: string;
   variant: BadgeVariant;
 } {
+  if (
+    !summary ||
+    !isValidNonNegativeInt(summary.total) ||
+    !isValidNonNegativeInt(summary.active) ||
+    !isValidNonNegativeInt(summary.pending)
+  ) {
+    return { label: "Unavailable", variant: "outline" };
+  }
   if (summary.total === 0) {
     return { label: "Not configured", variant: "outline" };
   }

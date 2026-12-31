@@ -2,7 +2,7 @@
 
 Core API, domain orchestration, persistence, and publishing control-plane service for ViralFlow.
 
-> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`), and Milestone 04 channel backend (`VF-028`–`VF-036`: database foundation, CRUD & lifecycle, content/audience/media settings, automation/quotas/weekly schedule, pre-OAuth publishing destination APIs, and end-to-end integration tests) are implemented and CI-verified. Includes the FastAPI application factory, centralized Pydantic v2 settings management (`pydantic-settings`), synchronous SQLAlchemy 2.x + Psycopg 3 database foundation, **11 registered SQLAlchemy 2.x ORM models** (`5` core/channel models: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; plus `6` authentication and audit models: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`) plus `alembic_version`, Alembic migration framework (`alembic==1.20.1`) with revisions `c6706b1eb6ae`, `41b22b63caf2`, and `7e3c9b4d1a2f` (**verified on PostgreSQL 17 CI and applied with zero drift to the Neon development database**), all 14 `/api/v1/auth` HTTP endpoints, **all 19 `/api/v1/channels` backend endpoints (`VF-029`–`VF-032`)**, CLI administrator commands, PostgreSQL 17 migration & 16-scenario concurrency CI, Linux ARM64 runtime CI (`568` offline `-W error` tests passing on both x86_64 and ARM64), `GET /health`, and `GET /ready`. Real Google/Meta OAuth integrations, remaining 12 business tables, AI worker pipeline, TTS/FFmpeg rendering, automated publishing/scheduling workers, analytics ingestion, and AWS EC2/Caddy deployment are not operational yet.
+> **Status:** Backend foundation (`v0.1.0`), Milestone 02 authentication backend (`VF-010`–`VF-016`, PR #18), Milestone 04 channel backend (`VF-028`–`VF-036`, merged into `dev` via PR #40 and `main` via PR #41), and **Milestone 05 (`VF-037`–`VF-046`)** database schema, PostgreSQL job queue repository, job lifecycle/fencing/recovery services, standalone `ai-worker/` execution engine, all 6 `/api/v1/jobs` REST API endpoints, and controlled non-production mock execution pipeline are implemented and locally verified on `feature/job-queue-ai-worker` (pending PR review & merge into `dev`; updated CI workflow pending remote run after push). Includes **14 registered SQLAlchemy 2.x ORM models** (`5` core/channel: `User`, `Channel`, `ChannelSettings`, `ChannelScheduleSlot`, `SocialAccount`; `6` auth/audit: `AuthSession`, `AuthChallenge`, `AuthTotpCredential`, `AuthRecoveryCode`, `AuthRateLimit`, `AuditLog`; and `3` Milestone 05 job queue: `Job`, `JobAttempt`, `WorkerHeartbeat`) plus `alembic_version`, Alembic revisions `c6706b1eb6ae`, `41b22b63caf2`, `7e3c9b4d1a2f`, and **`9f4a2c8e6b1d`** (verified on PostgreSQL 17 CI and applied with zero drift to Neon dev in `VF-038B`), all 14 `/api/v1/auth`, 19 `/api/v1/channels`, and 6 `/api/v1/jobs` endpoints, CLI admin commands, `GET /health`, `GET /ready`, and the FastAPI-independent `backend/app/jobs/` queue/lifecycle package. Real Google/Meta OAuth integrations, remaining 10 future business tables, real AI/TTS/FFmpeg rendering, automated publishing/scheduling workers, analytics ingestion, and AWS EC2/Caddy deployment remain planned for Milestones 06–15.
 
 ## Purpose
 
@@ -39,9 +39,21 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 - Channel Management CRUD, Lifecycle, Settings, Schedule & Destination APIs (`VF-028`–`VF-032`):
   - Extended channel ORM models (`Channel`, `ChannelSettings`, `SocialAccount`) and normalized `ChannelScheduleSlot` (`channel_schedule_slots`) under Alembic revision `7e3c9b4d1a2f` (non-destructive additive & altering migration with preflight checks, legacy `activated_at` backfill, safe non-publishing defaults, and fail-closed downgrade guards)
   - Transactional channel domain service, extensible platform registry (`app/channels/platforms.py` for `youtube` and `facebook` with provider-adapter protocol), strict Pydantic v2 schemas, and `/api/v1/channels` router (`app/channels/`, `app/api/routes/channels.py`) implementing all 19 endpoints: `GET /api/v1/channels/metadata/niches`, CRUD & non-destructive lifecycle transitions, `GET`/`PATCH /settings` (independent audience localization, predefined + custom niches, centralized 15–60s Shorts/Reels duration policy, schema-versioned `content_preferences`/`media_preferences`, automation safety matrix, channel-local daily quotas, and truthful 5-gate `execution_readiness`), `GET`/`PUT /schedule` (authoritative `channel_schedule_slots`, DST-safe UTC projections, legacy `time_windows` preservation), and `GET`/`POST`/`PATCH`/`disconnect /destinations` (pre-OAuth `pending` creation, strict allowlisted `platform_config`, `422 oauth_connection_required`, `credential_ref` redaction, historical preservation, and local-only disconnect reporting) with atomic `audit_logs`, `Cache-Control: no-store`, and session idle refresh on successful interactive mutations
+- Background Job Queue Repository & Atomic Claiming (`VF-039`, `app/jobs/`):
+  - Strictly FastAPI-independent queue package (`exceptions.py`, `contracts.py`, `policies.py`, `repository.py`) separating internal worker-only `ClaimedJob` handles (with fencing `lease_token`) from sanitized admin read DTOs (`JobSummary`, `JobDetail`, `JobAttemptSummary`, `QueueCountsSummary`)
+  - Validated `enqueue_job` with explicit session ownership (no hidden `commit()`), owner-scoped `channels` row locking, archived-channel blocking, recursive JSON/UTF-8/numeric/secret-key payload validation, trusted `JobTypeRegistry` allowlist (blocking `mock_*` in production), deterministic SHA-256 `request_fingerprint` idempotency with `SAVEPOINT` conflict recovery, atomic per-channel (`25`) and global (`200`) queued capacity guards, extensible `ChannelGenerationQuotaPolicy` hook, and atomic `job.enqueued` audit logging
+  - Concurrency-safe `claim_next_job` using non-blocking per-channel advisory lock (`channel_claim_lock_key`, shared with `pause`/`archive` in `app/channels/service.py`), `FOR UPDATE SKIP LOCKED`, post-lock PostgreSQL `clock_timestamp()`, priority aging (`+1` per `5` minutes capped at `100`), per-channel active cap (`1`), short-timeout lease clamping (`lease_expires_at <= execution_deadline_at`), defense-in-depth production mock exclusion, and atomic single `running` `job_attempts` row creation
+  - Owner-scoped sanitized read queries (`get_job_detail`, `list_job_attempts`, `list_jobs` with bounded `limit <= 50`, `get_queue_summary`), atomic worker heartbeat persistence & stale worker threshold evaluation (`upsert_worker_heartbeat`, `list_worker_heartbeats`, `evaluate_worker_liveness`), and disposable PostgreSQL 17 CI concurrency verifier (`scripts/verify_ci_job_queue_concurrency.py`, `28` scenarios covering `VF-039`, `VF-040`, `VF-041`, and `VF-046`)
+- Job Lifecycle, 5-Point Lease Fencing, Retry, Cancellation, Crash Recovery & Opt-In Retention (`VF-040`, `app/jobs/lifecycle.py`, `app/jobs/service.py`):
+  - Explicit 7-state transition matrix (`ALLOWED_JOB_TRANSITIONS`, terminal immutability), bounded exponential backoff with configurable cap (`30s` base, `900s` max) & injectable jitter (`RetryBackoffPolicy`), and credential/URL/traceback error sanitization (`<= 500` chars)
+  - Strictly fenced worker writes (`renew_job_lease`, `update_job_progress`, `complete_job`, `fail_job`, `finalize_cancelled_job`) validating all 5 ownership points (`job_id`, `lease_token`, active `attempt_id`/`running`, authorized `status`, unexpired `lease_expires_at > clock_timestamp()`) plus hard `execution_deadline_at` clamping and pre-recovery `JobLeaseLostError` rejection
+  - Owner-scoped version-checked `cancel_job` (immediate + cooperative + cancel-vs-complete race semantics) and deadlock-free idempotent `retry_job` (`retried_from_job_id`, active-child `409 active_retry_already_exists` guard, production mock block)
+  - Bounded `FOR UPDATE SKIP LOCKED` maintenance sweeps (`recover_stale_leases(limit=20)`, `expire_overdue_jobs(limit=50)`), atomic `archive_channel` job cancellation hook (`channel_archived`), and explicit opt-in leaf-first retention helpers (`purge_expired_terminal_jobs(retention_days=30, batch_size=100)`, `purge_stale_worker_heartbeats(stale_days=7)`) preserving retry chains and permanent `audit_logs`
 - Alembic migration framework (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) reusing centralized settings, remote TLS enforcement, and `Base.metadata`, including:
   - Initial permanent schema revision `c6706b1eb6ae` (`create initial core tables`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied/drift-checked on the Neon development PostgreSQL 17 database
-  - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied with zero drift (`alembic check`) to the Neon development PostgreSQL 17 database (0 administrator rows; bootstrap pending)
+  - Additive authentication and audit schema revision `41b22b63caf2` (`add authentication and audit tables`, `down_revision = "c6706b1eb6ae"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied with zero drift (`alembic check`) to the Neon development PostgreSQL 17 database
+  - Channel management schema revision `7e3c9b4d1a2f` (`extend channel management schema`, `down_revision = "41b22b63caf2"`) — verified on disposable PostgreSQL 17 in GitHub Actions CI and applied with zero drift to the Neon development PostgreSQL 17 database
+  - Additive background job queue schema revision `9f4a2c8e6b1d` (`add background job queue tables`, `down_revision = "7e3c9b4d1a2f"`) — verified on disposable PostgreSQL 17 & Linux ARM64 CI Run #30 (`52788045622`) and applied with zero drift (`14` app tables, `188` columns, `141` constraints) to the Neon development PostgreSQL 17 database in `VF-038B`
 - Safe secret handling (`SecretStr`, `hide_input_in_errors=True`, blank-to-`None` normalization, SQL `hide_parameters=True`) and tracked `backend/.env.example` template
 - Environment-aware production safeguards (disallowing `DEBUG=true` in production and disabling `/docs`, `/redoc`, and `/openapi.json` by default in production)
 - Idempotent standard-library console logging (`app/core/logging.py`) outputting UTC timestamps to `stdout` without interfering with Uvicorn or creating local log files
@@ -51,7 +63,7 @@ The `backend/` component serves as the control-plane REST API for ViralFlow. It 
 
 ## Planned Functionality (Not Yet Implemented / Not Operational Yet)
 
-- Remaining 12 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `jobs`, `job_attempts`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
+- Remaining 10 multi-channel ORM domain models (`trends`, `content_ideas`, `scripts`, `videos`, `media_assets`, `schedules`, `publications`, `publication_attempts`, `analytics_snapshots`, `api_usage`) and their dependency-ordered migrations
 - PostgreSQL-backed asynchronous job submission, AI content generation, TTS/FFmpeg video rendering, and scheduling worker execution for `ai-worker/`
 - Real server-side Google/YouTube and Meta/Facebook OAuth token exchange, credential encryption/refresh, idempotent publishing, and platform analytics integrations
 - Containerization (`Dockerfile` / Docker Compose) and AWS EC2/Caddy HTTPS production deployment
@@ -69,7 +81,8 @@ backend/
 │       ├── .gitkeep          # Keeps versions directory tracked
 │       ├── c6706b1eb6ae_create_initial_core_tables.py  # Initial revision (4 core tables — verified on PG 17 CI & applied to dev DB)
 │       ├── 41b22b63caf2_add_authentication_and_audit_tables.py  # Additive VF-010 revision (ux_users_single_admin + 6 auth/audit tables — verified on PG 17 CI & applied to dev DB)
-│       └── 7e3c9b4d1a2f_extend_channel_management_schema.py  # Milestone 04 VF-028 revision (channel extensions + channel_schedule_slots — verified on PG 17 CI & applied to dev DB)
+│       ├── 7e3c9b4d1a2f_extend_channel_management_schema.py  # Milestone 04 VF-028 revision (channel extensions + channel_schedule_slots — verified on PG 17 CI & applied to dev DB)
+│       └── 9f4a2c8e6b1d_add_background_job_queue_tables.py  # Milestone 05 VF-038 additive revision (jobs, job_attempts, worker_heartbeats — verified on PG 17 CI & applied to dev DB)
 ├── app/
 │   ├── __init__.py           # Application metadata and single-source version
 │   ├── main.py               # FastAPI application factory, lifespan, and ASGI entry point (app.main:app)
@@ -109,6 +122,14 @@ backend/
 │   │   ├── migrations.py     # NullPool migration engine and URL helpers for Alembic
 │   │   ├── session.py        # Lazy DatabaseManager, session_scope, get_db_manager, get_db
 │   │   └── check.py          # Optional explicit CLI connectivity check (python -m app.db.check)
+│   ├── jobs/
+│   │   ├── __init__.py       # Public FastAPI-independent job queue & lifecycle domain exports (VF-039/VF-040)
+│   │   ├── contracts.py      # Queue/retry policy config, commands, ClaimedJob, WorkerLeaseProof, and DTOs
+│   │   ├── exceptions.py     # Controlled fail-closed job queue & lifecycle domain exceptions
+│   │   ├── lifecycle.py      # Explicit 7-state transition matrix, RetryBackoffPolicy, and error sanitization
+│   │   ├── policies.py       # Payload/key/worker validation, job-type allowlist, fingerprinting, liveness, quota hook
+│   │   ├── repository.py     # Atomic enqueue, SKIP LOCKED claim, fairness, capacity, heartbeats, and owner-scoped reads
+│   │   └── service.py        # Fenced worker writes, admin cancel/retry, crash recovery, archive hook, and opt-in retention
 │   ├── models/
 │   │   ├── __init__.py       # Exports core & auth ORM models and status/scope enums
 │   │   ├── user.py           # User ORM model (users)
@@ -121,14 +142,18 @@ backend/
 │   │   ├── auth_totp_credential.py  # AuthTotpCredential ORM model and enums (auth_totp_credentials)
 │   │   ├── auth_recovery_code.py    # AuthRecoveryCode ORM model (auth_recovery_codes)
 │   │   ├── auth_rate_limit.py       # AuthRateLimit ORM model and scope enum (auth_rate_limits)
-│   │   └── audit_log.py      # AuditLog append-only ORM model (audit_logs)
+│   │   ├── audit_log.py      # AuditLog append-only ORM model (audit_logs)
+│   │   ├── job.py            # Job ORM model and JobStatus enum (jobs)
+│   │   ├── job_attempt.py    # JobAttempt ORM model and JobAttemptStatus enum (job_attempts)
+│   │   └── worker_heartbeat.py  # WorkerHeartbeat ORM model and WorkerStatus enum (worker_heartbeats)
 │   └── api/
 │       ├── __init__.py
 │       └── routes/
 │           ├── __init__.py
 │           ├── auth.py       # Complete /api/v1/auth session, MFA, CSRF, and rate-limited endpoints (VF-012B–VF-014B)
 │           ├── channels.py   # Complete 19-endpoint /api/v1/channels CRUD, lifecycle, settings, schedule & destination routes (VF-029–VF-032)
-│           └── health.py     # GET /health liveness and GET /ready database readiness routes
+│           ├── health.py     # GET /health liveness and GET /ready database readiness routes
+│           └── jobs.py       # Complete 6-endpoint /api/v1/jobs management, worker summary, cancel, retry & gated mock routes (VF-043)
 ├── scripts/
 │   ├── __init__.py
 │   ├── verify_ci_arm64_runtime.py  # GitHub Actions ubuntu-24.04-arm Linux ARM64 runtime compatibility verifier (outside pytest)
@@ -153,6 +178,7 @@ backend/
 │   ├── test_config.py        # Configuration, precedence, secret masking, and docs tests
 │   ├── test_database.py      # Offline DB URL, pool, engine, session, lifecycle, and CLI tests
 │   ├── test_health.py        # Health endpoint, ASGI entry point, and OpenAPI contract tests
+│   ├── test_job_models.py    # Offline VF-038 jobs, job_attempts, worker_heartbeats, JSONB & structural tests
 │   ├── test_logging.py       # Console formatting, level filtering, and handler idempotency tests
 │   ├── test_mfa.py           # Offline TOTP, AEAD keyring, recovery code, and transactional MfaService tests
 │   ├── test_mfa_api_and_cli.py  # Offline /api/v1/auth/mfa/* endpoint and CLI recovery/rotation tests
@@ -175,7 +201,7 @@ backend/
 
 - **Tested Local Environment:** Windows (64-bit) with Python `3.13.6`
 - **Intended Deployment Target:** AWS EC2 Ubuntu 24.04 LTS Linux ARM64 (Python `3.12+`)
-- **ARM64 Verification Status:** **Verified** on GitHub Actions `ubuntu-24.04-arm` (`Linux aarch64`, Python `3.13`, CI run `50605655943`): `pip check` clean, native `psycopg` binary bindings (`pq_impl=binary`), Argon2id default hash (`26.1 ms`), AES-256-GCM, TOTP, SQLAlchemy 10-table PG DDL, FastAPI `/health 200`, and full offline `pytest -W error` suite (`550 passed`) all passed. Live AWS EC2 deployment remains pending.
+- **ARM64 Verification Status:** **Verified** continuously on GitHub Actions `ubuntu-24.04-arm` (`Linux aarch64`, Python `3.13`): `pip check` clean, native `psycopg` binary bindings (`pq_impl=binary`), Argon2id default hash, AES-256-GCM, TOTP, SQLAlchemy 14-table PG DDL, FastAPI `/health 200`, and full offline `pytest -W error` suite (`679` backend tests + `130` AI worker tests in `VF-046`; updated worker ARM64 CI workflow pending remote run after push). Live AWS EC2 deployment remains planned.
 - **Direct Runtime Dependencies (`requirements.txt`):** `alembic==1.20.1`, `argon2-cffi==25.1.0`, `cryptography==51.0.1`, `fastapi==0.168.2`, `psycopg[binary]==3.3.10`, `pydantic==2.14.4`, `pydantic-settings==2.16.4`, `SQLAlchemy==2.1.10`, `uvicorn==0.58.0`
 - **Direct Development/Test Dependencies (`requirements-dev.txt`):** `pytest==9.2.0`, `httpx2==2.18.1` (for FastAPI/Starlette `TestClient`)
 

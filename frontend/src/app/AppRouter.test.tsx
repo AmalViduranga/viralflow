@@ -2,7 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppRoutes } from "@/app/AppRouter";
 import { createAppQueryClient } from "@/app/queryClient";
@@ -84,6 +84,96 @@ function renderAtRoute(initialPath: string, authenticated = true) {
 describe("Application routing, responsive shell, and accessible navigation", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/health") {
+        return new Response(
+          JSON.stringify({ status: "healthy", service: "viralflow-api", version: "0.5.0" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/ready") {
+        return new Response(JSON.stringify({ status: "ready", database: "connected" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/api/v1/channels")) {
+        return new Response(
+          JSON.stringify({
+            items: [],
+            pagination: { total: 0, limit: 50, offset: 0 },
+            counts_by_status: { draft: 0, active: 0, paused: 0, archived: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("/api/v1/jobs/summary")) {
+        return new Response(
+          JSON.stringify({
+            scope: { channel_id: null },
+            counts_by_status: {
+              queued: 0,
+              running: 0,
+              retry_scheduled: 0,
+              cancel_requested: 0,
+              completed: 0,
+              failed: 0,
+              cancelled: 0,
+            },
+            active_jobs_count: 0,
+            capacity: {
+              queued_global: 0,
+              max_queued_global: 200,
+              queued_channel: null,
+              max_queued_per_channel: 25,
+              max_active_per_channel: 1,
+            },
+            workers: {
+              online_count: 0,
+              busy_count: 0,
+              idle_count: 0,
+              draining_count: 0,
+              offline_count: 0,
+              stale_count: 0,
+              stale_threshold_seconds: 90,
+              items: [],
+            },
+            unclaimable_queued_count: 0,
+            mock_jobs_enabled: false,
+            observed_at: "2026-12-20T10:10:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("/api/v1/jobs")) {
+        return new Response(
+          JSON.stringify({
+            items: [],
+            pagination: { total: 0, limit: 20, offset: 0 },
+            counts_by_status: {
+              queued: 0,
+              running: 0,
+              retry_scheduled: 0,
+              cancel_requested: 0,
+              completed: 0,
+              failed: 0,
+              cancelled: 0,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ detail: { code: "not_found", message: "Not mocked" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("renders all admin routes with active aria-current navigation indicators when authenticated", async () => {
@@ -168,18 +258,18 @@ describe("Application routing, responsive shell, and accessible navigation", () 
     const moreButton = await screen.findByRole("button", { name: "More navigation options" });
     await user.click(moreButton);
 
-    const dialog = screen.getByRole("dialog", { name: "More destinations" });
+    const dialog = screen.getByRole("dialog", { name: "More" });
     expect(dialog).toBeInTheDocument();
 
     await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog", { name: "More destinations" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "More" })).not.toBeInTheDocument();
     expect(moreButton).toHaveFocus();
 
     await user.click(moreButton);
     const secondaryNav = screen.getByRole("navigation", { name: "Secondary navigation" });
     await user.click(within(secondaryNav).getByRole("link", { name: "Settings" }));
     expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: "More destinations" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "More" })).not.toBeInTheDocument();
   });
 
   it("handles keyboard Escape and focus restoration for ChannelSelector and AccountMenu", async () => {

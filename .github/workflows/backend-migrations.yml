@@ -6,14 +6,17 @@ on:
       - feature/database-foundation
       - feature/authentication-access-control
       - feature/channel-management
+      - feature/job-queue-ai-worker
     paths:
       - "backend/alembic.ini"
       - "backend/alembic/**"
       - "backend/app/**"
       - "backend/scripts/**"
       - "backend/tests/**"
+      - "backend/pyproject.toml"
       - "backend/requirements.txt"
       - "backend/requirements-dev.txt"
+      - "ai-worker/**"
       - ".github/workflows/backend-migrations.yml"
   pull_request:
     branches:
@@ -25,9 +28,12 @@ on:
       - "backend/app/**"
       - "backend/scripts/**"
       - "backend/tests/**"
+      - "backend/pyproject.toml"
       - "backend/requirements.txt"
       - "backend/requirements-dev.txt"
+      - "ai-worker/**"
       - ".github/workflows/backend-migrations.yml"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,9 +44,9 @@ permissions:
 
 jobs:
   verify-backend-migrations:
-    name: Verify Offline Tests & PostgreSQL 17 Migrations
+    name: Verify Offline Tests, AI Worker & PostgreSQL 17 Concurrency
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     services:
       postgres:
@@ -94,10 +100,80 @@ jobs:
           VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
         run: python scripts/verify_ci_auth_concurrency.py
 
+      - name: Verify PostgreSQL 17 job queue integration and concurrency
+        working-directory: backend
+        env:
+          VIRALFLOW_ALLOW_CI_MIGRATION_TEST: "1"
+          VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: python scripts/verify_ci_job_queue_concurrency.py
+
+      - name: Install AI worker isolated environment and check consistency
+        working-directory: ai-worker
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --no-cache-dir -r requirements-dev.txt
+          .venv/bin/python -m pip check
+
+      - name: Run AI worker CLI and configuration smoke tests
+        working-directory: ai-worker
+        run: |
+          .venv/bin/python -m worker --help
+          .venv/bin/python -m worker --version
+          APP_ENV=development \
+          WORKER_NAME=vf-ci-amd64-smoke \
+          WORKER_TEMP_DIR="${RUNNER_TEMP}/vf-worker-smoke" \
+          WORKER_MIN_FREE_DISK_MIB=64 \
+          ENABLE_MOCK_HANDLERS=false \
+          .venv/bin/python -m worker --check-config
+
+      - name: Run offline AI worker test suite
+        working-directory: ai-worker
+        run: .venv/bin/python -W error -m pytest -v
+
+      - name: Provision dedicated disposable PostgreSQL 17 worker database
+        working-directory: backend
+        env:
+          PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          port = int(os.environ["PG_PORT"])
+          pw = os.environ["PG_PASSWORD"]
+          with psycopg.connect(
+              host="127.0.0.1",
+              port=port,
+              user="viralflow_ci_test",
+              password=pw,
+              dbname="viralflow_ci_test",
+              autocommit=True,
+          ) as conn:
+              conn.execute("CREATE DATABASE viralflow_ci_pg17_vf046")
+              conn.execute(
+                  "COMMENT ON DATABASE viralflow_ci_pg17_vf046 "
+                  "IS 'viralflow-disposable-pg17-test-db'"
+              )
+          PY
+          DATABASE_URL="postgresql+psycopg://viralflow_ci_test:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/viralflow_ci_pg17_vf046?sslmode=disable" \
+            python -m alembic upgrade head
+
+      - name: Verify AI worker stability and isolation on PostgreSQL 17
+        working-directory: ai-worker
+        env:
+          PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          PG_PASSWORD: viralflow_ci_ephemeral_password
+          PYTHONPATH: "."
+        run: |
+          VF_DISPOSABLE_PG17_URL="postgresql+psycopg://viralflow_ci_test:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/viralflow_ci_pg17_vf046?sslmode=disable" \
+            .venv/bin/python scripts/verify_worker_pg17.py
+
   verify-linux-arm64-runtime:
-    name: Verify Linux ARM64 Runtime & Offline Tests
+    name: Verify Linux ARM64 Runtime & Offline Tests (Backend & AI Worker)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -116,10 +192,27 @@ jobs:
           python -m pip install --no-cache-dir -r requirements-dev.txt
           python -m pip check
 
-      - name: Verify Linux ARM64 architecture and runtime compatibility
+      - name: Verify Linux ARM64 backend architecture and runtime compatibility
         working-directory: backend
         run: python scripts/verify_ci_arm64_runtime.py
 
       - name: Run offline backend test suite on Linux ARM64
         working-directory: backend
         run: python -W error -m pytest -v
+
+      - name: Install pinned AI worker isolated environment and check consistency
+        working-directory: ai-worker
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --no-cache-dir -r requirements-dev.txt
+          .venv/bin/python -m pip check
+
+      - name: Verify Linux ARM64 AI worker runtime, CLI and subprocess compatibility
+        working-directory: ai-worker
+        env:
+          PYTHONPATH: "."
+        run: .venv/bin/python scripts/verify_ci_arm64_worker.py
+
+      - name: Run offline AI worker test suite on Linux ARM64
+        working-directory: ai-worker
+        run: .venv/bin/python -W error -m pytest -v

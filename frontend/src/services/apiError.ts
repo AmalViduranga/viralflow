@@ -21,6 +21,15 @@ const KNOWN_API_ERROR_CODES = new Set<string>([
   "destination_not_found",
   "destination_platform_exists",
   "oauth_connection_required",
+  "job_not_found",
+  "invalid_job_state",
+  "job_idempotency_conflict",
+  "active_retry_already_exists",
+  "mock_jobs_disabled",
+  "channel_queue_limit_reached",
+  "queue_capacity_exceeded",
+  "unsupported_job_type",
+  "payload_too_large",
   "service_unavailable",
   "weak_password",
   "validation_error",
@@ -41,6 +50,7 @@ export interface ApiErrorOptions {
   isNetworkError?: boolean;
   isTimeout?: boolean;
   fieldMessages?: readonly string[];
+  existingRetryJobId?: string | null;
 }
 
 /**
@@ -54,6 +64,7 @@ export class ApiError extends Error {
   readonly isNetworkError: boolean;
   readonly isTimeout: boolean;
   readonly fieldMessages: readonly string[];
+  readonly existingRetryJobId: string | null;
 
   constructor(options: ApiErrorOptions) {
     super(options.message);
@@ -64,6 +75,7 @@ export class ApiError extends Error {
     this.isNetworkError = options.isNetworkError ?? false;
     this.isTimeout = options.isTimeout ?? false;
     this.fieldMessages = options.fieldMessages ? [...options.fieldMessages] : [];
+    this.existingRetryJobId = options.existingRetryJobId ?? null;
   }
 
   toJSON() {
@@ -235,17 +247,29 @@ export function buildApiErrorFromResponse(
   let code = defaultCodeForStatus(status);
   let message = defaultMessageForStatus(status, retryAfterSeconds);
   let fieldMessages: string[] = [];
+  let existingRetryJobId: string | null = null;
 
   if (body && typeof body === "object" && "detail" in body) {
     const detail = (body as { detail?: unknown }).detail;
 
     if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      const detailRecord = detail as { code?: unknown; message?: unknown };
+      const detailRecord = detail as {
+        code?: unknown;
+        message?: unknown;
+        existing_retry_job_id?: unknown;
+      };
       if (typeof detailRecord.code === "string" && KNOWN_API_ERROR_CODES.has(detailRecord.code)) {
         code = detailRecord.code as ApiErrorCode;
       }
       if (status < 500 || status === 503) {
         message = sanitizeServerMessage(detailRecord.message, message);
+      }
+      if (
+        typeof detailRecord.existing_retry_job_id === "string" &&
+        detailRecord.existing_retry_job_id.trim() !== "" &&
+        detailRecord.existing_retry_job_id.length <= 64
+      ) {
+        existingRetryJobId = detailRecord.existing_retry_job_id.trim();
       }
     } else if (status === 422 && Array.isArray(detail)) {
       code = "validation_error";
@@ -262,5 +286,6 @@ export function buildApiErrorFromResponse(
     message,
     retryAfterSeconds,
     fieldMessages,
+    existingRetryJobId,
   });
 }
