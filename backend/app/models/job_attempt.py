@@ -110,7 +110,7 @@ class JobAttempt(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     retryable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     result_summary: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB,
+        JSONB(none_as_null=True),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(

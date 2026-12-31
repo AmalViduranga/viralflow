@@ -1050,6 +1050,16 @@ class JobQueueRepository:
                 raise JobValidationError("started_at cannot be later than current database time.")
 
             if _is_postgresql(db):
+                # When using real PostgreSQL time (self._now_fn is None), evaluate
+                # clock_timestamp() INSIDE the SQL statement while PostgreSQL holds
+                # the conflicting row lock and guard monotonically with GREATEST(...)
+                # so a writer waiting on a row lock can never overwrite a newer
+                # last_heartbeat_at or updated_at with an older pre-lock timestamp.
+                use_sql_clock = self._now_fn is None
+                write_ts: Any = func.clock_timestamp() if use_sql_clock else db_now
+                monotonic_hb = func.greatest(WorkerHeartbeat.last_heartbeat_at, write_ts)
+                monotonic_updated = func.greatest(WorkerHeartbeat.updated_at, write_ts)
+
                 insert_stmt = pg_insert(WorkerHeartbeat).values(
                     worker_id=worker_id,
                     worker_name=worker_name,
@@ -1058,9 +1068,11 @@ class JobQueueRepository:
                     concurrency_limit=command.concurrency_limit,
                     supported_job_types=unique_types,
                     runtime_metadata=canonical_metadata,
-                    started_at=effective_started_at,
-                    last_heartbeat_at=db_now,
-                    updated_at=db_now,
+                    started_at=(
+                        explicit_started_at if explicit_started_at is not None else write_ts
+                    ),
+                    last_heartbeat_at=write_ts,
+                    updated_at=write_ts,
                 )
                 update_values: dict[str, object] = {
                     "worker_name": insert_stmt.excluded.worker_name,
@@ -1069,27 +1081,44 @@ class JobQueueRepository:
                     "concurrency_limit": insert_stmt.excluded.concurrency_limit,
                     "supported_job_types": insert_stmt.excluded.supported_job_types,
                     "runtime_metadata": insert_stmt.excluded.runtime_metadata,
-                    "last_heartbeat_at": db_now,
-                    "updated_at": db_now,
+                    "last_heartbeat_at": monotonic_hb,
+                    "updated_at": monotonic_updated,
                 }
                 if explicit_started_at is not None:
-                    update_values["started_at"] = explicit_started_at
+                    update_values["started_at"] = func.least(
+                        explicit_started_at,
+                        monotonic_hb,
+                    )
                 else:
-                    # Preserve original process startup timestamp while ensuring
-                    # last_heartbeat_at >= started_at always holds.
+                    # Preserve the earliest startup timestamp across concurrent writers
+                    # while guaranteeing ck_worker_heartbeats_heartbeat_gte_started_at.
                     update_values["started_at"] = func.least(
                         WorkerHeartbeat.started_at,
-                        db_now,
+                        monotonic_hb,
                     )
 
-                upsert_stmt = insert_stmt.on_conflict_do_update(
-                    index_elements=[WorkerHeartbeat.worker_id],
-                    set_=update_values,
-                ).returning(WorkerHeartbeat)
+                if use_sql_clock:
+                    upsert_stmt = insert_stmt.on_conflict_do_update(
+                        index_elements=[WorkerHeartbeat.worker_id],
+                        set_=update_values,
+                    ).returning(WorkerHeartbeat)
+                else:
+                    # With an injected explicit clock, never allow an older timestamp
+                    # to overwrite a strictly newer persisted heartbeat row.
+                    upsert_stmt = insert_stmt.on_conflict_do_update(
+                        index_elements=[WorkerHeartbeat.worker_id],
+                        set_=update_values,
+                        where=(WorkerHeartbeat.last_heartbeat_at <= db_now),
+                    ).returning(WorkerHeartbeat)
+
                 row = db.execute(
                     upsert_stmt,
                     execution_options={"populate_existing": True},
-                ).scalar_one()
+                ).scalar_one_or_none()
+                if row is None:
+                    row = db.get(WorkerHeartbeat, worker_id)
+                    if row is None:
+                        raise JobQueueStorageUnavailableError()
             else:
                 row = db.get(WorkerHeartbeat, worker_id)
                 if row is None:
@@ -1107,24 +1136,28 @@ class JobQueueRepository:
                     )
                     db.add(row)
                 else:
-                    row.worker_name = worker_name
-                    row.status = command.status
-                    row.current_job_id = command.current_job_id
-                    row.concurrency_limit = command.concurrency_limit
-                    row.supported_job_types = unique_types
-                    row.runtime_metadata = canonical_metadata
-                    if explicit_started_at is not None:
-                        row.started_at = explicit_started_at
-                    else:
-                        existing_started = _coerce_utc(row.started_at) or db_now
-                        row.started_at = min(existing_started, db_now)
-                    row.last_heartbeat_at = db_now
-                    row.updated_at = db_now
+                    existing_hb = _coerce_utc(row.last_heartbeat_at) or db_now
+                    if existing_hb <= db_now:
+                        row.worker_name = worker_name
+                        row.status = command.status
+                        row.current_job_id = command.current_job_id
+                        row.concurrency_limit = command.concurrency_limit
+                        row.supported_job_types = unique_types
+                        row.runtime_metadata = canonical_metadata
+                        if explicit_started_at is not None:
+                            row.started_at = min(explicit_started_at, db_now)
+                        else:
+                            existing_started = _coerce_utc(row.started_at) or db_now
+                            row.started_at = min(existing_started, db_now)
+                        row.last_heartbeat_at = db_now
+                        existing_updated = _coerce_utc(row.updated_at) or db_now
+                        row.updated_at = max(existing_updated, db_now)
                 db.flush()
 
+            row_hb = _coerce_utc(row.last_heartbeat_at) or db_now
             return _to_worker_heartbeat_summary(
                 row,
-                observed_at=db_now,
+                observed_at=max(db_now, row_hb),
                 stale_threshold_seconds=self._policy.worker_stale_threshold_seconds,
             )
         except JobQueueError:

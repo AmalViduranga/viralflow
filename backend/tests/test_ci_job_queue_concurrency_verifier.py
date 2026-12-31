@@ -383,7 +383,8 @@ def test_verifier_payloads_and_production_registry_validate_strictly() -> None:
         assert spec.job_type == "mock_noop"
         assert canonical == payload
 
-    # Validate Scenario 13 custom registry builds cleanly and accepts content_plan_v1 in prod.
+    # Validate Scenario 13 custom registry builds cleanly and accepts content_plan_v1
+    # with default EnqueueJobCommand timeout_seconds=300 in prod.
     prod_registry = verifier._build_production_test_registry()
     assert prod_registry.is_registered("mock_noop")
     assert prod_registry.is_registered("content_plan_v1")
@@ -391,8 +392,13 @@ def test_verifier_payloads_and_production_registry_validate_strictly() -> None:
         job_type="content_plan_v1",
         raw_payload={"topic": "prod-check"},
         max_attempts=3,
-        timeout_seconds=120,
+        timeout_seconds=300,
         policy=prod_policy,
     )
     assert spec_real.job_type == "content_plan_v1"
     assert canonical_real == {"topic": "prod-check"}
+
+    # Validate Scenario 6 capacity configuration satisfies QueuePolicyConfig bounds.
+    s6_repo = verifier._make_dev_repo(max_queued_per_channel=5, max_queued_global=6)
+    assert s6_repo._policy.max_queued_per_channel == 5
+    assert s6_repo._policy.max_queued_global == 6

@@ -169,7 +169,7 @@ def _build_production_test_registry() -> JobTypeRegistry:
                 is_simulated=False,
                 counts_toward_daily_generation_quota=False,
                 max_attempts_cap=3,
-                max_timeout_seconds_cap=120,
+                max_timeout_seconds_cap=300,
             ),
         }
     )
@@ -461,7 +461,9 @@ def scenario_concurrent_enqueue_global_capacity_boundary(
     owner_id, ch_ids = _seed_owner_and_channels(
         factory, slugs=("ci-s6-ch1", "ci-s6-ch2", "ci-s6-ch3")
     )
-    repo = _make_dev_repo(max_queued_per_channel=10, max_queued_global=6)
+    # 10 submissions distributed round-robin across 3 channels (max 4 per channel < 5),
+    # so per-channel limit is never hit and global limit (6) is strictly exercised.
+    repo = _make_dev_repo(max_queued_per_channel=5, max_queued_global=6)
     barrier = threading.Barrier(10, timeout=_BARRIER_TIMEOUT_SECONDS)
 
     def _submit(idx: int) -> str:
@@ -1232,6 +1234,141 @@ def scenario_worker_heartbeat_atomic_upsert_and_stale_threshold(
         _assert(
             busy_summary.started_at == original_started_at,
             "Subsequent heartbeat upsert must preserve original started_at.",
+        )
+        db.commit()
+
+    # 3. Real PostgreSQL lock-contention monotonicity: a writer that waits on a conflicting
+    # heartbeat row lock evaluates clock_timestamp() post-lock and never regresses
+    # last_heartbeat_at, updated_at, or started_at.
+    lock_held = threading.Event()
+    waiter_started = threading.Event()
+    release_holder = threading.Event()
+    holder_hb_at: list[datetime] = []
+
+    def _lock_holder() -> None:
+        with factory() as db_a:
+            hb_a = repo.upsert_worker_heartbeat(
+                db_a,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="ci-s15-worker-primary",
+                    worker_name="worker-primary",
+                    status=WorkerStatus.BUSY.value,
+                    current_job_id=enq.job.id,
+                    concurrency_limit=1,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            holder_hb_at.append(hb_a.last_heartbeat_at)
+            lock_held.set()
+            _assert(
+                release_holder.wait(timeout=_THREAD_TIMEOUT_SECONDS),
+                "Timed out waiting to commit heartbeat holder.",
+            )
+            db_a.commit()
+
+    def _lock_waiter() -> tuple[datetime, datetime, datetime]:
+        _assert(
+            lock_held.wait(timeout=_THREAD_TIMEOUT_SECONDS),
+            "Timed out waiting for heartbeat row lock.",
+        )
+        with factory() as db_b:
+            waiter_started.set()
+            hb_b = repo.upsert_worker_heartbeat(
+                db_b,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="ci-s15-worker-primary",
+                    worker_name="worker-primary",
+                    status=WorkerStatus.DRAINING.value,
+                    current_job_id=enq.job.id,
+                    concurrency_limit=1,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db_b.commit()
+            return hb_b.started_at, hb_b.last_heartbeat_at, hb_b.updated_at
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(_lock_holder)
+        fut_b = pool.submit(_lock_waiter)
+        _assert(
+            waiter_started.wait(timeout=_THREAD_TIMEOUT_SECONDS),
+            "Timed out waiting for heartbeat waiter thread.",
+        )
+        # Wait deterministically until PostgreSQL reports waiter blocked on the row lock.
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline:
+            with engine.connect() as obs:
+                blocked = int(
+                    obs.execute(
+                        text(
+                            "SELECT COUNT(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() "
+                            "AND pid <> pg_backend_pid() "
+                            "AND wait_event_type = 'Lock' "
+                            "AND query ILIKE '%worker_heartbeats%'"
+                        )
+                    ).scalar_one()
+                )
+                if blocked >= 1:
+                    break
+            time.sleep(0.02)
+        release_holder.set()
+        fut_a.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        waiter_started_at, waiter_hb_at, waiter_updated_at = fut_b.result(
+            timeout=_THREAD_TIMEOUT_SECONDS
+        )
+
+    _assert(
+        waiter_started_at == original_started_at,
+        f"Contended heartbeat upsert must preserve original started_at ({original_started_at}), got {waiter_started_at}.",
+    )
+    _assert(
+        waiter_hb_at >= holder_hb_at[0] and waiter_updated_at >= holder_hb_at[0],
+        f"Contended heartbeat regressed timestamp: waiter={waiter_hb_at}/{waiter_updated_at} < holder={holder_hb_at[0]}.",
+    )
+
+    # 4. Out-of-order older explicit timestamp cannot overwrite newer heartbeat row.
+    stale_writer_ts = waiter_hb_at - timedelta(seconds=30)
+    stale_clock_repo = JobQueueRepository(
+        policy=QueuePolicyConfig(
+            app_env="development",
+            enable_mock_jobs=True,
+            worker_stale_threshold_seconds=90,
+        ),
+        now_fn=lambda: stale_writer_ts,
+    )
+    with factory() as db:
+        out_of_order = stale_clock_repo.upsert_worker_heartbeat(
+            db,
+            UpsertWorkerHeartbeatCommand(
+                worker_id="ci-s15-worker-primary",
+                worker_name="worker-primary",
+                status=WorkerStatus.IDLE.value,
+                current_job_id=None,
+                concurrency_limit=1,
+                supported_job_types=("mock_noop",),
+            ),
+        )
+        db.commit()
+        _assert(
+            out_of_order.status == WorkerStatus.DRAINING.value
+            and out_of_order.last_heartbeat_at == waiter_hb_at
+            and out_of_order.started_at == original_started_at,
+            f"Stale out-of-order upsert must not regress fresher row: {out_of_order!r}.",
+        )
+
+        # Restore primary worker to busy for fleet aggregate check.
+        repo.upsert_worker_heartbeat(
+            db,
+            UpsertWorkerHeartbeatCommand(
+                worker_id="ci-s15-worker-primary",
+                worker_name="worker-primary",
+                status=WorkerStatus.BUSY.value,
+                current_job_id=enq.job.id,
+                concurrency_limit=1,
+                supported_job_types=("mock_noop",),
+                runtime_metadata={"arch": "amd64"},
+            ),
         )
 
         # Seed an offline worker and a stale worker (last_heartbeat_at 120s ago > 90s threshold).

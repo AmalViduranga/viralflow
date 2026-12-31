@@ -1776,3 +1776,90 @@ def test_evaluate_worker_liveness_and_fleet_stale_threshold_boundaries() -> None
             assert tight.offline_count == 1
     finally:
         engine.dispose()
+
+
+def test_nullable_jsonb_columns_enforce_none_as_null_across_all_models() -> None:
+    """Regression test for CI Run #32: every nullable JSONB column must set none_as_null=True.
+
+    Without ``none_as_null=True``, SQLAlchemy serializes Python ``None`` as the
+    JSONB scalar ``'null'::jsonb`` rather than SQL ``NULL``, violating PostgreSQL
+    CHECK constraints like ``result_payload IS NULL OR jsonb_typeof(...) = 'object'``.
+    """
+    import app.db.models  # noqa: F401
+    from app.db.base import Base
+
+    checked_nullable_jsonb: list[str] = []
+    for table_name, table in Base.metadata.tables.items():
+        for col in table.columns:
+            if col.nullable and isinstance(col.type, postgresql.JSONB):
+                checked_nullable_jsonb.append(f"{table_name}.{col.name}")
+                assert col.type.none_as_null is True, (
+                    f"Nullable JSONB column {table_name}.{col.name} must set none_as_null=True."
+                )
+
+    assert "jobs.result_payload" in checked_nullable_jsonb
+    assert "job_attempts.result_summary" in checked_nullable_jsonb
+
+
+def test_upsert_worker_heartbeat_out_of_order_timestamp_monotonicity_and_pg_sql() -> None:
+    """Regression test: older timestamps cannot regress last_heartbeat_at, updated_at, or started_at."""
+    engine, factory = _create_sqlite_queue_session_factory()
+    t0 = datetime(2026, 12, 31, 4, 0, 0, tzinfo=UTC)
+    t_newer = t0 + timedelta(seconds=45)
+    t_older = t0 + timedelta(seconds=15)
+    clock = [t0]
+    repo = JobQueueRepository(
+        policy=QueuePolicyConfig(app_env="development", enable_mock_jobs=True),
+        now_fn=lambda: clock[0],
+    )
+    try:
+        with factory() as db:
+            # Initial insert at t0.
+            hb0 = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-mono-1",
+                    worker_name="worker-mono",
+                    status=WorkerStatus.IDLE.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db.commit()
+            assert hb0.started_at == t0 and hb0.last_heartbeat_at == t0
+
+            # Newer heartbeat arrives at t_newer.
+            clock[0] = t_newer
+            hb_new = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-mono-1",
+                    worker_name="worker-mono",
+                    status=WorkerStatus.DRAINING.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db.commit()
+            assert hb_new.started_at == t0
+            assert hb_new.last_heartbeat_at == t_newer
+            assert hb_new.updated_at == t_newer
+            assert hb_new.status == WorkerStatus.DRAINING.value
+
+            # Delayed stale writer arrives with older timestamp t_older < t_newer.
+            clock[0] = t_older
+            hb_stale = repo.upsert_worker_heartbeat(
+                db,
+                UpsertWorkerHeartbeatCommand(
+                    worker_id="w-mono-1",
+                    worker_name="worker-mono",
+                    status=WorkerStatus.IDLE.value,
+                    supported_job_types=("mock_noop",),
+                ),
+            )
+            db.commit()
+            # Existing fresher row must remain untouched.
+            assert hb_stale.started_at == t0
+            assert hb_stale.last_heartbeat_at == t_newer
+            assert hb_stale.updated_at == t_newer
+            assert hb_stale.status == WorkerStatus.DRAINING.value
+    finally:
+        engine.dispose()

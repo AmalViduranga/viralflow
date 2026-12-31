@@ -141,7 +141,7 @@ class Job(Base):
         server_default=text("'{}'::jsonb"),
     )
     result_payload: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB,
+        JSONB(none_as_null=True),
         nullable=True,
     )
     progress_percent: Mapped[int] = mapped_column(
