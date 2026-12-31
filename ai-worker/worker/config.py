@@ -47,6 +47,14 @@ class WorkerLogLevel(StrEnum):
     CRITICAL = "CRITICAL"
 
 
+class WorkerRunMode(StrEnum):
+    """Supported worker execution lifecycle modes."""
+
+    IDLE_EXIT = "idle_exit"
+    ONCE = "once"
+    DAEMON = "daemon"
+
+
 class WorkerSettings(BaseSettings):
     """Validated AI worker settings loaded from environment variables and optional dotenv."""
 
@@ -77,8 +85,11 @@ class WorkerSettings(BaseSettings):
     worker_poll_max_seconds: int = Field(default=30, ge=1, le=600)
     worker_lease_seconds: int = Field(default=90, ge=15, le=900)
     worker_heartbeat_interval_seconds: int = Field(default=25, ge=5, le=300)
+    worker_lease_safety_margin_seconds: int = Field(default=10, ge=2, le=120)
+    worker_recovery_interval_seconds: int = Field(default=60, ge=5, le=3600)
     worker_shutdown_grace_seconds: int = Field(default=30, ge=5, le=300)
     worker_idle_exit_seconds: int = Field(default=120, ge=0, le=86400)
+    worker_run_mode: WorkerRunMode | None = Field(default=None)
 
     worker_temp_dir: Path = Field(default=DEFAULT_WORKER_TEMP_DIR)
     worker_min_free_disk_mib: int = Field(default=512, ge=64, le=102_400)
@@ -97,6 +108,16 @@ class WorkerSettings(BaseSettings):
     def _normalize_log_level(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().upper()
+        return value
+
+    @field_validator("worker_run_mode", mode="before")
+    @classmethod
+    def _normalize_worker_run_mode(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
         return value
 
     @field_validator("database_url", mode="before")
@@ -165,7 +186,35 @@ class WorkerSettings(BaseSettings):
                 "WORKER_HEARTBEAT_INTERVAL_SECONDS must be strictly less than half of "
                 "WORKER_LEASE_SECONDS to allow timely renewal before lease expiry."
             )
+        if self.worker_lease_safety_margin_seconds * 2 >= self.worker_lease_seconds:
+            raise ValueError(
+                "WORKER_LEASE_SAFETY_MARGIN_SECONDS must be strictly less than half of "
+                "WORKER_LEASE_SECONDS."
+            )
         return self
+
+    def resolve_run_mode(
+        self,
+        *,
+        once: bool = False,
+        idle_exit_seconds: int | None = None,
+        daemon: bool = False,
+    ) -> tuple[WorkerRunMode, int]:
+        """Resolve effective ``(run_mode, idle_exit_seconds)`` from CLI flags and profile."""
+        if once:
+            return WorkerRunMode.ONCE, 0
+        if daemon:
+            return WorkerRunMode.DAEMON, 0
+        if idle_exit_seconds is not None:
+            return WorkerRunMode.IDLE_EXIT, idle_exit_seconds
+        if self.worker_run_mode is not None:
+            if self.worker_run_mode is WorkerRunMode.IDLE_EXIT:
+                return WorkerRunMode.IDLE_EXIT, self.worker_idle_exit_seconds
+            return self.worker_run_mode, 0
+        if self.is_production:
+            return WorkerRunMode.DAEMON, 0
+        # Neon-safe development/testing default: bounded idle exit (120s default).
+        return WorkerRunMode.IDLE_EXIT, self.worker_idle_exit_seconds
 
     @property
     def is_production(self) -> bool:

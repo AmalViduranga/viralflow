@@ -38,6 +38,20 @@ class WorkerDatabaseNotConfiguredError(WorkerError):
     retryable = False
 
 
+class WorkerDatabaseClosedError(WorkerError):
+    """Raised when a database operation is attempted after permanent worker DB shutdown."""
+
+    error_code = "worker_database_closed"
+    retryable = False
+
+
+class HandlerTimeoutError(WorkerError):
+    """Raised when a job handler exceeds its authoritative execution deadline."""
+
+    error_code = "handler_timeout"
+    retryable = True
+
+
 class UnsupportedJobTypeError(WorkerError):
     """Raised when a job_type is absent from the worker's allowlisted handler registry."""
 

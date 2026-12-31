@@ -16,7 +16,11 @@ from worker.exceptions import (
     WorkerWorkspaceError,
     WorkspacePathViolationError,
 )
-from worker.workspace import WORKSPACE_MARKER_FILENAME, AttemptWorkspaceManager
+from worker.workspace import (
+    WORKSPACE_MARKER_FILENAME,
+    AttemptWorkspaceManager,
+    _is_link_or_junction,
+)
 
 
 def _ample_disk(_path: Path) -> shutil._ntuple_diskusage:
@@ -140,6 +144,25 @@ def test_workspace_blocks_symlink_and_windows_junction_escape(tmp_path: Path) ->
         subprocess.run(["cmd", "/c", "rmdir", str(link_path)], check=False)
     else:
         link_path.unlink()
+
+
+def test_is_link_or_junction_handles_normal_paths_and_oserror_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal directories return False; OSError on symlink/junction probes fails closed (True)."""
+    normal_dir = tmp_path / "normal-dir"
+    normal_dir.mkdir()
+    assert _is_link_or_junction(normal_dir) is False
+
+    def _raise_oserror(_self: Path) -> bool:
+        raise OSError("simulated permission error")
+
+    monkeypatch.setattr(Path, "is_junction", _raise_oserror)
+    assert _is_link_or_junction(normal_dir) is True
+
+    monkeypatch.setattr(Path, "is_symlink", _raise_oserror)
+    assert _is_link_or_junction(normal_dir) is True
 
 
 def test_workspace_insufficient_disk_space_and_safe_orphan_cleanup(

@@ -18,12 +18,16 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 import threading
+from typing import Any
 
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from worker.config import WorkerSettings
-from worker.exceptions import WorkerDatabaseNotConfiguredError
+from worker.exceptions import (
+    WorkerDatabaseClosedError,
+    WorkerDatabaseNotConfiguredError,
+)
 
 # Authoritative least-privilege worker DB permission matrix (ADR-0004 / Issue #46).
 LEAST_PRIVILEGE_PERMISSION_MATRIX: dict[str, tuple[str, ...]] = {
@@ -54,6 +58,7 @@ class WorkerDatabaseManager:
         self._lock = threading.Lock()
         self._engine: Engine | None = None
         self._session_factory: sessionmaker[Session] | None = None
+        self._closed = False
 
     @property
     def is_configured(self) -> bool:
@@ -65,13 +70,26 @@ class WorkerDatabaseManager:
         """Return True iff an underlying SQLAlchemy engine has been created."""
         return self._engine is not None
 
+    @property
+    def is_closed(self) -> bool:
+        """Return True once permanent shutdown disposal has completed."""
+        return self._closed
+
     def get_engine(self) -> Engine:
         """Lazily construct and return the worker's bounded SQLAlchemy engine."""
+        if self._closed:
+            raise WorkerDatabaseClosedError(
+                "Worker database manager has been permanently closed."
+            )
         if not self.is_configured:
             raise WorkerDatabaseNotConfiguredError("DATABASE_URL is not configured.")
 
         if self._engine is None:
             with self._lock:
+                if self._closed:
+                    raise WorkerDatabaseClosedError(
+                        "Worker database manager has been permanently closed."
+                    )
                 if self._engine is None:
                     db_url = self._settings.get_database_url()
                     if db_url is None:
@@ -106,14 +124,36 @@ class WorkerDatabaseManager:
         return self._session_factory
 
     @contextmanager
-    def session_scope(self) -> Generator[Session]:
+    def session_scope(
+        self,
+        *,
+        statement_timeout_seconds: int | None = None,
+    ) -> Generator[Any]:
         """Yield a short-lived ``Session`` with explicit rollback on error and guaranteed close.
 
         Callers own ``session.commit()`` explicitly; never hold this context open
-        during job handler execution.
+        during job handler execution. On PostgreSQL, applies a bounded
+        transaction-local ``statement_timeout`` so blocked heartbeat or queue
+        calls cannot hang local abort supervision indefinitely.
         """
+        if self._closed:
+            raise WorkerDatabaseClosedError(
+                "Worker database manager has been permanently closed."
+            )
         session = self.get_session_factory()()
         try:
+            bind = session.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                timeout_s = (
+                    statement_timeout_seconds
+                    if statement_timeout_seconds is not None
+                    else self._settings.worker_db_statement_timeout
+                )
+                timeout_ms = str(max(1, timeout_s) * 1000)
+                session.execute(
+                    text("SELECT set_config('statement_timeout', :timeout_ms, true)"),
+                    {"timeout_ms": timeout_ms},
+                )
             yield session
         except Exception:
             session.rollback()
@@ -140,3 +180,13 @@ class WorkerDatabaseManager:
                 self._engine.dispose()
                 self._engine = None
             self._session_factory = None
+
+    def close(self) -> None:
+        """Permanently close and dispose the manager so zero DB calls occur afterward."""
+        with self._lock:
+            self._closed = True
+            engine = self._engine
+            self._engine = None
+            self._session_factory = None
+        if engine is not None:
+            engine.dispose()

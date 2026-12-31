@@ -37,15 +37,10 @@ DiskUsageFn = Callable[[Path], shutil._ntuple_diskusage]
 
 def _is_link_or_junction(path: Path) -> bool:
     """Return True if ``path`` is a POSIX/Windows symlink or NTFS directory junction."""
-    if path.is_symlink():
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
         return True
-    is_junction_fn = getattr(path, "is_junction", None)
-    if callable(is_junction_fn):
-        try:
-            return bool(is_junction_fn())
-        except OSError:
-            return True
-    return False
 
 
 def _validate_job_id(job_id: uuid.UUID | str) -> str:
@@ -231,13 +226,12 @@ class AttemptWorkspaceManager:
             return False
         return True
 
-    @contextmanager
-    def attempt_workspace(
+    def acquire_attempt_workspace(
         self,
         job_id: uuid.UUID | str,
         attempt_number: int,
-    ) -> Generator[Path]:
-        """Allocate an isolated per-attempt directory and deterministically clean it up."""
+    ) -> tuple[Path, Path]:
+        """Acquire and create an isolated attempt workspace, returning ``(job_dir, attempt_dir)``."""
         self.ensure_free_disk_space()
         job_dir, attempt_dir = self._resolve_attempt_path(
             job_id=job_id,
@@ -251,7 +245,6 @@ class AttemptWorkspaceManager:
                 )
             self._active_workspaces.add(attempt_dir)
 
-        created = False
         try:
             if _is_link_or_junction(job_dir) or _is_link_or_junction(attempt_dir):
                 raise WorkspacePathViolationError(
@@ -261,15 +254,29 @@ class AttemptWorkspaceManager:
             attempt_dir.mkdir(parents=False, exist_ok=False)
             marker = attempt_dir / WORKSPACE_MARKER_FILENAME
             marker.write_text("viralflow-worker-attempt\n", encoding="utf-8")
-            created = True
-            yield attempt_dir
+            return job_dir, attempt_dir
         except FileExistsError:
+            with self._lock:
+                self._active_workspaces.discard(attempt_dir)
             raise WorkerWorkspaceError(
                 "Attempt workspace directory already exists on disk."
             ) from None
-        finally:
-            try:
-                if created and attempt_dir.exists():
+        except Exception:
+            with self._lock:
+                self._active_workspaces.discard(attempt_dir)
+            raise
+
+    def release_attempt_workspace(
+        self,
+        job_dir: Path,
+        attempt_dir: Path,
+        *,
+        cleanup: bool = True,
+    ) -> None:
+        """Release active workspace tracking and optionally delete the attempt directory."""
+        try:
+            if cleanup:
+                if attempt_dir.exists():
                     self._safe_remove_dir(attempt_dir, expected_root=self._base_dir)
                 # Remove parent <job_id> dir only if now completely empty.
                 if (
@@ -285,9 +292,22 @@ class AttemptWorkspaceManager:
                             job_dir.rmdir()
                         except OSError:
                             pass
-            finally:
-                with self._lock:
-                    self._active_workspaces.discard(attempt_dir)
+        finally:
+            with self._lock:
+                self._active_workspaces.discard(attempt_dir)
+
+    @contextmanager
+    def attempt_workspace(
+        self,
+        job_id: uuid.UUID | str,
+        attempt_number: int,
+    ) -> Generator[Path]:
+        """Allocate an isolated per-attempt directory and deterministically clean it up."""
+        job_dir, attempt_dir = self.acquire_attempt_workspace(job_id, attempt_number)
+        try:
+            yield attempt_dir
+        finally:
+            self.release_attempt_workspace(job_dir, attempt_dir, cleanup=True)
 
     def cleanup_orphaned_workspaces(self) -> int:
         """Safely remove confirmed inactive worker-owned attempt directories on startup.

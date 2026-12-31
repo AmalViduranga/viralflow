@@ -2,7 +2,7 @@
 
 Standalone asynchronous background worker service for ViralFlow (`v0.1.0`).
 
-> **Status:** `VF-041` runtime foundation implemented and offline-verified (`worker/` package, standalone `WorkerSettings`, lazy `WorkerDatabaseManager`, structured UTC console logging, allowlisted `JobHandlerRegistry`, `ExecutionContext`, sandboxed `AttemptWorkspaceManager`, and `--check-config` CLI). Continuous polling loop, heartbeat background thread, graceful signal draining, and automatic recovery sweeps are planned for **`VF-042`** (`#47`); controlled non-production mock pipeline handlers are planned for **`VF-045`** (`#50`); full worker CI expansion is planned for **`VF-046`** (`#51`); real AI/TTS/FFmpeg/OAuth publishing handlers belong to Milestones 06–14.
+> **Status:** `VF-041` runtime foundation and `VF-042` execution engine (`JobExecutor`, `WorkerRunner`, adaptive polling, heartbeat & lease-renewal supervision, cooperative cancellation, hard execution timeout with `spawn` subprocess isolation, lease-margin self-abort, periodic bounded recovery/expiry sweeps, `SIGINT`/`SIGTERM` graceful shutdown, and `--once`/`--idle-exit-seconds`/`--daemon` CLI) implemented and verified locally (offline + disposable PostgreSQL 17). Controlled non-production mock pipeline handlers are planned for **`VF-045`** (`#50`); full worker CI expansion is planned for **`VF-046`** (`#51`); real AI/TTS/FFmpeg/OAuth publishing handlers belong to Milestones 06–14.
 
 ---
 
@@ -29,17 +29,24 @@ ai-worker/
 │   ├── __main__.py              # CLI entrypoint: python -m worker [--help | --check-config | ...]
 │   ├── config.py                # Standalone WorkerSettings (Pydantic v2, TLS & prod mock guards)
 │   ├── context.py               # Safe handler ExecutionContext (cancel_event, progress, temp_dir)
-│   ├── database.py              # Lazy WorkerDatabaseManager (pool_size=2, max_overflow=0)
-│   ├── exceptions.py            # Typed worker, registry, validation, and workspace exceptions
+│   ├── database.py              # Lazy WorkerDatabaseManager (pool_size=2, max_overflow=0, permanent close)
+│   ├── exceptions.py            # Typed worker, registry, timeout, DB-close, and workspace exceptions
+│   ├── executor.py              # Single-job JobExecutor (claim->commit->release, HB thread, hard deadline)
 │   ├── logging.py               # Structured UTC JSON stdout logging with secret redaction
 │   ├── registry.py              # Closed allowlist JobHandler protocol & JobHandlerRegistry
+│   ├── runner.py                # WorkerRunner (adaptive backoff, bounded sweeps, SIGINT/SIGTERM draining)
+│   ├── subprocess_entry.py      # Zero-DB spawn subprocess entrypoint for enforceable timeout termination
 │   └── workspace.py             # Sandboxed AttemptWorkspaceManager (traversal/symlink/disk guards)
 └── tests/
+    ├── __init__.py              # Test package marker for spawn subprocess unpickling
+    ├── fake_handlers.py         # Picklable test-only handlers & multi-threaded SQLite test harness
     ├── test_worker_config.py    # Settings defaults, precedence, TLS, prod mock lockout
     ├── test_worker_database.py  # Lazy init, pool budget, rollback/close, permission matrix
+    ├── test_worker_executor.py  # Lease fencing, heartbeats, cancellation, self-abort, subprocess kill
     ├── test_worker_imports.py   # Clean import isolation & CLI behavior tests
     ├── test_worker_logging.py   # Structured JSON output, idempotency, secret redaction
     ├── test_worker_registry.py  # Allowlist, strict schemas, size caps, error classes, prod mock block
+    ├── test_worker_runner.py    # Adaptive backoff, --once, idle-exit, recovery sweeps, graceful shutdown
     └── test_worker_workspace.py # Path traversal, symlink/junction blocks, disk guard, orphan cleanup
 ```
 
@@ -91,12 +98,15 @@ Copy `ai-worker/.env.example` to `ai-worker/.env` for local overrides (never com
 | `WORKER_DB_POOL_TIMEOUT` | `10` | `1..120` s | Max wait time for a pooled DB connection |
 | `WORKER_DB_CONNECT_TIMEOUT` | `10` | `1..60` s | Libpq TCP connect timeout |
 | `WORKER_DB_STATEMENT_TIMEOUT` | `15` | `1..60` s | Transaction-local statement timeout for DB probes |
-| `WORKER_POLL_MIN_SECONDS` | `2` | `1..300` s (`<= WORKER_POLL_MAX_SECONDS`) | Minimum adaptive poll backoff (`VF-042`) |
-| `WORKER_POLL_MAX_SECONDS` | `30` | `1..600` s | Maximum adaptive poll backoff (`VF-042`) |
+| `WORKER_POLL_MIN_SECONDS` | `2` | `1..300` s (`<= WORKER_POLL_MAX_SECONDS`) | Minimum adaptive poll backoff |
+| `WORKER_POLL_MAX_SECONDS` | `30` | `1..600` s | Maximum adaptive poll backoff |
 | `WORKER_LEASE_SECONDS` | `90` | `15..900` s | Per-claim lease duration |
-| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `25` | `5..300` s (strictly `< WORKER_LEASE_SECONDS / 2`) | Lease renewal cadence (`VF-042`) |
-| `WORKER_SHUTDOWN_GRACE_SECONDS` | `30` | `5..300` s | Graceful drain window on `SIGINT`/`SIGTERM` (`VF-042`) |
-| `WORKER_IDLE_EXIT_SECONDS` | `120` | `0..86400` s | Neon-safe dev auto-exit after idle queue (`VF-042`) |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `25` | `5..300` s (strictly `< WORKER_LEASE_SECONDS / 2`) | Lease renewal cadence |
+| `WORKER_LEASE_SAFETY_MARGIN_SECONDS` | `10` | `2..120` s (strictly `< WORKER_LEASE_SECONDS / 2`) | Local monotonic self-abort threshold on DB disconnect |
+| `WORKER_RECOVERY_INTERVAL_SECONDS` | `60` | `5..3600` s | Bounded stale-lease & overdue-job sweep cadence |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `30` | `5..300` s | Graceful drain window on `SIGINT`/`SIGTERM` |
+| `WORKER_RUN_MODE` | *(unset)* | `idle_exit \| once \| daemon` | Optional run-mode override (`idle_exit` in dev, `daemon` in prod) |
+| `WORKER_IDLE_EXIT_SECONDS` | `120` | `0..86400` s | Neon-safe dev auto-exit after idle queue |
 | `WORKER_TEMP_DIR` | `<temp>/viralflow-worker` | Valid path, no control chars or symlinks | Root directory for per-attempt workspaces |
 | `WORKER_MIN_FREE_DISK_MIB` | `512` | `64..102400` MiB | Preflight free disk space threshold |
 | `ENABLE_MOCK_HANDLERS` | `false` | **Hard-rejected (`true`) when `APP_ENV=production`** | Gates non-production mock handlers (`VF-045`) |
@@ -158,16 +168,31 @@ python -W error -m pytest -v
 
 ---
 
+## Execution Engine, Thread/Process Ownership & CLI (`VF-042`)
+
+- **`WorkerRunner` Lifecycle (`worker/runner.py`):** Generates a process-unique `worker_id`, cleans confirmed orphaned temp workspaces on startup, registers `idle` liveness in `worker_heartbeats`, skips claiming safely when no handlers are registered (`worker.empty_registry`), polls with bounded adaptive backoff (`2s -> 5s -> 10s -> 30s`, resetting immediately after claiming work), handles transient DB errors with bounded reconnect backoff, runs non-overlapping maintenance sweeps (`recover_stale_leases(limit=20)` + `expire_overdue_jobs(limit=50)` every ~60s; never runs automatic retention), and writes a final `offline` heartbeat before permanently closing `WorkerDatabaseManager` (`db_manager.close()`).
+- **`JobExecutor` Lifecycle (`worker/executor.py`):** Claims a job + marks `busy` in one short committed transaction and releases the SQLAlchemy `Session` before handler validation, disk preflight, workspace allocation, or execution. Never shares a `Session` across threads and never holds an open transaction during handler execution.
+- **Heartbeat, Lease-Margin Self-Abort & Hard Deadline:** A dedicated daemon heartbeat thread opens independent short-lived sessions (with bounded `statement_timeout`) to renew the 5-point fenced lease and flush coalesced progress updates. Confirmed lease expiry is anchored monotonically via DB timestamp deltas (immune to host clock skew); if DB disconnects push remaining safe lease margin to `<= WORKER_LEASE_SAFETY_MARGIN_SECONDS` (`10s`) or `JobLeaseLostError` occurs, execution aborts immediately without writing completion/failure. An independent supervisor enforces `execution_deadline_at` even when heartbeats remain healthy.
+- **Process Isolation & Workspace Safety (`worker/subprocess_entry.py`):** Picklable handlers run in isolated `multiprocessing.get_context("spawn")` child processes (Windows + Linux ARM64 compatible) receiving zero DB engines, sessions, credentials, or lease tokens, enabling genuine OS `terminate()` → `kill()` → `join()` termination on timeout before cleaning up the attempt workspace. For unpicklable in-process handlers that ignore cancellation past deadline, the executor preserves the active workspace and exits with code `4` (`EXIT_HUNG_HANDLER`) for clean supervisor restart.
+- **Graceful Shutdown (`SIGINT` Windows/Linux, `SIGTERM` Linux):** Stops claiming immediately, marks `draining`, waits up to `WORKER_SHUTDOWN_GRACE_SECONDS` (`30s`) while maintaining safe lease supervision, stops active execution on grace expiration while preserving recoverability, attempts one bounded `offline` heartbeat, and permanently disposes the engine.
+- **Deterministic CLI Exit Codes:**
+  - `0` (`EXIT_OK`): Clean completion (`--check-config`, `--once`, `--idle-exit-seconds`, or graceful signal shutdown)
+  - `1` (`EXIT_ERROR`): Unexpected fatal runtime error
+  - `2` (`EXIT_CONFIG_ERROR`): Invalid CLI arguments, invalid configuration, or missing `DATABASE_URL`
+  - `4` (`EXIT_HUNG_HANDLER`): Uncooperative in-process handler containment exit
+
+---
+
 ## Development vs Production Profiles
 
-- **Development (`APP_ENV=development`):** Designed for Neon Free's fixed 5-minute auto-suspend via `--once` and `--idle-exit-seconds 120` (CLI flags prepared in `VF-041`; loop implemented in `VF-042`). `--check-config` never opens a database connection and never wakes Neon.
-- **Production (`APP_ENV=production`):** Hard-blocks `ENABLE_MOCK_HANDLERS=true`, refuses `mock_*` registration/claiming/execution (including previously queued `mock_*` rows), enforces TLS (`sslmode=require|verify-ca|verify-full`) on remote PostgreSQL hosts, and supports `--daemon` mode in `VF-042`.
+- **Development (`APP_ENV=development`):** Defaults to `--idle-exit-seconds 120` (or explicit `--once` to process at most one eligible job). Internal idle heartbeats and periodic recovery sweeps **never** reset the idle-exit timer; on exit, the worker marks `offline` and permanently disposes its SQLAlchemy engine so Neon Free compute reaches its fixed 5-minute auto-suspend. `--check-config` never opens a database connection.
+- **Production (`APP_ENV=production`):** Defaults to `--daemon` (`WORKER_RUN_MODE=daemon`), hard-blocks `ENABLE_MOCK_HANDLERS=true`, refuses `mock_*` registration/claiming/execution (including previously queued `mock_*` rows via defense-in-depth in both registry and `JobExecutor`), and enforces TLS (`sslmode=require|verify-ca|verify-full`) on remote PostgreSQL hosts.
 
 ---
 
 ## Deferred to Later Tasks & Milestones
 
-- **`VF-042` (`#47`):** `JobExecutor`, `WorkerRunner`, continuous adaptive polling loop, heartbeat background thread, graceful `SIGINT`/`SIGTERM` draining, and periodic stale-lease recovery sweeps.
-- **`VF-045` (`#50`):** Controlled non-production mock pipeline handlers (`mock_noop`, `mock_pipeline_simulation`).
-- **`VF-046` (`#51`):** Full worker GitHub Actions CI integration and ARM64 profiling.
+- **`VF-043` / `VF-044` (`#48`, `#49`):** Backend Jobs/Workers REST APIs and frontend Job Queue & Worker monitoring UI.
+- **`VF-045` (`#50`):** Controlled non-production mock pipeline handlers (`mock_noop`, `mock_pipeline_simulation`); until then, the default CLI registry is intentionally empty and never claims unsupported jobs.
+- **`VF-046` (`#51`):** Full worker GitHub Actions CI integration and ARM64 RSS profiling.
 - **Milestones 06–15:** Real AI/LLM/TTS/image adapters, FFmpeg video rendering, Google/YouTube & Meta/Facebook OAuth publishing, Dockerfiles, and AWS EC2/Caddy deployment.

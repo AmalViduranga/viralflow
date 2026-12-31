@@ -73,6 +73,9 @@ def test_clean_subprocess_import_has_zero_fastapi_auth_or_backend_settings() -> 
         "import worker.context\n"
         "import worker.registry\n"
         "import worker.workspace\n"
+        "import worker.subprocess_entry\n"
+        "import worker.executor\n"
+        "import worker.runner\n"
         "import worker.__main__\n"
         "import app.db.base\n"
         "import app.db.url\n"
@@ -133,8 +136,8 @@ def test_cli_help_and_check_config_succeed_without_database_connection() -> None
     assert "SyntheticSecret99" not in check_proc.stdout + check_proc.stderr
 
 
-def test_cli_invalid_config_exits_nonzero_with_redacted_diagnostics_and_deferred_run_exits_3() -> None:
-    """Invalid settings exit 2 without leaking secrets; deferred --once exits 3 cleanly."""
+def test_cli_invalid_config_and_unconfigured_once_exit_2_without_secret_leaks() -> None:
+    """Invalid settings and missing DATABASE_URL for --once exit 2 cleanly without secrets."""
     bad_proc = subprocess.run(
         [sys.executable, "-m", "worker", "--check-config"],
         cwd=WORKER_DIR,
@@ -164,5 +167,5 @@ def test_cli_invalid_config_exits_nonzero_with_redacted_diagnostics_and_deferred
         check=False,
         timeout=30,
     )
-    assert once_proc.returncode == 3
-    assert "VF-042" in once_proc.stderr
+    assert once_proc.returncode == 2
+    assert "DATABASE_URL" in once_proc.stderr

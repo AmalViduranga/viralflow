@@ -43,6 +43,7 @@ ALLOWED_STRUCTURED_FIELDS: tuple[str, ...] = (
     "worker_name",
     "job_id",
     "attempt_id",
+    "channel_id",
     "job_type",
     "duration_ms",
     "error_code",
@@ -185,6 +186,7 @@ def log_worker_event(
     worker_name: str | None = None,
     job_id: str | None = None,
     attempt_id: str | None = None,
+    channel_id: str | None = None,
     job_type: str | None = None,
     duration_ms: int | None = None,
     error_code: str | None = None,
@@ -198,6 +200,8 @@ def log_worker_event(
         record_extra["job_id"] = job_id
     if attempt_id is not None:
         record_extra["attempt_id"] = attempt_id
+    if channel_id is not None:
+        record_extra["channel_id"] = channel_id
     if job_type is not None:
         record_extra["job_type"] = job_type
     if duration_ms is not None:

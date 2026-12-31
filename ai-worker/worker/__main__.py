@@ -1,13 +1,18 @@
-"""Command-line entrypoint for the standalone ViralFlow AI Worker (VF-041).
+"""Command-line entrypoint for the standalone ViralFlow AI Worker (VF-041 / VF-042).
 
-Supported in VF-041:
+Supported execution modes:
 - ``python -m worker --help``
+- ``python -m worker --version``
 - ``python -m worker --check-config`` (validates settings cleanly without opening a DB connection)
+- ``python -m worker --once`` (Neon-safe: process at most one eligible job and exit cleanly)
+- ``python -m worker --idle-exit-seconds N`` (Neon-safe default in dev: exit after N seconds idle)
+- ``python -m worker --daemon`` (continuous adaptive polling for production)
 
-Prepared interface (runtime execution loop deferred to VF-042):
-- ``--once``
-- ``--idle-exit-seconds N`` (default 120s for Neon-safe development profile)
-- ``--daemon``
+Deterministic exit codes:
+- ``0``: Clean completion (``--check-config``, ``--once``, ``--idle-exit-seconds``, or graceful signal shutdown)
+- ``1``: Unexpected fatal runtime error
+- ``2``: Invalid CLI flags, invalid configuration, or missing ``DATABASE_URL``
+- ``4``: Non-cooperative hung in-process handler containment exit (triggers supervisor restart)
 """
 
 from __future__ import annotations
@@ -23,6 +28,8 @@ from worker import __version__
 from worker.config import WorkerSettings
 from worker.database import WorkerDatabaseManager
 from worker.logging import configure_worker_logging, log_worker_event, redact_log_text
+from worker.registry import JobHandlerRegistry
+from worker.runner import EXIT_CONFIG_ERROR, EXIT_ERROR, EXIT_OK, WorkerRunner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,19 +56,19 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--once",
         action="store_true",
-        help="(VF-042) Process at most one eligible job and exit cleanly (Neon-safe dev mode).",
+        help="Process at most one eligible job and exit cleanly (Neon-safe dev mode).",
     )
     mode_group.add_argument(
         "--idle-exit-seconds",
         type=int,
         default=None,
         metavar="SECONDS",
-        help="(VF-042) Exit cleanly after SECONDS with an empty queue (default 120s in dev).",
+        help="Exit cleanly after SECONDS with an empty queue (default 120s in dev).",
     )
     mode_group.add_argument(
         "--daemon",
         action="store_true",
-        help="(VF-042) Run continuously with adaptive polling backoff (production profile).",
+        help="Run continuously with adaptive polling backoff (production profile).",
     )
     return parser
 
@@ -76,6 +83,14 @@ def _format_sanitized_validation_error(exc: ValidationError) -> str:
     return "; ".join(parts) if parts else "Worker configuration validation failed."
 
 
+def build_default_registry(settings: WorkerSettings) -> JobHandlerRegistry:
+    """Construct the worker's allowlisted handler registry (concrete handlers added in VF-045+)."""
+    return JobHandlerRegistry(
+        app_env=settings.app_env,
+        enable_mock_handlers=settings.mock_handlers_allowed,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ViralFlow AI Worker CLI."""
     parser = build_parser()
@@ -86,7 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ERROR: --idle-exit-seconds must be between 0 and 86400.",
             file=sys.stderr,
         )
-        return 2
+        return EXIT_CONFIG_ERROR
 
     try:
         settings = WorkerSettings()
@@ -95,15 +110,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"ERROR: Invalid worker configuration: {_format_sanitized_validation_error(exc)}",
             file=sys.stderr,
         )
-        return 2
+        return EXIT_CONFIG_ERROR
     except Exception as exc:
         print(
             f"ERROR: Failed to load worker configuration ({type(exc).__name__}).",
             file=sys.stderr,
         )
-        return 2
+        return EXIT_CONFIG_ERROR
 
     logger = configure_worker_logging(settings.log_level.value)
+    resolved_mode, resolved_idle_exit = settings.resolve_run_mode(
+        once=bool(args.once),
+        idle_exit_seconds=args.idle_exit_seconds,
+        daemon=bool(args.daemon),
+    )
 
     if args.check_config:
         # Construct lazy manager solely to verify zero eager DB connection occurs.
@@ -121,34 +141,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "max_concurrency": settings.worker_max_concurrency,
                 "db_pool_size": settings.worker_db_pool_size,
                 "db_max_overflow": settings.worker_db_max_overflow,
-                "idle_exit_seconds": (
-                    args.idle_exit_seconds
-                    if args.idle_exit_seconds is not None
-                    else settings.worker_idle_exit_seconds
-                ),
+                "run_mode": resolved_mode.value,
+                "idle_exit_seconds": resolved_idle_exit,
+                "recovery_interval_seconds": settings.worker_recovery_interval_seconds,
                 "mock_handlers_allowed": settings.mock_handlers_allowed,
             },
         )
-        return 0
+        return EXIT_OK
 
-    # Execution loop, polling backoff, and heartbeat threads are implemented in VF-042.
-    log_worker_event(
-        logger,
-        logging.WARNING,
-        "worker.runtime_not_implemented",
-        (
-            "Worker polling loop and job execution runner are deferred to VF-042. "
-            "Use 'python -m worker --check-config' to validate configuration."
-        ),
-        worker_name=settings.worker_name,
-    )
-    print(
-        "Worker execution loop (--once / --idle-exit-seconds / --daemon) is not "
-        "implemented yet (planned for VF-042). Run 'python -m worker --check-config' "
-        "to validate worker configuration.",
-        file=sys.stderr,
-    )
-    return 3
+    if settings.database_url is None:
+        print(
+            "ERROR: DATABASE_URL must be configured to run the worker execution loop.",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG_ERROR
+
+    try:
+        registry = build_default_registry(settings)
+        runner = WorkerRunner(
+            settings=settings,
+            registry=registry,
+            run_mode=resolved_mode,
+            idle_exit_seconds=resolved_idle_exit,
+            logger=logger,
+        )
+        return runner.run()
+    except Exception as exc:
+        log_worker_event(
+            logger,
+            logging.ERROR,
+            "worker.fatal_runtime_error",
+            f"Worker terminated with unexpected error ({type(exc).__name__}).",
+            worker_name=settings.worker_name,
+        )
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":
