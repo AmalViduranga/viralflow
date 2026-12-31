@@ -390,6 +390,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         }),
       ),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -427,6 +428,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
       listJobs: listJobsMock,
       getJobsSummary: summaryMock,
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -529,6 +531,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
       listJobs: vi.fn(),
       getJobsSummary: vi.fn(),
       getJobDetail: vi.fn(async () => detailResp),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: retryMock,
     };
@@ -567,6 +570,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         ),
       getJobsSummary: vi.fn(async () => makeSummary()),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -615,6 +619,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         }),
       ),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -674,6 +679,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         makeSummary({ counts_by_status: makeCounts({ queued: 25 }) }),
       ),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: cancelMock,
       retryJob: vi.fn(),
     };
@@ -727,6 +733,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         .mockRejectedValue(
           new ApiError({ status: 404, code: "job_not_found", message: "Job not found." }),
         ),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -791,6 +798,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         }),
       ),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -916,6 +924,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
         });
       }),
       getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
       retryJob: vi.fn(),
     };
@@ -941,5 +950,143 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
     mode = "error";
     await user.click(screen.getByRole("button", { name: "Refresh jobs and worker status" }));
     expect(await screen.findByText("Last known")).toBeInTheDocument();
+  });
+
+  it("gates the Run Mock Job button strictly on fresh backend mock_jobs_enabled capability", async () => {
+    const user = userEvent.setup();
+    let mockFlag = false;
+    let shouldError = false;
+
+    const jobsApi: JobsApiClient = {
+      listJobs: vi.fn(async () => ({
+        items: [],
+        pagination: { total: 0, limit: 20, offset: 0 },
+        counts_by_status: makeCounts(),
+      })),
+      getJobsSummary: vi.fn(async () => {
+        if (shouldError) {
+          throw new ApiError({
+            status: 503,
+            code: "service_unavailable",
+            message: "Temporarily unavailable.",
+          });
+        }
+        return makeSummary({ mock_jobs_enabled: mockFlag });
+      }),
+      getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+
+    renderInProviders(<JobsDashboardPage jobsApi={jobsApi} pollIntervalMs={600_000} />);
+
+    // Disabled by backend -> hidden completely
+    expect(await screen.findByText("No Workers Registered")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /run mock job/i })).not.toBeInTheDocument();
+
+    // Enabled by backend -> visible with Dev Only badge
+    mockFlag = true;
+    await user.click(screen.getByRole("button", { name: "Refresh jobs and worker status" }));
+    const runMockBtn = await screen.findByRole("button", { name: /run mock job/i });
+    expect(runMockBtn).toBeInTheDocument();
+    expect(within(runMockBtn).getByText("Dev Only")).toBeInTheDocument();
+
+    // Summary error -> safely hidden even if previous data had mock_jobs_enabled=true
+    shouldError = true;
+    await user.click(screen.getByRole("button", { name: "Refresh jobs and worker status" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /run mock job/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it("validates MockJobDialog inputs, prevents duplicate submit, reuses idempotency key on transient failure, and links to created job", async () => {
+    const user = userEvent.setup();
+    const createdJob = makeJob({
+      id: "99999999-9999-4999-8999-999999999999",
+      status: "queued",
+      progress_percent: 0,
+      progress_message: null,
+    });
+    const recordedKeys: string[] = [];
+    let attempt = 0;
+
+    const enqueueMock = vi.fn(async (payload) => {
+      recordedKeys.push(payload.idempotency_key);
+      attempt += 1;
+      if (attempt === 1) {
+        throw new ApiError({
+          status: 503,
+          code: "service_unavailable",
+          message: "Temporary network error.",
+        });
+      }
+      return {
+        job: createdJob,
+        idempotent_replay: false,
+        channel_status_warning: null,
+      };
+    });
+
+    const listMock = vi.fn(async () => ({
+      items: attempt >= 2 ? [createdJob] : [],
+      pagination: { total: attempt >= 2 ? 1 : 0, limit: 20, offset: 0 },
+      counts_by_status: makeCounts({ queued: attempt >= 2 ? 1 : 0 }),
+    }));
+
+    const jobsApi: JobsApiClient = {
+      listJobs: listMock,
+      getJobsSummary: vi.fn(async () => makeSummary({ mock_jobs_enabled: true })),
+      getJobDetail: vi.fn(),
+      enqueueMockJob: enqueueMock,
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+
+    renderInProviders(<JobsDashboardPage jobsApi={jobsApi} pollIntervalMs={600_000} />);
+
+    const runBtn = await screen.findByRole("button", { name: /run mock job/i });
+    await user.click(runBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: /run mock job/i });
+    expect(
+      within(dialog).getAllByText(/Simulated test job — no AI generation or publishing\./i).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // Client validation: out-of-range step delay rejected before network call
+    const delayInput = within(dialog).getByLabelText(/step delay/i);
+    await user.clear(delayInput);
+    await user.type(delayInput, "2500");
+    await user.click(within(dialog).getByRole("button", { name: /enqueue mock job/i }));
+    expect(
+      await within(dialog).findByText(/step delay must be a whole number between 0 and 2000 ms/i),
+    ).toBeInTheDocument();
+    expect(enqueueMock).not.toHaveBeenCalled();
+
+    // Fix delay + select scenario + set label
+    await user.selectOptions(
+      within(dialog).getByLabelText(/simulation scenario/i),
+      "temp_file_check",
+    );
+    expect(within(dialog).getByText(/small \(< 4 KiB\) synthetic artifact/i)).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText(/label/i), "e2e-check");
+
+    // Attempt 1 fails transiently -> dialog stays open with error
+    await user.click(within(dialog).getByRole("button", { name: /enqueue mock job/i }));
+    expect(await within(dialog).findByText(/unable to enqueue mock job/i)).toBeInTheDocument();
+    expect(enqueueMock).toHaveBeenCalledTimes(1);
+
+    // Retry unchanged -> MUST reuse exact same idempotency key!
+    await user.click(within(dialog).getByRole("button", { name: /enqueue mock job/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /run mock job/i })).not.toBeInTheDocument();
+    });
+    expect(enqueueMock).toHaveBeenCalledTimes(2);
+    expect(recordedKeys[0]).toBe(recordedKeys[1]);
+
+    // Notice shows direct link to newly created job and queries refreshed
+    expect(await screen.findByText(/simulated mock job queued/i)).toBeInTheDocument();
+    const viewLink = screen.getByRole("link", { name: /view job/i });
+    expect(viewLink).toHaveAttribute("href", `/jobs/${createdJob.id}`);
   });
 });

@@ -1,6 +1,7 @@
 import { apiClient, type ApiClient } from "@/services/apiClient";
 import type {
   CancelJobRequest,
+  EnqueueMockJobRequest,
   JobDetail,
   JobListParams,
   JobListResponse,
@@ -24,6 +25,11 @@ export interface RetryJobOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface EnqueueMockJobOptions {
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+}
+
 export interface JobsApiClient {
   listJobs: (params?: JobListParams, options?: JobsReadOptions) => Promise<JobListResponse>;
   getJobsSummary: (
@@ -31,6 +37,10 @@ export interface JobsApiClient {
     options?: JobsReadOptions,
   ) => Promise<JobsOverviewSummaryResponse>;
   getJobDetail: (jobId: string, options?: JobsReadOptions) => Promise<JobDetail>;
+  enqueueMockJob: (
+    payload: EnqueueMockJobRequest,
+    options?: EnqueueMockJobOptions,
+  ) => Promise<JobSubmissionResponse>;
   cancelJob: (
     jobId: string,
     payload: CancelJobRequest,
@@ -120,6 +130,21 @@ export function createJobsApi(client: ApiClient = apiClient): JobsApiClient {
         method: "GET",
         signal: options?.signal,
         backgroundPoll: options?.backgroundPoll,
+      });
+    },
+
+    enqueueMockJob(payload, options) {
+      const resolvedKey = (options?.idempotencyKey ?? payload.idempotency_key).trim();
+      const body: EnqueueMockJobRequest = {
+        ...payload,
+        idempotency_key: resolvedKey,
+      };
+      return client.request<JobSubmissionResponse>("/jobs/mock", {
+        method: "POST",
+        body,
+        headers: { [IDEMPOTENCY_KEY_HEADER_NAME]: resolvedKey },
+        csrfScope: "session",
+        signal: options?.signal,
       });
     },
 

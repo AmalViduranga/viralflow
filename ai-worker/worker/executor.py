@@ -322,6 +322,11 @@ def _prepare_isolated_handler_spec(
     # Always inspect the handler object graph deeply, even if a factory ID is declared.
     _validate_handler_has_no_sensitive_state(handler)
 
+    if is_production and (handler.is_simulated or is_mock_job_type(handler.job_type)):
+        raise MockHandlersDisabledError(
+            "Mock handlers are strictly forbidden in production."
+        )
+
     factory_id = getattr(handler, "handler_factory_id", None)
     if isinstance(factory_id, str) and factory_id.strip():
         clean_id = factory_id.strip()
@@ -977,6 +982,7 @@ class JobExecutor:
                 "progress_buffer": progress_buffer,
                 "stop_supervision": stop_supervision,
                 "wake_heartbeat": wake_heartbeat,
+                "wake_supervisor": wake_supervisor,
                 "shutdown_event": effective_shutdown,
                 "signal_cancel": _signal_cancel,
                 "supported_job_types": effective_types,
@@ -1163,6 +1169,14 @@ class JobExecutor:
                     error_message=f"Job execution exceeded timeout of {claimed.timeout_seconds}s.",
                     failure_kind=FailureKind.TIMEOUT.value,
                 )
+                if res.outcome == "lease_lost":
+                    # When lease_expires_at was clamped to execution_deadline_at, killing the
+                    # subprocess at the deadline may finish milliseconds after lease_expires_at.
+                    # Trigger a bounded stale-lease recovery sweep immediately so the timed-out
+                    # job transitions deterministically without waiting for a later sweep.
+                    recovered_res = self._recover_timed_out_job_immediately(claimed)
+                    if recovered_res is not None:
+                        res = recovered_res
                 return JobExecutionResult(
                     job_id=res.job_id,
                     attempt_id=res.attempt_id,
@@ -1244,6 +1258,36 @@ class JobExecutor:
                     effective_shutdown, effective_types, runtime_metadata, worker_started_at
                 )
 
+    def _recover_timed_out_job_immediately(
+        self,
+        claimed: ClaimedJob,
+    ) -> JobExecutionResult | None:
+        """Run one bounded recovery sweep after a deadline-clamped timeout kill."""
+        if self._db_manager.is_closed:
+            return None
+        try:
+            with self._db_manager.session_scope() as db:
+                sweep = self._lifecycle.recover_stale_leases(db, limit=20)
+                db.commit()
+            for item in sweep.items:
+                if item.job_id == claimed.job_id and item.attempt_id == claimed.attempt_id:
+                    return JobExecutionResult(
+                        job_id=claimed.job_id,
+                        attempt_id=claimed.attempt_id,
+                        job_type=claimed.job_type,
+                        outcome="timed_out",
+                        final_job_status=item.new_status,
+                        error_code="execution_timeout",
+                    )
+            return None
+        except (
+            SQLAlchemyError,
+            JobQueueStorageUnavailableError,
+            WorkerDatabaseClosedError,
+            OSError,
+        ):
+            return None
+
     def _return_worker_idle(
         self,
         shutdown_event: threading.Event,
@@ -1274,6 +1318,7 @@ class JobExecutor:
         progress_buffer: _ProgressBuffer,
         stop_supervision: threading.Event,
         wake_heartbeat: threading.Event,
+        wake_supervisor: threading.Event,
         shutdown_event: threading.Event,
         signal_cancel: Callable[[], None],
         supported_job_types: tuple[str, ...],
@@ -1438,8 +1483,17 @@ class JobExecutor:
                         )
                         signal_cancel()
                 except JobLeaseLostError:
+                    now_hb_mono = self._monotonic()
                     with state.lock:
-                        state.lease_lost = True
+                        hit_hard_deadline = (
+                            state.lease_capped_by_deadline
+                            and now_hb_mono >= state.hard_execution_deadline_mono
+                        )
+                        if not hit_hard_deadline:
+                            state.lease_lost = True
+                    if hit_hard_deadline:
+                        wake_supervisor.set()
+                        return
                     log_worker_event(
                         self._logger,
                         logging.WARNING,
@@ -1575,6 +1629,7 @@ class JobExecutor:
             attempt_dir=attempt_dir,
             worker_root_dir=WORKER_ROOT_DIR,
             allow_pickled_handler=handler_spec.handler_b64 is not None,
+            allow_mock_handlers=self._settings.mock_handlers_allowed,
             test_factory_module=handler_spec.test_factory_module,
         )
 
@@ -1822,12 +1877,12 @@ class JobExecutor:
                         state.self_aborted_lease_margin = True
                     self_aborted = True
 
-                if lease_lost or self_aborted:
+                if now_mono >= hard_deadline:
+                    timed_out = True
                     process_terminated = _force_terminate_subprocess()
                     break
 
-                if now_mono >= hard_deadline:
-                    timed_out = True
+                if lease_lost or self_aborted:
                     process_terminated = _force_terminate_subprocess()
                     break
 

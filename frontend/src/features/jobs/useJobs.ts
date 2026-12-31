@@ -6,6 +6,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { isApiError, isAuthFailureError } from "@/services/apiError";
 import { jobsApi as defaultJobsApi, type JobsApiClient } from "@/services/jobsApi";
 import type {
+  EnqueueMockJobRequest,
   JobDetail,
   JobListParams,
   JobListResponse,
@@ -164,6 +165,33 @@ export function useJobDetail(jobId: string | undefined, api: JobsApiClient = def
     ...query,
     backgroundRefetch,
   };
+}
+
+/**
+ * Idempotently enqueue a non-production mock verification job (`POST /api/v1/jobs/mock`).
+ * Never automatically retries failed mutations.
+ */
+export function useEnqueueMockJobMutation(api: JobsApiClient = defaultJobsApi) {
+  const queryClient = useQueryClient();
+  const { handleUnauthorized } = useAuth();
+
+  return useMutation<JobSubmissionResponse, unknown, EnqueueMockJobRequest>({
+    retry: false,
+    mutationFn: (payload) =>
+      api.enqueueMockJob(payload, { idempotencyKey: payload.idempotency_key }),
+    onSuccess: async (result) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: JOBS_QUERY_KEYS.lists() }),
+        queryClient.invalidateQueries({ queryKey: JOBS_QUERY_KEYS.summaries() }),
+        queryClient.invalidateQueries({ queryKey: JOBS_QUERY_KEYS.detail(result.job.id) }),
+      ]);
+    },
+    onError: (error) => {
+      if (isApiError(error) && isAuthFailureError(error)) {
+        handleUnauthorized(error);
+      }
+    },
+  });
 }
 
 /**

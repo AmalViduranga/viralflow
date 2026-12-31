@@ -5,6 +5,8 @@ import type {
   JobSortOrder,
   JobStatus,
   JobStatusCounts,
+  MockJobType,
+  MockPipelineScenario,
   WorkerFleetSummary,
   WorkerStatus,
 } from "@/types/jobs";
@@ -91,6 +93,72 @@ export const JOB_SORT_OPTIONS: readonly { readonly value: JobSortOrder; readonly
     { value: "priority_desc", label: "Highest priority" },
     { value: "scheduled_for_asc", label: "Next scheduled" },
   ] as const;
+
+export interface MockPipelineScenarioMeta {
+  readonly value: MockPipelineScenario;
+  readonly label: string;
+  readonly description: string;
+  readonly defaultMaxAttempts: number;
+  readonly defaultTimeoutSeconds: number;
+  readonly defaultStepDelayMs: number;
+}
+
+export const MOCK_PIPELINE_SCENARIO_OPTIONS: readonly MockPipelineScenarioMeta[] = [
+  {
+    value: "succeed",
+    label: "Succeed",
+    description:
+      "Runs four deterministic simulated stages (0% → 100%) and completes with a simulated result.",
+    defaultMaxAttempts: 3,
+    defaultTimeoutSeconds: 60,
+    defaultStepDelayMs: 200,
+  },
+  {
+    value: "transient_fail_then_succeed",
+    label: "Transient Fail Then Succeed",
+    description:
+      "Fails attempt 1 with a retryable error, schedules automatic backoff, and succeeds on attempt 2.",
+    defaultMaxAttempts: 3,
+    defaultTimeoutSeconds: 60,
+    defaultStepDelayMs: 200,
+  },
+  {
+    value: "permanent_fail",
+    label: "Permanent Fail",
+    description:
+      "Fails immediately with a non-retryable error so the job transitions straight to Failed.",
+    defaultMaxAttempts: 3,
+    defaultTimeoutSeconds: 60,
+    defaultStepDelayMs: 100,
+  },
+  {
+    value: "timeout",
+    label: "Timeout",
+    description:
+      "Intentionally hangs past the execution deadline so the worker kills the subprocess and records a timeout.",
+    defaultMaxAttempts: 1,
+    defaultTimeoutSeconds: 10,
+    defaultStepDelayMs: 200,
+  },
+  {
+    value: "slow_cancellable",
+    label: "Slow Cancellable",
+    description:
+      "Executes ten slow cooperative checkpoints so you can cancel the running job from the dashboard.",
+    defaultMaxAttempts: 3,
+    defaultTimeoutSeconds: 90,
+    defaultStepDelayMs: 1000,
+  },
+  {
+    value: "temp_file_check",
+    label: "Temp File Check",
+    description:
+      "Writes a small (< 4 KiB) synthetic artifact inside the isolated attempt workspace and verifies cleanup.",
+    defaultMaxAttempts: 3,
+    defaultTimeoutSeconds: 60,
+    defaultStepDelayMs: 150,
+  },
+] as const;
 
 export const KNOWN_JOB_TYPE_LABELS: Record<string, string> = {
   mock_noop: "Mock No-Op",
@@ -374,6 +442,16 @@ export function createRetryIdempotencyKey(jobId: string, version: number): strin
   return `ui-retry:${shortJob}:v${version}:${nonce}`;
 }
 
+export function createMockJobIdempotencyKey(channelId: string, jobType: MockJobType): string {
+  const shortChannel = channelId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 12) || "ch";
+  const shortType = jobType === "mock_noop" ? "noop" : "sim";
+  const nonce =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `ui-mock:${shortChannel}:${shortType}:${nonce}`;
+}
+
 export function formatJobApiError(error: unknown, fallback: string): string {
   if (!isApiError(error)) {
     return fallback;
@@ -388,9 +466,9 @@ export function formatJobApiError(error: unknown, fallback: string): string {
     case "channel_archived":
       return "This channel is archived and cannot accept retried jobs. Reactivate and resume the channel first.";
     case "job_idempotency_conflict":
-      return "A conflicting retry key was detected. Refresh the job and start a new retry action.";
+      return "A conflicting idempotency key was detected for a different payload. Review your inputs and try again.";
     case "mock_jobs_disabled":
-      return "Mock jobs are disabled in this environment and cannot be retried.";
+      return "Mock jobs are disabled in this environment.";
     case "channel_queue_limit_reached":
       return "This channel has reached its maximum queued job limit (25). Wait for active jobs to finish or cancel queued work.";
     case "queue_capacity_exceeded":

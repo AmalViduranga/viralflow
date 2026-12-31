@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   FilterX,
+  FlaskConical,
   ListChecks,
   PlayCircle,
   RefreshCw,
@@ -23,6 +24,7 @@ import { jobDetailPath } from "@/app/routes";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Alert, Badge, Button, Card, CardContent, Input, Skeleton } from "@/components/ui";
 import { CancelJobDialog, RetryJobDialog } from "@/features/jobs/JobActionDialogs";
+import { MockJobDialog } from "@/features/jobs/MockJobDialog";
 import {
   countPollingEligibleJobs,
   formatJobApiError,
@@ -99,6 +101,7 @@ export function JobsDashboardPage({
 
   // Action dialog, mobile filter drawer & feedback banner state.
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [mockDialogOpen, setMockDialogOpen] = useState(false);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [retryTargetId, setRetryTargetId] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{
@@ -153,6 +156,21 @@ export function JobsDashboardPage({
     summaryQuery.data && summaryQuery.data.scope.channel_id === selectedChannelId
       ? summaryQuery.data
       : undefined;
+
+  // Strictly non-production dev-only mock job capability gate driven by fresh
+  // authoritative backend summary data (hidden whenever unavailable, stale,
+  // errored, disabled, or explicitly restricted by production frontend env).
+  const isFrontendProductionLocked =
+    String((import.meta.env as Record<string, unknown>).VITE_APP_ENV ?? "")
+      .trim()
+      .toLowerCase() === "production";
+  const mockJobsEnabled = Boolean(
+    !isFrontendProductionLocked &&
+    scopedSummary &&
+    !summaryQuery.isError &&
+    !summaryQuery.isPlaceholderData &&
+    scopedSummary.mock_jobs_enabled === true,
+  );
 
   const summaryCounts = scopedSummary?.counts_by_status ?? listQuery.data?.counts_by_status;
   // Owner-approved Issue #49 Neon-safe polling eligibility:
@@ -313,6 +331,19 @@ export function JobsDashboardPage({
     });
   }
 
+  function handleMockJobSuccess(result: JobSubmissionResponse) {
+    setActionNotice({
+      variant: result.channel_status_warning ? "info" : "success",
+      title: result.idempotent_replay
+        ? "Existing simulated job returned"
+        : "Simulated mock job queued",
+      message: result.channel_status_warning
+        ? `${formatJobTypeLabel(result.job.job_type)} (${formatShortJobId(result.job.id)}) queued. ${result.channel_status_warning}`
+        : `${formatJobTypeLabel(result.job.job_type)} (${formatShortJobId(result.job.id)}) queued for ${result.job.channel_display_name}.`,
+      linkJobId: result.job.id,
+    });
+  }
+
   return (
     <PageContainer
       title="Jobs"
@@ -322,6 +353,22 @@ export function JobsDashboardPage({
           <Badge variant={polling.isPollingActive ? "accent" : "outline"} aria-live="polite">
             {polling.statusLabel}
           </Badge>
+          {mockJobsEnabled && (
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={!polling.isOnline}
+              onClick={() => setMockDialogOpen(true)}
+              className="min-h-[44px] sm:min-h-[40px]"
+            >
+              <FlaskConical className="h-4 w-4" aria-hidden="true" />
+              <span>Run Mock Job</span>
+              <span className="rounded bg-black/20 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
+                Dev Only
+              </span>
+            </Button>
+          )}
           <Button
             type="button"
             variant="secondary"
@@ -1167,6 +1214,15 @@ export function JobsDashboardPage({
         onClose={() => setRetryTargetId(null)}
         onSuccess={handleRetrySuccess}
         onRefreshJob={refreshAfterConflict}
+      />
+
+      <MockJobDialog
+        open={mockDialogOpen}
+        mockJobsEnabled={mockJobsEnabled}
+        isOnline={polling.isOnline}
+        api={jobsApi}
+        onClose={() => setMockDialogOpen(false)}
+        onSuccess={handleMockJobSuccess}
       />
     </PageContainer>
   );

@@ -141,6 +141,7 @@ function createEmptyJobsApi(): JobsApiClient {
       observed_at: "2026-12-21T01:05:00Z",
     })),
     getJobDetail: vi.fn(),
+    enqueueMockJob: vi.fn(),
     cancelJob: vi.fn(),
     retryJob: vi.fn(),
   };

@@ -160,6 +160,36 @@ export interface JobsOverviewSummaryResponse {
   readonly observed_at: string;
 }
 
+export type MockJobType = "mock_noop" | "mock_pipeline_simulation";
+
+export type MockPipelineScenario =
+  | "succeed"
+  | "transient_fail_then_succeed"
+  | "permanent_fail"
+  | "timeout"
+  | "slow_cancellable"
+  | "temp_file_check";
+
+export interface MockNoopInputPayload {
+  readonly label?: string;
+}
+
+export interface MockPipelineSimulationInputPayload {
+  readonly scenario: MockPipelineScenario;
+  readonly step_delay_ms?: number;
+  readonly label?: string;
+}
+
+export interface EnqueueMockJobRequest {
+  readonly channel_id: string;
+  readonly job_type: MockJobType;
+  readonly idempotency_key: string;
+  readonly priority?: number;
+  readonly max_attempts?: number;
+  readonly timeout_seconds?: number;
+  readonly input_payload: MockNoopInputPayload | MockPipelineSimulationInputPayload;
+}
+
 export interface CancelJobRequest {
   readonly version: number;
   readonly reason?: string | null;

@@ -40,6 +40,7 @@ from typing import Any, TextIO
 import uuid
 
 from app.jobs.lifecycle import sanitize_error_code, sanitize_error_message
+from app.jobs.policies import is_mock_job_type
 from worker.context import ExecutionContext
 from worker.exceptions import (
     HandlerCancelledError,
@@ -52,6 +53,7 @@ from worker.exceptions import (
     UnsupportedJobTypeError,
     WorkerError,
 )
+from worker.handlers.mock import MOCK_HANDLER_FACTORIES
 from worker.registry import JobHandler
 
 # Bounded IPC limits: comfortably above JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES (49,152 B)
@@ -61,8 +63,10 @@ MAX_IPC_RESULT_BYTES = 65_536
 MAX_IPC_LINE_BYTES = 98_304
 _MIN_PROGRESS_INTERVAL_SECONDS = 0.05
 
-# Closed static allowlist of built-in stateless handler factories (populated in VF-045+).
-TRUSTED_HANDLER_FACTORIES: dict[str, Callable[[], JobHandler]] = {}
+# Closed static allowlist of built-in stateless handler factories (VF-045+).
+TRUSTED_HANDLER_FACTORIES: dict[str, Callable[[], JobHandler]] = {
+    **MOCK_HANDLER_FACTORIES,
+}
 
 # Explicitly allowlisted non-production test factory module (never arbitrary paths).
 ALLOWED_TEST_FACTORY_MODULES: frozenset[str] = frozenset({"tests.fake_handlers"})
@@ -93,6 +97,7 @@ def resolve_trusted_handler_factory(
     factory_id: str,
     *,
     test_factory_module: str | None = None,
+    allow_mock_handlers: bool = True,
 ) -> JobHandler:
     """Resolve an allowlisted stateless handler factory by explicit ID (fail-closed)."""
     if not isinstance(factory_id, str) or not factory_id.strip():
@@ -101,7 +106,14 @@ def resolve_trusted_handler_factory(
 
     builtin_factory = TRUSTED_HANDLER_FACTORIES.get(clean_id)
     if builtin_factory is not None:
-        return builtin_factory()
+        handler = builtin_factory()
+        if handler.is_simulated or is_mock_job_type(handler.job_type):
+            env_app = os.environ.get("APP_ENV", "").strip().lower()
+            if env_app == "production" or not allow_mock_handlers:
+                raise MockHandlersDisabledError(
+                    "Mock handlers are disabled in production or not enabled for this worker."
+                )
+        return handler
 
     if test_factory_module is not None:
         if test_factory_module not in ALLOWED_TEST_FACTORY_MODULES:
@@ -113,6 +125,12 @@ def resolve_trusted_handler_factory(
             if callable(test_factory):
                 handler = test_factory()
                 if isinstance(handler, JobHandler):
+                    if handler.is_simulated or is_mock_job_type(handler.job_type):
+                        env_app = os.environ.get("APP_ENV", "").strip().lower()
+                        if env_app == "production" or not allow_mock_handlers:
+                            raise MockHandlersDisabledError(
+                                "Mock handlers are disabled in production or not enabled for this worker."
+                            )
                     return handler
 
     raise UnsupportedJobTypeError(
@@ -126,6 +144,7 @@ def build_isolated_subprocess_env(
     worker_root_dir: Path,
     parent_env: dict[str, str] | None = None,
     allow_pickled_handler: bool = False,
+    allow_mock_handlers: bool = False,
     test_factory_module: str | None = None,
 ) -> dict[str, str]:
     """Construct a minimal allowlisted environment for an isolated handler child process.
@@ -165,6 +184,8 @@ def build_isolated_subprocess_env(
     isolated["VIRALFLOW_ISOLATED_HANDLER"] = "1"
     if allow_pickled_handler:
         isolated["VIRALFLOW_ALLOW_PICKLED_HANDLER"] = "1"
+    if allow_mock_handlers:
+        isolated["VIRALFLOW_ALLOW_MOCK_HANDLERS"] = "1"
     if test_factory_module is not None and test_factory_module in ALLOWED_TEST_FACTORY_MODULES:
         isolated["VIRALFLOW_TEST_FACTORY_MODULE"] = test_factory_module
     return isolated
@@ -297,9 +318,14 @@ def _run_from_stdio() -> int:
         handler_b64 = init_msg.get("handler_b64")
         if isinstance(factory_id, str) and factory_id:
             test_mod = os.environ.get("VIRALFLOW_TEST_FACTORY_MODULE")
+            allow_mocks = (
+                os.environ.get("VIRALFLOW_ALLOW_MOCK_HANDLERS") == "1"
+                and os.environ.get("APP_ENV", "").strip().lower() != "production"
+            )
             handler = resolve_trusted_handler_factory(
                 factory_id,
                 test_factory_module=test_mod,
+                allow_mock_handlers=allow_mocks,
             )
         elif (
             isinstance(handler_b64, str)
@@ -313,6 +339,15 @@ def _run_from_stdio() -> int:
                     "Deserialized handler does not satisfy JobHandler protocol.",
                     error_code="handler_not_isolatable",
                 )
+            if loaded.is_simulated or is_mock_job_type(loaded.job_type):
+                allow_mocks = (
+                    os.environ.get("VIRALFLOW_ALLOW_MOCK_HANDLERS") == "1"
+                    and os.environ.get("APP_ENV", "").strip().lower() != "production"
+                )
+                if not allow_mocks:
+                    raise MockHandlersDisabledError(
+                        "Mock handlers are disabled in production or not enabled for this worker."
+                    )
             handler = loaded
         else:
             raise PermanentHandlerError(

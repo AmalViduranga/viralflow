@@ -286,4 +286,106 @@ describe("jobsApi typed HTTP client", () => {
     // Strictly 3 fetch calls total (1 CSRF + 1 retry + 1 cancel — zero automatic mutation retries!).
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it("enqueues mock jobs with session CSRF + Idempotency-Key and surfaces replay/conflict/disabled without auto-retry", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ csrf_token: "sess-csrf-tok" }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            job: SAMPLE_JOB,
+            idempotent_replay: false,
+            channel_status_warning: null,
+          } satisfies JobSubmissionResponse,
+          201,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            job: SAMPLE_JOB,
+            idempotent_replay: true,
+            channel_status_warning: null,
+          } satisfies JobSubmissionResponse,
+          200,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            detail: {
+              code: "job_idempotency_conflict",
+              message: "Idempotency key already used with different payload.",
+            },
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            detail: {
+              code: "mock_jobs_disabled",
+              message: "Mock jobs are disabled in this environment.",
+            },
+          },
+          403,
+        ),
+      );
+
+    const client = createApiClient({
+      baseUrl: "/api/v1",
+      fetchImpl: fetchMock,
+      getCurrentOrigin: () => "https://studio.viralflow.invalid",
+    });
+    const api = createJobsApi(client);
+
+    const created = await api.enqueueMockJob({
+      channel_id: SAMPLE_JOB.channel_id,
+      job_type: "mock_pipeline_simulation",
+      idempotency_key: "ui-mock:ch1:sim:1",
+      max_attempts: 3,
+      timeout_seconds: 60,
+      input_payload: { scenario: "succeed", step_delay_ms: 200, label: "smoke" },
+    });
+    expect(created.idempotent_replay).toBe(false);
+    const [mockUrl, mockInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(mockUrl).toBe("/api/v1/jobs/mock");
+    expect(new Headers(mockInit.headers).get(CSRF_HEADER_NAME)).toBe("sess-csrf-tok");
+    expect(new Headers(mockInit.headers).get(IDEMPOTENCY_KEY_HEADER_NAME)).toBe(
+      "ui-mock:ch1:sim:1",
+    );
+
+    const replayed = await api.enqueueMockJob({
+      channel_id: SAMPLE_JOB.channel_id,
+      job_type: "mock_pipeline_simulation",
+      idempotency_key: "ui-mock:ch1:sim:1",
+      max_attempts: 3,
+      timeout_seconds: 60,
+      input_payload: { scenario: "succeed", step_delay_ms: 200, label: "smoke" },
+    });
+    expect(replayed.idempotent_replay).toBe(true);
+
+    await expect(
+      api.enqueueMockJob({
+        channel_id: SAMPLE_JOB.channel_id,
+        job_type: "mock_noop",
+        idempotency_key: "ui-mock:ch1:sim:1",
+        input_payload: {},
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "job_idempotency_conflict" });
+
+    await expect(
+      api.enqueueMockJob({
+        channel_id: SAMPLE_JOB.channel_id,
+        job_type: "mock_noop",
+        idempotency_key: "ui-mock:ch1:noop:2",
+        input_payload: {},
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "mock_jobs_disabled" });
+
+    // 1 CSRF + 4 POST /jobs/mock — strictly zero automatic mutation retries!
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
 });

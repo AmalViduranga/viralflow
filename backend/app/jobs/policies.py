@@ -16,7 +16,7 @@ import re
 from typing import Any, Literal, Protocol
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from app.jobs.contracts import (
@@ -272,12 +272,28 @@ def validate_and_canonicalize_json_object(
 # ---------------------------------------------------------------------------
 
 
+def _validate_optional_mock_label(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError("label must not be blank.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        raise ValueError("label must not contain control characters.")
+    return trimmed
+
+
 class MockNoopPayload(BaseModel):
     """Strict payload schema for ``mock_noop`` (dev/test only)."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     label: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @field_validator("label", mode="after")
+    @classmethod
+    def _validate_label(cls, value: str | None) -> str | None:
+        return _validate_optional_mock_label(value)
 
 
 class MockPipelineSimulationPayload(BaseModel):
@@ -295,6 +311,11 @@ class MockPipelineSimulationPayload(BaseModel):
     ]
     step_delay_ms: int = Field(default=200, ge=0, le=2000)
     label: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @field_validator("label", mode="after")
+    @classmethod
+    def _validate_label(cls, value: str | None) -> str | None:
+        return _validate_optional_mock_label(value)
 
 
 @dataclass(frozen=True, slots=True)

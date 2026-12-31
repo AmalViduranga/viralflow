@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from worker import __version__
 from worker.config import WorkerSettings
 from worker.database import WorkerDatabaseManager
+from worker.handlers import register_mock_handlers
 from worker.logging import configure_worker_logging, log_worker_event, redact_log_text
 from worker.registry import JobHandlerRegistry
 from worker.runner import EXIT_CONFIG_ERROR, EXIT_ERROR, EXIT_OK, WorkerRunner
@@ -84,11 +85,14 @@ def _format_sanitized_validation_error(exc: ValidationError) -> str:
 
 
 def build_default_registry(settings: WorkerSettings) -> JobHandlerRegistry:
-    """Construct the worker's allowlisted handler registry (concrete handlers added in VF-045+)."""
-    return JobHandlerRegistry(
+    """Construct the worker's allowlisted handler registry (mock handlers gated to non-prod)."""
+    registry = JobHandlerRegistry(
         app_env=settings.app_env,
         enable_mock_handlers=settings.mock_handlers_allowed,
     )
+    if settings.mock_handlers_allowed:
+        register_mock_handlers(registry)
+    return registry
 
 
 def main(argv: Sequence[str] | None = None) -> int:
