@@ -42,9 +42,10 @@ class EchoOutput(BaseModel):
 
 
 class PicklableEchoHandler:
-    """Fast, picklable top-level handler usable in both ``spawn`` subprocess and thread mode."""
+    """Fast, stateless top-level handler registered via static allowlisted test factory."""
 
     job_type = "test_echo"
+    handler_factory_id = "test_echo"
     input_model = EchoInput
     output_model = EchoOutput
     is_simulated = False
@@ -64,6 +65,7 @@ class PicklableHangingHandler:
     """Non-cooperative handler that ignores ``cancel_event`` to prove OS process termination."""
 
     job_type = "test_hang"
+    handler_factory_id = "test_hang"
     input_model = EchoInput
     output_model = EchoOutput
     is_simulated = False
@@ -81,6 +83,7 @@ class PicklableCooperativeCancelHandler:
     """Cooperative handler that reports progress and waits until cancelled."""
 
     job_type = "test_coop_cancel"
+    handler_factory_id = "test_coop_cancel"
     input_model = EchoInput
     output_model = EchoOutput
     is_simulated = False
@@ -144,6 +147,7 @@ class PicklableEnvProbeHandler:
     """Checks whether sensitive parent environment variables leaked into the child process."""
 
     job_type = "test_env_probe"
+    handler_factory_id = "test_env_probe"
     input_model = EchoInput
     output_model = EnvProbeOutput
     is_simulated = False
@@ -168,6 +172,7 @@ class PicklableLargeOutputHandler:
     """Emits a valid ~24 KiB payload (larger than OS pipe buffers) + optional progress flood."""
 
     job_type = "test_large_output"
+    handler_factory_id = "test_large_output"
     input_model = EchoInput
     output_model = LargeOutputModel
     is_simulated = False
@@ -185,6 +190,7 @@ class PicklableCrashHandler:
     """Terminates the child process abruptly before emitting any IPC result."""
 
     job_type = "test_crash"
+    handler_factory_id = "test_crash"
     input_model = EchoInput
     output_model = EchoOutput
     is_simulated = False
@@ -197,6 +203,7 @@ class PicklableDelayThenFinishHandler:
     """Waits briefly (honoring cancel) then returns valid output near deadline."""
 
     job_type = "test_near_deadline"
+    handler_factory_id = "test_near_deadline"
     input_model = EchoInput
     output_model = EchoOutput
     is_simulated = False
@@ -208,6 +215,18 @@ class PicklableDelayThenFinishHandler:
             context.check_cancelled()
             time.sleep(0.01)
         return EchoOutput(echoed=f"done-{delay_ms}")
+
+
+# Closed static test-only child-side handler factory allowlist (zero pickle over IPC).
+TEST_HANDLER_FACTORIES: dict[str, Any] = {
+    "test_echo": PicklableEchoHandler,
+    "test_hang": PicklableHangingHandler,
+    "test_coop_cancel": PicklableCooperativeCancelHandler,
+    "test_env_probe": PicklableEnvProbeHandler,
+    "test_large_output": PicklableLargeOutputHandler,
+    "test_crash": PicklableCrashHandler,
+    "test_near_deadline": PicklableDelayThenFinishHandler,
+}
 
 
 class FakeClock:

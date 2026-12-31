@@ -1,4 +1,4 @@
-"""Process-isolated handler execution entrypoint for ViralFlow AI Worker (VF-042 / VF-042A).
+"""Process-isolated handler execution entrypoint for ViralFlow AI Worker (VF-042 / VF-042A / VF-042B).
 
 Security & isolation guarantees:
 - Launched via ``subprocess.Popen([sys.executable, "-m", "worker.subprocess_entry"], env=minimal_env, cwd=attempt_dir)``
@@ -7,13 +7,16 @@ Security & isolation guarantees:
   cloud credentials, or unrelated worker/backend environment variables.
 - Running with ``cwd=attempt_dir`` prevents accidental ``.env`` auto-loading from
   ``ai-worker/`` or ``backend/``.
+- Resolves handlers primarily via a **closed static allowlist of child-side
+  stateless factory IDs** (``TRUSTED_HANDLER_FACTORIES``; zero pickled runtime
+  objects cross IPC for factory-registered handlers and zero arbitrary import
+  paths are accepted from database job payloads or IPC).
+- Only permits explicitly deep-validated pickled handler fallback outside
+  production when ``VIRALFLOW_ALLOW_PICKLED_HANDLER=1`` is set by the parent.
 - Saves the protocol pipe before redirecting ``sys.stdout`` to ``sys.stderr`` so
   accidental handler ``print()`` calls can never corrupt NDJSON IPC frames.
 - Enforces strict serialized IPC byte limits (``MAX_IPC_RESULT_BYTES``) BEFORE
-  writing results, rejecting oversized outputs (e.g. 1 MiB) cleanly without
-  pipe stalls or unbounded memory buffering.
-- Listens on ``sys.stdin`` for instant cooperative ``CANCEL`` signals without
-  ``multiprocessing.Queue`` feeder-thread deadlocks.
+  writing results and listens on ``sys.stdin`` for instant cooperative ``CANCEL``.
 
 Note on scope: this provides clean process & environment credential isolation and
 enforceable OS-level process termination (Windows & Linux ARM64), not OS-kernel
@@ -23,7 +26,9 @@ sandboxing (containers/seccomp/AppArmor belong to Milestone 15).
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from datetime import datetime
+import importlib
 import json
 import os
 from pathlib import Path
@@ -47,6 +52,7 @@ from worker.exceptions import (
     UnsupportedJobTypeError,
     WorkerError,
 )
+from worker.registry import JobHandler
 
 # Bounded IPC limits: comfortably above JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES (49,152 B)
 # while rejecting multi-hundred-KiB / 1 MiB oversized payloads before pipe transfer.
@@ -54,6 +60,12 @@ MAX_IPC_INIT_BYTES = 262_144
 MAX_IPC_RESULT_BYTES = 65_536
 MAX_IPC_LINE_BYTES = 98_304
 _MIN_PROGRESS_INTERVAL_SECONDS = 0.05
+
+# Closed static allowlist of built-in stateless handler factories (populated in VF-045+).
+TRUSTED_HANDLER_FACTORIES: dict[str, Callable[[], JobHandler]] = {}
+
+# Explicitly allowlisted non-production test factory module (never arbitrary paths).
+ALLOWED_TEST_FACTORY_MODULES: frozenset[str] = frozenset({"tests.fake_handlers"})
 
 _COMMON_ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "PATH",
@@ -77,11 +89,44 @@ _WINDOWS_ALLOWED_ENV_KEYS: tuple[str, ...] = (
 )
 
 
+def resolve_trusted_handler_factory(
+    factory_id: str,
+    *,
+    test_factory_module: str | None = None,
+) -> JobHandler:
+    """Resolve an allowlisted stateless handler factory by explicit ID (fail-closed)."""
+    if not isinstance(factory_id, str) or not factory_id.strip():
+        raise UnsupportedJobTypeError("Handler factory identifier is invalid.")
+    clean_id = factory_id.strip()
+
+    builtin_factory = TRUSTED_HANDLER_FACTORIES.get(clean_id)
+    if builtin_factory is not None:
+        return builtin_factory()
+
+    if test_factory_module is not None:
+        if test_factory_module not in ALLOWED_TEST_FACTORY_MODULES:
+            raise UnsupportedJobTypeError("Untrusted test handler factory module.")
+        mod = importlib.import_module(test_factory_module)
+        table = getattr(mod, "TEST_HANDLER_FACTORIES", None)
+        if isinstance(table, dict):
+            test_factory = table.get(clean_id)
+            if callable(test_factory):
+                handler = test_factory()
+                if isinstance(handler, JobHandler):
+                    return handler
+
+    raise UnsupportedJobTypeError(
+        f"Handler factory '{clean_id}' is not in the trusted allowlist."
+    )
+
+
 def build_isolated_subprocess_env(
     *,
     attempt_dir: Path,
     worker_root_dir: Path,
     parent_env: dict[str, str] | None = None,
+    allow_pickled_handler: bool = False,
+    test_factory_module: str | None = None,
 ) -> dict[str, str]:
     """Construct a minimal allowlisted environment for an isolated handler child process.
 
@@ -95,7 +140,6 @@ def build_isolated_subprocess_env(
     if sys.platform == "win32":
         allowed_keys.extend(_WINDOWS_ALLOWED_ENV_KEYS)
 
-    # Case-insensitive lookup on Windows so SystemRoot/SYSTEMROOT both match cleanly.
     if sys.platform == "win32":
         lower_map = {k.upper(): v for k, v in source.items()}
         for key in allowed_keys:
@@ -119,6 +163,10 @@ def build_isolated_subprocess_env(
     isolated["PYTHONNOUSERSITE"] = "1"
     isolated["PYTHONPATH"] = str(worker_root_dir)
     isolated["VIRALFLOW_ISOLATED_HANDLER"] = "1"
+    if allow_pickled_handler:
+        isolated["VIRALFLOW_ALLOW_PICKLED_HANDLER"] = "1"
+    if test_factory_module is not None and test_factory_module in ALLOWED_TEST_FACTORY_MODULES:
+        isolated["VIRALFLOW_TEST_FACTORY_MODULE"] = test_factory_module
     return isolated
 
 
@@ -245,8 +293,33 @@ def _run_from_stdio() -> int:
             return 2
 
         init_msg = json.loads(raw_init)
-        handler_bytes = base64.b64decode(init_msg["handler_b64"].encode("ascii"))
-        handler = pickle.loads(handler_bytes)
+        factory_id = init_msg.get("handler_factory_id")
+        handler_b64 = init_msg.get("handler_b64")
+        if isinstance(factory_id, str) and factory_id:
+            test_mod = os.environ.get("VIRALFLOW_TEST_FACTORY_MODULE")
+            handler = resolve_trusted_handler_factory(
+                factory_id,
+                test_factory_module=test_mod,
+            )
+        elif (
+            isinstance(handler_b64, str)
+            and handler_b64
+            and os.environ.get("VIRALFLOW_ALLOW_PICKLED_HANDLER") == "1"
+        ):
+            handler_bytes = base64.b64decode(handler_b64.encode("ascii"))
+            loaded = pickle.loads(handler_bytes)
+            if not isinstance(loaded, JobHandler):
+                raise PermanentHandlerError(
+                    "Deserialized handler does not satisfy JobHandler protocol.",
+                    error_code="handler_not_isolatable",
+                )
+            handler = loaded
+        else:
+            raise PermanentHandlerError(
+                "Missing trusted handler_factory_id and pickled handlers are disabled.",
+                error_code="handler_not_isolatable",
+            )
+
         validated_input_dict: dict[str, Any] = init_msg["validated_input_dict"]
         job_id = uuid.UUID(init_msg["job_id"])
         channel_id = uuid.UUID(init_msg["channel_id"])
@@ -256,20 +329,7 @@ def _run_from_stdio() -> int:
         temp_dir = Path(str(init_msg["temp_dir_str"]))
         execution_deadline_at = datetime.fromisoformat(str(init_msg["execution_deadline_at"]))
     except Exception as exc:
-        _write_frame(
-            proto_out,
-            write_lock,
-            {
-                "type": "result",
-                "kind": "error",
-                "error_code": "worker_ipc_init_error",
-                "error_message": sanitize_error_message(
-                    f"Failed to initialize isolated handler subprocess ({type(exc).__name__})."
-                )
-                or "Failed to initialize isolated handler subprocess.",
-                "failure_kind": "permanent",
-            },
-        )
+        _write_frame(proto_out, write_lock, _classify_for_ipc(exc))
         return 2
 
     local_cancel = threading.Event()
@@ -287,7 +347,6 @@ def _run_from_stdio() -> int:
 
     def _report_progress(percent: int, message: str | None) -> None:
         now = time.monotonic()
-        # Coalesce rapid flood bursts inside the child to protect IPC bandwidth.
         if (
             percent < 100
             and last_progress_pct[0] != -1

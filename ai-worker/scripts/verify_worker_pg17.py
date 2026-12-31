@@ -1,12 +1,17 @@
-"""Reusable isolated PostgreSQL 17 worker integration & stability verifier (VF-042A / VF-046).
+"""Reusable isolated PostgreSQL 17 worker integration & stability verifier (VF-042A / VF-042B / VF-046).
 
 Safety boundaries:
 - Refuses to run unless ``VF_DISPOSABLE_PG17_URL`` is explicitly provided.
-- Verifies target host is strictly loopback (``127.0.0.1`` / ``localhost``) and
-  database name starts with ``viralflow_`` and contains ``tmp`` or ``ci`` so it
-  can NEVER target Neon or a real development/production database.
-- Drops any temporary restricted test role in ``finally`` and truncates all
-  tables cleanly when authorized.
+- Enforces strict full-name validation (``^viralflow_(ci|tmp)_pg17_[a-z0-9_]+$``),
+  loopback-only host (``127.0.0.1`` / ``localhost`` / ``::1``), and rejects any
+  connection-redirect query parameters (``host``, ``hostaddr``, ``service``, etc.).
+- Verifies actual connected database name, schema (``public``), PostgreSQL major
+  version (``17``), and positive database ownership marker
+  (``COMMENT ON DATABASE ... IS 'viralflow-disposable-pg17-test-db'``) using
+  explicit runtime exceptions (never ``assert``) BEFORE authorizing any
+  destructive ``TRUNCATE`` or temporary role creation.
+- Creates a unique per-run restricted role (never ``IF NOT EXISTS``, never
+  touching pre-existing roles) and drops ONLY the role created by this run.
 """
 
 from __future__ import annotations
@@ -14,11 +19,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import os
 from pathlib import Path
+import re
+import secrets
 import sys
 import tempfile
 import threading
 import time
 from typing import Any
+import uuid
 
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
@@ -57,23 +65,115 @@ from worker.registry import JobHandlerRegistry
 from worker.runner import EXIT_OK, WorkerRunner
 from worker.workspace import AttemptWorkspaceManager
 
-RESTRICTED_ROLE = "viralflow_pg17_restricted_worker"
-RESTRICTED_PW = "viralflow_pg17_restricted_ephemeral_pw"
+DISPOSABLE_DB_NAME_REGEX = re.compile(r"^viralflow_(ci|tmp)_pg17_[a-z0-9_]{1,40}$")
+DISPOSABLE_DB_OWNERSHIP_MARKER = "viralflow-disposable-pg17-test-db"
+FORBIDDEN_REDIRECT_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "host",
+        "hostaddr",
+        "service",
+        "pgservice",
+        "target_session_attrs",
+        "passfile",
+        "options",
+        "dbname",
+    }
+)
+_SAFE_ROLE_REGEX = re.compile(r"^vf_tmp_worker_[0-9a-f]{12}$")
+_SAFE_ROLE_PASSWORD_REGEX = re.compile(r"^[0-9a-f]{48}$")
 
 
 def _validate_disposable_url(raw_url: str) -> str:
+    """Strictly validate that the target URL points ONLY to a disposable local PG17 DB."""
+    if not raw_url or not raw_url.strip():
+        raise RuntimeError("Disposable PostgreSQL URL must not be empty.")
     parsed = make_url(raw_url)
+    driver = (parsed.drivername or "").strip().lower()
+    if driver not in {"postgresql", "postgresql+psycopg"}:
+        raise RuntimeError(f"Unsupported PostgreSQL driver {driver!r} for disposable verifier.")
+
     host = (parsed.host or "").strip().lower()
-    db_name = (parsed.database or "").strip().lower()
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise RuntimeError(
             f"Refusing to run destructive verification against non-loopback host {host!r}."
         )
-    if not db_name.startswith("viralflow_") or ("tmp" not in db_name and "ci" not in db_name):
+
+    db_name = (parsed.database or "").strip()
+    if not DISPOSABLE_DB_NAME_REGEX.fullmatch(db_name):
         raise RuntimeError(
-            f"Refusing to run destructive verification against non-disposable DB {db_name!r}."
+            f"Refusing to run destructive verification against non-disposable DB {db_name!r}. "
+            "Database name must match '^viralflow_(ci|tmp)_pg17_[a-z0-9_]+$'."
         )
+
+    for raw_key, raw_val in parsed.query.items():
+        key = raw_key.strip().lower()
+        if isinstance(raw_val, tuple):
+            raise RuntimeError(f"Duplicate query parameter {raw_key!r} is forbidden.")
+        if key in FORBIDDEN_REDIRECT_QUERY_KEYS:
+            raise RuntimeError(
+                f"Connection-redirecting query parameter {raw_key!r} is forbidden."
+            )
+
     return raw_url
+
+
+def verify_disposable_target(
+    engine: Engine,
+    *,
+    expected_database: str,
+    expected_marker: str = DISPOSABLE_DB_OWNERSHIP_MARKER,
+) -> None:
+    """Verify live database identity, PG17 major version, schema, and positive ownership marker.
+
+    Never uses Python ``assert`` (which ``python -O`` strips); always raises
+    ``RuntimeError`` before any destructive operation is authorized.
+    """
+    with engine.connect() as conn:
+        actual_db = str(conn.execute(text("SELECT current_database()")).scalar_one() or "")
+        if actual_db != expected_database:
+            raise RuntimeError(
+                f"Connected database {actual_db!r} does not match expected {expected_database!r}."
+            )
+        actual_schema = str(conn.execute(text("SELECT current_schema()")).scalar_one() or "")
+        if actual_schema != "public":
+            raise RuntimeError(
+                f"Connected schema {actual_schema!r} does not match expected 'public'."
+            )
+        version_num_raw = conn.execute(text("SHOW server_version_num")).scalar_one()
+        try:
+            version_num = int(str(version_num_raw).strip())
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Unable to parse PostgreSQL server_version_num {version_num_raw!r}."
+            ) from exc
+        if not (170000 <= version_num < 180000):
+            raise RuntimeError(
+                f"Expected PostgreSQL 17 (170000..179999), got server_version_num={version_num}."
+            )
+        marker_raw = conn.execute(
+            text(
+                "SELECT pg_catalog.shobj_description(oid, 'pg_database') "
+                "FROM pg_catalog.pg_database "
+                "WHERE datname = current_database()"
+            )
+        ).scalar_one_or_none()
+        actual_marker = str(marker_raw).strip() if marker_raw is not None else ""
+        if actual_marker != expected_marker:
+            raise RuntimeError(
+                "Refusing destructive operations: target database is missing the required "
+                f"disposable ownership marker {expected_marker!r} "
+                f"(found {actual_marker!r}). Provision via COMMENT ON DATABASE first."
+            )
+
+
+def _generate_unique_restricted_role() -> tuple[str, str]:
+    role_name = f"vf_tmp_worker_{uuid.uuid4().hex[:12]}"
+    role_pw = secrets.token_hex(24)
+    if not _SAFE_ROLE_REGEX.fullmatch(role_name):
+        raise RuntimeError("Generated temporary role name failed strict validation.")
+    if not _SAFE_ROLE_PASSWORD_REGEX.fullmatch(role_pw):
+        raise RuntimeError("Generated temporary role password failed strict validation.")
+    return role_name, role_pw
 
 
 def _type_reg() -> JobTypeRegistry:
@@ -119,9 +219,7 @@ def _settings(url: str, ws_dir: Path, name: str = "vf-pg17") -> WorkerSettings:
 def run_all_scenarios(pg_url: str, iteration: int) -> None:
     validated_url = _validate_disposable_url(pg_url)
     parsed = make_url(validated_url)
-    restricted_url = parsed.set(
-        username=RESTRICTED_ROLE, password=RESTRICTED_PW
-    ).render_as_string(hide_password=False)
+    expected_db = parsed.database or ""
 
     admin_engine = create_engine(validated_url, pool_size=4, max_overflow=2)
     admin_factory: Any = sessionmaker(
@@ -134,11 +232,10 @@ def run_all_scenarios(pg_url: str, iteration: int) -> None:
     repo = JobQueueRepository(policy=policy, registry=treg)
     svc = JobLifecycleService(policy=policy, registry=treg)
     cleanup_authorized = False
+    created_role_name: str | None = None
 
     try:
-        with admin_engine.connect() as conn:
-            actual_db = str(conn.execute(text("SELECT current_database()")).scalar_one())
-            assert actual_db == parsed.database
+        verify_disposable_target(admin_engine, expected_database=expected_db)
         cleanup_authorized = True
 
         with tempfile.TemporaryDirectory(prefix=f"vf042a-pg17-r{iteration}-") as tmp:
@@ -574,25 +671,26 @@ def run_all_scenarios(pg_url: str, iteration: int) -> None:
                 )
                 db.commit()
 
+            role_name, role_pw = _generate_unique_restricted_role()
+            restricted_url = parsed.set(
+                username=role_name, password=role_pw
+            ).render_as_string(hide_password=False)
+
             with admin_engine.begin() as conn:
+                # Strict CREATE ROLE (never IF NOT EXISTS): refuses to touch any pre-existing role.
                 conn.execute(
                     text(
-                        f"""
-                        DO $$
-                        BEGIN
-                            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RESTRICTED_ROLE}') THEN
-                                CREATE ROLE {RESTRICTED_ROLE} LOGIN PASSWORD '{RESTRICTED_PW}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-                            END IF;
-                        END $$;
-                        """
+                        f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
                     )
                 )
-                conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {RESTRICTED_ROLE}"))
-                conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {RESTRICTED_ROLE}"))
-                conn.execute(text(f"GRANT SELECT (id, owner_id, status, version) ON channels TO {RESTRICTED_ROLE}"))
-                conn.execute(text(f"GRANT SELECT ON channel_settings TO {RESTRICTED_ROLE}"))
-                conn.execute(text(f"GRANT SELECT, INSERT, UPDATE ON jobs, job_attempts, worker_heartbeats TO {RESTRICTED_ROLE}"))
-                conn.execute(text(f"GRANT INSERT ON audit_logs TO {RESTRICTED_ROLE}"))
+                created_role_name = role_name
+                conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role_name}"))
+                conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {role_name}"))
+                conn.execute(text(f"GRANT SELECT (id, owner_id, status, version) ON channels TO {role_name}"))
+                conn.execute(text(f"GRANT SELECT ON channel_settings TO {role_name}"))
+                conn.execute(text(f"GRANT SELECT, INSERT, UPDATE ON jobs, job_attempts, worker_heartbeats TO {role_name}"))
+                conn.execute(text(f"GRANT INSERT ON audit_logs TO {role_name}"))
 
             cfg7 = _settings(restricted_url, root / "s7", "vf-restricted")
             dbm7 = WorkerDatabaseManager(cfg7)
@@ -715,23 +813,26 @@ def run_all_scenarios(pg_url: str, iteration: int) -> None:
         if cleanup_authorized:
             _truncate_all(admin_engine)
     finally:
+        cleanup_error: Exception | None = None
         if cleanup_authorized:
-            with admin_engine.begin() as conn:
-                conn.execute(
-                    text(
-                        f"""
-                        DO $$
-                        BEGIN
-                            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RESTRICTED_ROLE}') THEN
-                                REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {RESTRICTED_ROLE};
-                                REVOKE ALL ON SCHEMA public FROM {RESTRICTED_ROLE};
-                                DROP ROLE {RESTRICTED_ROLE};
-                            END IF;
-                        END $$;
-                        """
-                    )
-                )
+            try:
+                _truncate_all(admin_engine)
+            except Exception as exc:
+                cleanup_error = exc
+            if created_role_name is not None and _SAFE_ROLE_REGEX.fullmatch(created_role_name):
+                try:
+                    with admin_engine.begin() as conn:
+                        conn.execute(
+                            text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {created_role_name}")
+                        )
+                        conn.execute(text(f"REVOKE ALL ON SCHEMA public FROM {created_role_name}"))
+                        conn.execute(text(f"DROP ROLE {created_role_name}"))
+                except Exception as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
         admin_engine.dispose()
+        if cleanup_error is not None and sys.exc_info()[0] is None:
+            raise cleanup_error
 
 
 def main() -> int:

@@ -83,9 +83,12 @@ from worker.exceptions import (
 from worker.logging import log_worker_event
 from worker.registry import JobHandler, JobHandlerRegistry
 from worker.subprocess_entry import (
+    ALLOWED_TEST_FACTORY_MODULES,
     MAX_IPC_INIT_BYTES,
     MAX_IPC_LINE_BYTES,
+    TRUSTED_HANDLER_FACTORIES,
     build_isolated_subprocess_env,
+    resolve_trusted_handler_factory,
 )
 from worker.workspace import AttemptWorkspaceManager
 
@@ -99,6 +102,26 @@ _FORBIDDEN_HANDLER_ATTR_TYPES = (
     SecretStr,
     WorkerLeaseProof,
 )
+
+_SENSITIVE_CONFIG_KEY_TOKENS: tuple[str, ...] = (
+    "database_url",
+    "dsn",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "credential",
+    "authorization",
+    "private_key",
+    "cookie",
+    "lease_token",
+)
+
+_STDIN_WRITE_CHUNK_BYTES = 4096
+_MAX_SENSITIVE_INSPECT_DEPTH = 12
+_MAX_SENSITIVE_INSPECT_NODES = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,16 +199,154 @@ class _HandlerOutcome:
     failure_kind: str = FailureKind.TRANSIENT.value
 
 
-def _serialize_isolated_handler(handler: JobHandler) -> str:
-    """Validate that a handler contains no forbidden runtime secrets/sessions and serialize it."""
-    raw_dict = getattr(handler, "__dict__", None)
-    if isinstance(raw_dict, dict):
-        for attr_name, attr_val in raw_dict.items():
-            if isinstance(attr_val, _FORBIDDEN_HANDLER_ATTR_TYPES):
+def _is_sensitive_key_name(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    return any(tok in normalized for tok in _SENSITIVE_CONFIG_KEY_TOKENS)
+
+
+def _validate_handler_has_no_sensitive_state(handler: Any) -> None:
+    """Recursively inspect a handler object graph and reject nested sensitive runtime state.
+
+    Traverses instance ``__dict__``, ``__slots__``, mappings, sequences, sets,
+    and function closure cells with cycle protection and bounded node/depth caps
+    so nested ``WorkerSettings``, ``SecretStr``, DB sessions/engines, lease
+    tokens, and credential-bearing dicts can never cross IPC boundaries.
+    """
+    visited: set[int] = set()
+    stack: list[tuple[Any, int, str]] = [(handler, 0, "handler")]
+    nodes_inspected = 0
+
+    while stack:
+        current, depth, path_label = stack.pop()
+        if current is None or isinstance(current, (bool, int, float, bytes, bytearray)):
+            continue
+        if isinstance(current, _FORBIDDEN_HANDLER_ATTR_TYPES):
+            raise PermanentHandlerError(
+                f"Handler state at '{path_label}' contains non-isolatable type "
+                f"'{type(current).__name__}'.",
+                error_code="handler_not_isolatable",
+            )
+        if isinstance(current, str):
+            lowered = current.lower()
+            if "postgresql://" in lowered or "postgresql+psycopg://" in lowered:
                 raise PermanentHandlerError(
-                    f"Handler attribute '{attr_name}' holds non-isolatable runtime state.",
+                    f"Handler state at '{path_label}' contains a database connection URL.",
                     error_code="handler_not_isolatable",
                 )
+            continue
+
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        nodes_inspected += 1
+        if nodes_inspected > _MAX_SENSITIVE_INSPECT_NODES or depth > _MAX_SENSITIVE_INSPECT_DEPTH:
+            raise PermanentHandlerError(
+                "Handler state graph exceeded safe isolation inspection limits.",
+                error_code="handler_not_isolatable",
+            )
+
+        if isinstance(current, dict):
+            for k, v in current.items():
+                if isinstance(k, str) and _is_sensitive_key_name(k):
+                    raise PermanentHandlerError(
+                        f"Handler mapping at '{path_label}' contains sensitive key '{k}'.",
+                        error_code="handler_not_isolatable",
+                    )
+                stack.append((k, depth + 1, f"{path_label}.<key>"))
+                stack.append((v, depth + 1, f"{path_label}[{k!r}]"))
+            continue
+
+        if isinstance(current, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(current):
+                stack.append((item, depth + 1, f"{path_label}[{idx}]"))
+            continue
+
+        # Skip class/type objects (e.g. Pydantic model classes) and modules.
+        if isinstance(current, type):
+            continue
+
+        # Inspect function closures if a handler attaches callable attributes.
+        closure = getattr(current, "__closure__", None)
+        if isinstance(closure, tuple):
+            for idx, cell in enumerate(closure):
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    continue
+                stack.append((cell_val, depth + 1, f"{path_label}.__closure__[{idx}]"))
+
+        obj_dict = getattr(current, "__dict__", None)
+        if isinstance(obj_dict, dict):
+            for attr_name, attr_val in obj_dict.items():
+                if isinstance(attr_name, str) and _is_sensitive_key_name(attr_name):
+                    raise PermanentHandlerError(
+                        f"Handler attribute '{path_label}.{attr_name}' has a sensitive name.",
+                        error_code="handler_not_isolatable",
+                    )
+                stack.append((attr_val, depth + 1, f"{path_label}.{attr_name}"))
+
+        for cls in type(current).__mro__:
+            slots = cls.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for slot_name in slot_names:
+                if not isinstance(slot_name, str) or slot_name in {"__dict__", "__weakref__"}:
+                    continue
+                if _is_sensitive_key_name(slot_name):
+                    raise PermanentHandlerError(
+                        f"Handler slot '{path_label}.{slot_name}' has a sensitive name.",
+                        error_code="handler_not_isolatable",
+                    )
+                if hasattr(current, slot_name):
+                    stack.append((getattr(current, slot_name), depth + 1, f"{path_label}.{slot_name}"))
+
+
+@dataclass(frozen=True, slots=True)
+class _IsolatedHandlerSpec:
+    """Validated child-side handler specification preferring static allowlisted factories."""
+
+    handler_factory_id: str | None = None
+    test_factory_module: str | None = None
+    handler_b64: str | None = None
+
+
+def _prepare_isolated_handler_spec(
+    handler: JobHandler,
+    *,
+    is_production: bool,
+) -> _IsolatedHandlerSpec:
+    """Validate handler state and resolve a static child-side factory (or safe non-prod fallback)."""
+    # Always inspect the handler object graph deeply, even if a factory ID is declared.
+    _validate_handler_has_no_sensitive_state(handler)
+
+    factory_id = getattr(handler, "handler_factory_id", None)
+    if isinstance(factory_id, str) and factory_id.strip():
+        clean_id = factory_id.strip()
+        if clean_id in TRUSTED_HANDLER_FACTORIES:
+            return _IsolatedHandlerSpec(handler_factory_id=clean_id)
+        if not is_production:
+            mod_name = type(handler).__module__
+            if mod_name in ALLOWED_TEST_FACTORY_MODULES:
+                # Verify factory resolves cleanly before spawning child.
+                resolve_trusted_handler_factory(clean_id, test_factory_module=mod_name)
+                return _IsolatedHandlerSpec(
+                    handler_factory_id=clean_id,
+                    test_factory_module=mod_name,
+                )
+        raise PermanentHandlerError(
+            f"Handler factory '{clean_id}' is not in the trusted static allowlist.",
+            error_code="handler_not_isolatable",
+        )
+
+    if is_production:
+        raise PermanentHandlerError(
+            "Production isolated execution requires an allowlisted static handler_factory_id.",
+            error_code="handler_not_isolatable",
+        )
+
     try:
         blob = pickle.dumps(handler)
     except Exception:
@@ -199,7 +360,16 @@ def _serialize_isolated_handler(handler: JobHandler) -> str:
             "Serialized handler exceeded maximum allowed IPC initialization size.",
             error_code="handler_not_isolatable",
         )
-    return encoded
+    return _IsolatedHandlerSpec(handler_b64=encoded)
+
+
+def _serialize_isolated_handler(handler: JobHandler) -> str:
+    """Deeply validate and serialize a non-production handler (retained for unit tests)."""
+    spec = _prepare_isolated_handler_spec(handler, is_production=False)
+    if spec.handler_b64 is not None:
+        return spec.handler_b64
+    blob = pickle.dumps(handler)
+    return base64.b64encode(blob).decode("ascii")
 
 
 def _classify_exception(exc: Exception) -> _HandlerOutcome:
@@ -693,9 +863,12 @@ class JobExecutor:
             validated_input = self._registry.validate_input(
                 claimed.job_type, claimed.input_payload
             )
-            serialized_handler_b64: str | None = None
+            isolated_handler_spec: _IsolatedHandlerSpec | None = None
             if self._execution_mode == "subprocess":
-                serialized_handler_b64 = _serialize_isolated_handler(handler)
+                isolated_handler_spec = _prepare_isolated_handler_spec(
+                    handler,
+                    is_production=self._settings.is_production,
+                )
         except WorkerError as exc:
             classified = _classify_exception(exc)
             res = self._finalize_failure(
@@ -825,7 +998,7 @@ class JobExecutor:
         try:
             # Step 10: Execute handler outside any DB transaction with independent supervision.
             if self._execution_mode == "subprocess":
-                assert serialized_handler_b64 is not None
+                assert isolated_handler_spec is not None
                 (
                     handler_outcome,
                     timed_out,
@@ -833,7 +1006,7 @@ class JobExecutor:
                     process_terminated,
                     execution_still_alive,
                 ) = self._run_supervised_subprocess(
-                    serialized_handler_b64=serialized_handler_b64,
+                    handler_spec=isolated_handler_spec,
                     validated_input_dict=validated_input.model_dump(mode="json"),
                     claimed=claimed,
                     attempt_dir=attempt_dir,
@@ -1346,7 +1519,7 @@ class JobExecutor:
     def _run_supervised_subprocess(
         self,
         *,
-        serialized_handler_b64: str,
+        handler_spec: _IsolatedHandlerSpec,
         validated_input_dict: dict[str, Any],
         claimed: ClaimedJob,
         attempt_dir: Path,
@@ -1360,19 +1533,24 @@ class JobExecutor:
         shutdown_requested_mono_fn: Callable[[], float | None] | None,
         signal_cancel: Callable[[], None],
     ) -> tuple[_HandlerOutcome | None, bool, bool, bool, bool]:
+        init_obj: dict[str, Any] = {
+            "validated_input_dict": validated_input_dict,
+            "job_id": str(claimed.job_id),
+            "channel_id": str(claimed.channel_id),
+            "attempt_id": str(claimed.attempt_id),
+            "attempt_number": claimed.attempt_number,
+            "job_type": claimed.job_type,
+            "temp_dir_str": str(attempt_dir),
+            "execution_deadline_at": claimed.execution_deadline_at.isoformat(),
+        }
+        if handler_spec.handler_factory_id is not None:
+            init_obj["handler_factory_id"] = handler_spec.handler_factory_id
+        elif handler_spec.handler_b64 is not None:
+            init_obj["handler_b64"] = handler_spec.handler_b64
+
         init_payload = (
             json.dumps(
-                {
-                    "handler_b64": serialized_handler_b64,
-                    "validated_input_dict": validated_input_dict,
-                    "job_id": str(claimed.job_id),
-                    "channel_id": str(claimed.channel_id),
-                    "attempt_id": str(claimed.attempt_id),
-                    "attempt_number": claimed.attempt_number,
-                    "job_type": claimed.job_type,
-                    "temp_dir_str": str(attempt_dir),
-                    "execution_deadline_at": claimed.execution_deadline_at.isoformat(),
-                },
+                init_obj,
                 separators=(",", ":"),
                 ensure_ascii=False,
             )
@@ -1396,6 +1574,8 @@ class JobExecutor:
         isolated_env = build_isolated_subprocess_env(
             attempt_dir=attempt_dir,
             worker_root_dir=WORKER_ROOT_DIR,
+            allow_pickled_handler=handler_spec.handler_b64 is not None,
+            test_factory_module=handler_spec.test_factory_module,
         )
 
         try:
@@ -1425,19 +1605,44 @@ class JobExecutor:
         stdin_pipe = proc.stdin
         stdout_pipe = proc.stdout
         stderr_pipe = proc.stderr
-        stdin_lock = threading.Lock()
-        cancel_sent = [False]
+
+        # Asynchronous non-blocking stdin writer thread: prevents large init payloads
+        # or a non-reading child from ever blocking the main supervision loop!
+        init_sent_event = threading.Event()
+        stop_stdin_writer = threading.Event()
+        child_cancel_trigger = threading.Event()
+
+        def _stdin_writer_loop() -> None:
+            try:
+                view = memoryview(init_payload)
+                offset = 0
+                total_len = len(view)
+                while offset < total_len:
+                    if stop_stdin_writer.is_set():
+                        return
+                    chunk = view[offset : offset + _STDIN_WRITE_CHUNK_BYTES]
+                    stdin_pipe.write(chunk)
+                    offset += len(chunk)
+                stdin_pipe.flush()
+                init_sent_event.set()
+
+                # Wait without holding any lock until cancellation or writer shutdown.
+                while not stop_stdin_writer.is_set():
+                    if child_cancel_trigger.wait(timeout=0.05):
+                        if not stop_stdin_writer.is_set():
+                            stdin_pipe.write(b"CANCEL\n")
+                            stdin_pipe.flush()
+                        return
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
 
         def _send_cancel_to_child() -> None:
-            with stdin_lock:
-                if cancel_sent[0]:
-                    return
-                cancel_sent[0] = True
-                try:
-                    stdin_pipe.write(b"CANCEL\n")
-                    stdin_pipe.flush()
-                except (OSError, ValueError):
-                    pass
+            child_cancel_trigger.set()
 
         outcome_lock = threading.Lock()
         terminal_outcome: list[_HandlerOutcome] = []
@@ -1525,6 +1730,11 @@ class JobExecutor:
             except (OSError, ValueError):
                 pass
 
+        stdin_thread = threading.Thread(
+            target=_stdin_writer_loop,
+            name=f"vf-ipc-in-{claimed.job_id.hex[:8]}",
+            daemon=True,
+        )
         stdout_thread = threading.Thread(
             target=_read_stdout_loop,
             name=f"vf-ipc-out-{claimed.job_id.hex[:8]}",
@@ -1535,30 +1745,28 @@ class JobExecutor:
             name=f"vf-ipc-err-{claimed.job_id.hex[:8]}",
             daemon=True,
         )
+        stdin_thread.start()
         stdout_thread.start()
         stderr_thread.start()
-
-        # Write init payload line to child stdin (keeping stdin open for instant CANCEL signal).
-        try:
-            with stdin_lock:
-                stdin_pipe.write(init_payload)
-                stdin_pipe.flush()
-        except (OSError, ValueError):
-            pass
 
         timed_out = False
         shutdown_aborted = False
         process_terminated = False
         shutdown_grace_deadline_mono: float | None = None
+        init_cancel_deadline_mono: float | None = None
 
         def _force_terminate_subprocess() -> bool:
             signal_cancel()
             _send_cancel_to_child()
-            try:
-                proc.wait(timeout=self._terminate_grace)
-                return False
-            except subprocess.TimeoutExpired:
-                pass
+            # If child has NOT even consumed init_payload yet, do not wait for
+            # cooperative cancel over a blocked stdin pipe — terminate immediately!
+            if init_sent_event.is_set():
+                try:
+                    proc.wait(timeout=self._terminate_grace)
+                    return False
+                except subprocess.TimeoutExpired:
+                    pass
+            stop_stdin_writer.set()
             try:
                 proc.terminate()
                 proc.wait(timeout=min(2.0, self._terminate_grace))
@@ -1576,6 +1784,20 @@ class JobExecutor:
             while proc.poll() is None:
                 if cancel_event.is_set():
                     _send_cancel_to_child()
+                    if not init_sent_event.is_set():
+                        if init_cancel_deadline_mono is None:
+                            init_cancel_deadline_mono = self._monotonic() + self._terminate_grace
+                        elif self._monotonic() >= init_cancel_deadline_mono:
+                            process_terminated = _force_terminate_subprocess()
+                            _set_terminal_outcome(
+                                _HandlerOutcome(
+                                    kind="cancelled",
+                                    error_code="handler_cancelled",
+                                    error_message="Job cancelled before subprocess finished initialization.",
+                                    failure_kind="cancelled",
+                                )
+                            )
+                            break
 
                 now_mono = self._monotonic()
                 with state.lock:
@@ -1668,21 +1890,19 @@ class JobExecutor:
 
             return outcome, timed_out, shutdown_aborted, process_terminated, still_alive
         finally:
+            stop_stdin_writer.set()
+            child_cancel_trigger.set()
             if proc.poll() is None:
                 try:
                     proc.kill()
                     proc.wait(timeout=2.0)
                 except OSError:
                     pass
-            with stdin_lock:
-                try:
-                    stdin_pipe.close()
-                except OSError:
-                    pass
-            for pipe in (stdout_pipe, stderr_pipe):
+            stdin_thread.join(timeout=1.0)
+            for pipe in (stdin_pipe, stdout_pipe, stderr_pipe):
                 try:
                     pipe.close()
-                except OSError:
+                except (OSError, ValueError, RuntimeError):
                     pass
             stdout_thread.join(timeout=1.0)
             stderr_thread.join(timeout=1.0)
