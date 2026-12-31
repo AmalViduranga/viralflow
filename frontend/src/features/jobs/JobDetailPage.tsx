@@ -30,6 +30,7 @@ import {
 import { CancelJobDialog, RetryJobDialog } from "@/features/jobs/JobActionDialogs";
 import {
   computeJobDurationMs,
+  evaluateJobRetryEligibility,
   formatDurationMs,
   formatJobApiError,
   formatJobTimestampLocal,
@@ -41,9 +42,10 @@ import {
   isJobRetryable,
   JOB_ATTEMPT_STATUS_META,
   JOB_STATUS_META,
+  resolveMockCapabilityState,
   safeFormatJson,
 } from "@/features/jobs/jobFormatters";
-import { useJobDetail } from "@/features/jobs/useJobs";
+import { useJobDetail, useJobsSummary } from "@/features/jobs/useJobs";
 import { ACTIVE_JOBS_POLL_INTERVAL_MS, useJobsPolling } from "@/features/jobs/useJobsPolling";
 import { useActiveChannel } from "@/hooks/useActiveChannel";
 import { isApiError } from "@/services/apiError";
@@ -115,6 +117,22 @@ export function JobDetailPage({
   const isValidJobId = Boolean(jobId && UUID_PATTERN.test(jobId));
   const detailQuery = useJobDetail(isValidJobId ? jobId : undefined, jobsApi);
   const job = detailQuery.data;
+
+  // Query backend mock capability ONLY when viewing a terminal retryable simulated job.
+  // Reuses the cached workspace summary when navigating from /jobs, uses non-extending
+  // requests on direct URL loads, and never polls on idle.
+  const shouldCheckMockCapability = Boolean(job && job.is_simulated && isJobRetryable(job.status));
+  const mockCapabilityQuery = useJobsSummary(null, {
+    api: jobsApi,
+    enabled: shouldCheckMockCapability,
+    backgroundPollDefault: true,
+    staleTime: 30_000,
+  });
+  const mockCapability = resolveMockCapabilityState({
+    summary: mockCapabilityQuery.data,
+    isError: mockCapabilityQuery.isError,
+    isPlaceholderData: mockCapabilityQuery.isPlaceholderData,
+  });
 
   const [copiedId, setCopiedId] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
@@ -267,9 +285,26 @@ export function JobDetailPage({
 
   const statusMeta = JOB_STATUS_META[job.status];
   const canCancel = isJobCancellable(job.status);
-  const canRetry = isJobRetryable(job.status);
+  const retryEligibility = evaluateJobRetryEligibility(job, { mockCapability });
+  const canRetry = retryEligibility.allowed;
+  const showSimulatedRetryBlockedNote =
+    job.is_simulated &&
+    isJobRetryable(job.status) &&
+    !retryEligibility.allowed &&
+    !mockCapabilityQuery.isLoading;
   const durationMs = computeJobDurationMs(job.started_at, job.completed_at);
   const showProgressBar = job.status === "running" || job.status === "cancel_requested";
+
+  async function handleManualRefresh() {
+    if (!polling.isOnline) {
+      return;
+    }
+    if (shouldCheckMockCapability) {
+      await Promise.all([detailQuery.refetch(), mockCapabilityQuery.refetch()]);
+      return;
+    }
+    await detailQuery.refetch();
+  }
 
   return (
     <PageContainer
@@ -288,13 +323,17 @@ export function JobDetailPage({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={!polling.isOnline || detailQuery.isFetching}
+            disabled={!polling.isOnline || detailQuery.isFetching || mockCapabilityQuery.isFetching}
             aria-label="Refresh job details"
-            onClick={() => void detailQuery.refetch()}
+            onClick={() => void handleManualRefresh()}
             className="min-h-[44px] sm:min-h-[40px]"
           >
             <RefreshCw
-              className={detailQuery.isFetching ? "h-4 w-4 animate-spin" : "h-4 w-4"}
+              className={
+                detailQuery.isFetching || mockCapabilityQuery.isFetching
+                  ? "h-4 w-4 animate-spin"
+                  : "h-4 w-4"
+              }
               aria-hidden="true"
             />
             <span>Refresh</span>
@@ -364,6 +403,19 @@ export function JobDetailPage({
             <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>Showing last loaded state. Reconnect to refresh this job.</span>
           </div>
+        </Alert>
+      )}
+
+      {showSimulatedRetryBlockedNote && retryEligibility.message && (
+        <Alert
+          variant="info"
+          title={
+            retryEligibility.reason === "mock_disabled"
+              ? "Simulated retry disabled"
+              : "Simulated retry unavailable"
+          }
+        >
+          {retryEligibility.message}
         </Alert>
       )}
 
@@ -729,11 +781,12 @@ export function JobDetailPage({
       <RetryJobDialog
         job={retryDialogOpen ? job : null}
         isChannelArchived={isChannelArchived}
+        mockCapability={mockCapability}
         api={jobsApi}
         onClose={() => setRetryDialogOpen(false)}
         onSuccess={handleRetrySuccess}
         onRefreshJob={async () => {
-          await detailQuery.refetch();
+          await handleManualRefresh();
         }}
       />
     </PageContainer>

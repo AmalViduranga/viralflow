@@ -1233,13 +1233,21 @@ class JobExecutor:
                     failure_kind=FailureKind.TRANSIENT.value,
                 )
 
-            return self._finalize_failure(
+            res = self._finalize_failure(
                 claimed=claimed,
                 proof=proof,
                 error_code=handler_outcome.error_code or "handler_error",
                 error_message=handler_outcome.error_message or "Job execution failed.",
                 failure_kind=handler_outcome.failure_kind,
             )
+            if (
+                res.outcome == "lease_lost"
+                and handler_outcome.failure_kind == FailureKind.TIMEOUT.value
+            ):
+                recovered_res = self._recover_timed_out_job_immediately(claimed)
+                if recovered_res is not None:
+                    res = recovered_res
+            return res
         finally:
             stop_supervision.set()
             wake_heartbeat.set()
@@ -1271,13 +1279,26 @@ class JobExecutor:
                 db.commit()
             for item in sweep.items:
                 if item.job_id == claimed.job_id and item.attempt_id == claimed.attempt_id:
+                    if item.new_status == "cancelled":
+                        return JobExecutionResult(
+                            job_id=claimed.job_id,
+                            attempt_id=claimed.attempt_id,
+                            job_type=claimed.job_type,
+                            outcome="cancelled",
+                            final_job_status=item.new_status,
+                            error_code="lease_expired_during_cancel",
+                        )
                     return JobExecutionResult(
                         job_id=claimed.job_id,
                         attempt_id=claimed.attempt_id,
                         job_type=claimed.job_type,
                         outcome="timed_out",
                         final_job_status=item.new_status,
-                        error_code="execution_timeout",
+                        error_code=(
+                            "execution_timeout"
+                            if item.attempt_outcome == "timed_out"
+                            else "worker_lease_expired"
+                        ),
                     )
             return None
         except (
@@ -1864,6 +1885,14 @@ class JobExecutor:
                     failures = state.consecutive_hb_failures
                     draining_requested = state.draining_requested
 
+                # If lease was not already lost/aborted before the hard execution
+                # deadline, classify reaching hard_deadline as timeout BEFORE
+                # checking hb_dead (which may have exited cleanly at deadline).
+                if not lease_lost and not self_aborted and now_mono >= hard_deadline:
+                    timed_out = True
+                    process_terminated = _force_terminate_subprocess()
+                    break
+
                 # Independent lease safety check (protects against blocked FIRST renewal,
                 # slow renewals, DB disconnects, and dead heartbeat threads).
                 hb_dead = not hb_thread.is_alive()
@@ -1876,11 +1905,6 @@ class JobExecutor:
                     with state.lock:
                         state.self_aborted_lease_margin = True
                     self_aborted = True
-
-                if now_mono >= hard_deadline:
-                    timed_out = True
-                    process_terminated = _force_terminate_subprocess()
-                    break
 
                 if lease_lost or self_aborted:
                     process_terminated = _force_terminate_subprocess()
@@ -2030,6 +2054,12 @@ class JobExecutor:
                 failures = state.consecutive_hb_failures
                 draining_requested = state.draining_requested
 
+            if not lease_lost and not self_aborted and now_mono >= hard_deadline:
+                timed_out = True
+                signal_cancel()
+                exec_thread.join(timeout=self._terminate_grace)
+                break
+
             hb_dead = not hb_thread.is_alive()
             if self._is_lease_unsafe(
                 now_mono=now_mono,
@@ -2042,12 +2072,6 @@ class JobExecutor:
                 self_aborted = True
 
             if lease_lost or self_aborted:
-                signal_cancel()
-                exec_thread.join(timeout=self._terminate_grace)
-                break
-
-            if now_mono >= hard_deadline:
-                timed_out = True
                 signal_cancel()
                 exec_thread.join(timeout=self._terminate_grace)
                 break

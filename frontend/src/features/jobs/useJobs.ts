@@ -91,11 +91,13 @@ export function useJobsSummary(
     readonly api?: JobsApiClient;
     readonly enabled?: boolean;
     readonly backgroundPollDefault?: boolean;
+    readonly staleTime?: number;
   },
 ) {
   const api = options?.api ?? defaultJobsApi;
   const enabled = options?.enabled ?? true;
   const backgroundPollDefault = options?.backgroundPollDefault ?? false;
+  const staleTime = options?.staleTime ?? 0;
   const { handleUnauthorized } = useAuth();
   const nextBackgroundPollRef = useRef(false);
 
@@ -117,7 +119,7 @@ export function useJobsSummary(
         throw error;
       }
     },
-    staleTime: 0,
+    staleTime,
   });
 
   const backgroundRefetch = useCallback(async () => {

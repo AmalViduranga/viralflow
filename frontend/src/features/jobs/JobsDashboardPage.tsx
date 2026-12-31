@@ -27,6 +27,7 @@ import { CancelJobDialog, RetryJobDialog } from "@/features/jobs/JobActionDialog
 import { MockJobDialog } from "@/features/jobs/MockJobDialog";
 import {
   countPollingEligibleJobs,
+  evaluateJobRetryEligibility,
   formatJobApiError,
   formatJobTimestampCompact,
   formatJobTimestampLocal,
@@ -35,11 +36,11 @@ import {
   formatShortJobId,
   getBrowserTimezoneName,
   isJobCancellable,
-  isJobRetryable,
   JOB_SORT_OPTIONS,
   JOB_STATUS_META,
   localDateEndToUtcIso,
   localDateStartToUtcIso,
+  resolveMockCapabilityState,
 } from "@/features/jobs/jobFormatters";
 import { useJobsList, useJobsSummary } from "@/features/jobs/useJobs";
 import { ACTIVE_JOBS_POLL_INTERVAL_MS, useJobsPolling } from "@/features/jobs/useJobsPolling";
@@ -158,19 +159,14 @@ export function JobsDashboardPage({
       : undefined;
 
   // Strictly non-production dev-only mock job capability gate driven by fresh
-  // authoritative backend summary data (hidden whenever unavailable, stale,
-  // errored, disabled, or explicitly restricted by production frontend env).
-  const isFrontendProductionLocked =
-    String((import.meta.env as Record<string, unknown>).VITE_APP_ENV ?? "")
-      .trim()
-      .toLowerCase() === "production";
-  const mockJobsEnabled = Boolean(
-    !isFrontendProductionLocked &&
-    scopedSummary &&
-    !summaryQuery.isError &&
-    !summaryQuery.isPlaceholderData &&
-    scopedSummary.mock_jobs_enabled === true,
-  );
+  // authoritative scoped backend summary data (fails closed whenever unavailable,
+  // errored, placeholder, disabled, or restricted by production frontend env).
+  const mockCapability = resolveMockCapabilityState({
+    summary: scopedSummary,
+    isError: summaryQuery.isError,
+    isPlaceholderData: summaryQuery.isPlaceholderData,
+  });
+  const mockJobsEnabled = mockCapability === "enabled";
 
   const summaryCounts = scopedSummary?.counts_by_status ?? listQuery.data?.counts_by_status;
   // Owner-approved Issue #49 Neon-safe polling eligibility:
@@ -871,7 +867,7 @@ export function JobsDashboardPage({
                     {items.map((job) => {
                       const statusMeta = JOB_STATUS_META[job.status];
                       const canCancel = isJobCancellable(job.status);
-                      const canRetry = isJobRetryable(job.status);
+                      const canRetry = evaluateJobRetryEligibility(job, { mockCapability }).allowed;
                       const showProgress =
                         job.status === "running" || job.status === "cancel_requested";
                       return (
@@ -1042,7 +1038,7 @@ export function JobsDashboardPage({
                 {items.map((job) => {
                   const statusMeta = JOB_STATUS_META[job.status];
                   const canCancel = isJobCancellable(job.status);
-                  const canRetry = isJobRetryable(job.status);
+                  const canRetry = evaluateJobRetryEligibility(job, { mockCapability }).allowed;
                   const showProgress =
                     job.status === "running" || job.status === "cancel_requested";
                   return (
@@ -1210,6 +1206,7 @@ export function JobsDashboardPage({
           selectedChannel?.id === retryTargetJob?.channel_id &&
           selectedChannel?.status === "archived"
         }
+        mockCapability={mockCapability}
         api={jobsApi}
         onClose={() => setRetryTargetId(null)}
         onSuccess={handleRetrySuccess}

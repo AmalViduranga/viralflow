@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import threading
 import time
-from typing import Any
+from typing import Any, Never
 import uuid
 
 from pydantic import BaseModel, ConfigDict
@@ -70,7 +70,7 @@ class PicklableHangingHandler:
     output_model = EchoOutput
     is_simulated = False
 
-    def execute(self, payload: EchoInput, context: ExecutionContext) -> EchoOutput:
+    def execute(self, payload: EchoInput, context: ExecutionContext) -> Never:
         marker = context.temp_dir / "started.flag"
         marker.write_text("running", encoding="utf-8")
         context.report_progress(15, "hanging intentionally")

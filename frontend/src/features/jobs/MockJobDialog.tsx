@@ -12,6 +12,7 @@ import {
 import { useEnqueueMockJobMutation } from "@/features/jobs/useJobs";
 import { useActiveChannel } from "@/hooks/useActiveChannel";
 import { useSensitivePwaLock } from "@/hooks/usePwa";
+import { cn } from "@/lib/cn";
 import { isApiError } from "@/services/apiError";
 import type { JobsApiClient } from "@/services/jobsApi";
 import type {
@@ -30,8 +31,20 @@ export interface MockJobDialogProps {
   readonly onSuccess: (result: JobSubmissionResponse) => void;
 }
 
+type MockFieldKey = "channelId" | "stepDelay" | "label" | "maxAttempts" | "timeoutSeconds";
+type MockFieldErrors = Partial<Record<MockFieldKey, string>>;
+
 // eslint-disable-next-line no-control-regex -- intentionally detects ASCII control characters
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+
+function parseStrictWholeNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
 
 function MockJobDialogContent({
   mockJobsEnabled,
@@ -71,7 +84,8 @@ function MockJobDialogContent({
   const [maxAttemptsInput, setMaxAttemptsInput] = useState<string>("3");
   const [timeoutSecondsInput, setTimeoutSecondsInput] = useState<string>("60");
   const [label, setLabel] = useState<string>("");
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<MockFieldErrors>({});
+  const [formError, setFormError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Stable idempotency key per canonical submission signature so retrying after an
@@ -80,15 +94,28 @@ function MockJobDialogContent({
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
+  const channelSelectRef = useRef<HTMLSelectElement>(null);
+  const stepDelayInputRef = useRef<HTMLInputElement>(null);
+  const labelInputRef = useRef<HTMLInputElement>(null);
+  const maxAttemptsInputRef = useRef<HTMLInputElement>(null);
+  const timeoutSecondsInputRef = useRef<HTMLInputElement>(null);
+
   const titleId = useId();
   const descriptionId = useId();
   const channelSelectId = useId();
+  const channelErrorId = useId();
   const jobTypeSelectId = useId();
+  const jobTypeHelpId = useId();
   const scenarioSelectId = useId();
+  const scenarioHelpId = useId();
   const stepDelayId = useId();
+  const stepDelayErrorId = useId();
   const labelInputId = useId();
+  const labelErrorId = useId();
   const maxAttemptsId = useId();
+  const maxAttemptsErrorId = useId();
   const timeoutSecondsId = useId();
+  const timeoutSecondsErrorId = useId();
 
   useEffect(() => {
     previousFocusRef.current =
@@ -121,6 +148,18 @@ function MockJobDialogContent({
     [scenario],
   );
 
+  function clearFieldError(field: MockFieldKey) {
+    setFieldErrors((prev) => {
+      if (!prev[field]) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+    setFormError(null);
+  }
+
   function handleScenarioChange(nextScenario: MockPipelineScenario) {
     setScenario(nextScenario);
     const meta = MOCK_PIPELINE_SCENARIO_OPTIONS.find((item) => item.value === nextScenario);
@@ -129,55 +168,87 @@ function MockJobDialogContent({
       setMaxAttemptsInput(String(meta.defaultMaxAttempts));
       setTimeoutSecondsInput(String(meta.defaultTimeoutSeconds));
     }
-    setValidationError(null);
+    setFieldErrors({});
+    setFormError(null);
     setSubmitError(null);
+  }
+
+  function focusFirstInvalidField(errors: MockFieldErrors) {
+    const orderedRefs: readonly {
+      readonly key: MockFieldKey;
+      readonly ref: { readonly current: HTMLElement | null };
+    }[] = [
+      { key: "channelId", ref: channelSelectRef },
+      { key: "stepDelay", ref: stepDelayInputRef },
+      { key: "label", ref: labelInputRef },
+      { key: "maxAttempts", ref: maxAttemptsInputRef },
+      { key: "timeoutSeconds", ref: timeoutSecondsInputRef },
+    ];
+    for (const item of orderedRefs) {
+      if (errors[item.key] && item.ref.current) {
+        item.ref.current.focus();
+        return;
+      }
+    }
   }
 
   function validateForm():
     | { readonly ok: true; readonly request: Omit<EnqueueMockJobRequest, "idempotency_key"> }
-    | { readonly ok: false; readonly message: string } {
+    | {
+        readonly ok: false;
+        readonly formError?: string;
+        readonly fieldErrors: MockFieldErrors;
+      } {
     if (!mockJobsEnabled) {
-      return { ok: false, message: "Mock jobs are disabled in this environment." };
+      return {
+        ok: false,
+        formError: "Mock jobs are disabled in this environment.",
+        fieldErrors: {},
+      };
     }
     if (!isOnline) {
-      return { ok: false, message: "Reconnect to the network before submitting a mock job." };
+      return {
+        ok: false,
+        formError: "Reconnect to the network before submitting a mock job.",
+        fieldErrors: {},
+      };
     }
+
+    const errors: MockFieldErrors = {};
+
     if (!channelId.trim()) {
-      return { ok: false, message: "Select a channel before submitting a mock job." };
+      errors.channelId = "Select a channel before submitting a mock job.";
     }
 
     const trimmedLabel = label.trim();
     if (label.length > 0 && trimmedLabel.length === 0) {
-      return { ok: false, message: "Label cannot consist only of whitespace." };
-    }
-    if (trimmedLabel.length > 80) {
-      return { ok: false, message: "Label must be 80 characters or fewer." };
-    }
-    if (CONTROL_CHAR_PATTERN.test(trimmedLabel)) {
-      return { ok: false, message: "Label must not contain control characters." };
+      errors.label = "Label cannot consist only of whitespace.";
+    } else if (trimmedLabel.length > 80) {
+      errors.label = "Label must be 80 characters or fewer.";
+    } else if (CONTROL_CHAR_PATTERN.test(trimmedLabel)) {
+      errors.label = "Label must not contain control characters.";
     }
 
-    const parsedAttempts = Number(maxAttemptsInput);
-    if (
-      maxAttemptsInput.trim() === "" ||
-      !Number.isInteger(parsedAttempts) ||
-      parsedAttempts < 1 ||
-      parsedAttempts > 5
-    ) {
-      return { ok: false, message: "Max attempts must be a whole number between 1 and 5." };
+    const parsedAttempts = parseStrictWholeNumber(maxAttemptsInput);
+    if (parsedAttempts === null || parsedAttempts < 1 || parsedAttempts > 5) {
+      errors.maxAttempts = "Max attempts must be a whole number between 1 and 5.";
     }
 
-    const parsedTimeout = Number(timeoutSecondsInput);
-    if (
-      timeoutSecondsInput.trim() === "" ||
-      !Number.isInteger(parsedTimeout) ||
-      parsedTimeout < 5 ||
-      parsedTimeout > 300
-    ) {
-      return {
-        ok: false,
-        message: "Timeout must be a whole number between 5 and 300 seconds.",
-      };
+    const parsedTimeout = parseStrictWholeNumber(timeoutSecondsInput);
+    if (parsedTimeout === null || parsedTimeout < 5 || parsedTimeout > 300) {
+      errors.timeoutSeconds = "Timeout must be a whole number between 5 and 300 seconds.";
+    }
+
+    let parsedDelay: number | null = null;
+    if (jobType === "mock_pipeline_simulation") {
+      parsedDelay = parseStrictWholeNumber(stepDelayInput);
+      if (parsedDelay === null || parsedDelay < 0 || parsedDelay > 2000) {
+        errors.stepDelay = "Step delay must be a whole number between 0 and 2000 ms.";
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return { ok: false, fieldErrors: errors };
     }
 
     if (jobType === "mock_noop") {
@@ -186,23 +257,10 @@ function MockJobDialogContent({
         request: {
           channel_id: channelId,
           job_type: "mock_noop",
-          max_attempts: parsedAttempts,
-          timeout_seconds: parsedTimeout,
+          max_attempts: parsedAttempts!,
+          timeout_seconds: parsedTimeout!,
           input_payload: trimmedLabel ? { label: trimmedLabel } : {},
         },
-      };
-    }
-
-    const parsedDelay = Number(stepDelayInput);
-    if (
-      stepDelayInput.trim() === "" ||
-      !Number.isInteger(parsedDelay) ||
-      parsedDelay < 0 ||
-      parsedDelay > 2000
-    ) {
-      return {
-        ok: false,
-        message: "Step delay must be a whole number between 0 and 2000 ms.",
       };
     }
 
@@ -211,11 +269,11 @@ function MockJobDialogContent({
       request: {
         channel_id: channelId,
         job_type: "mock_pipeline_simulation",
-        max_attempts: parsedAttempts,
-        timeout_seconds: parsedTimeout,
+        max_attempts: parsedAttempts!,
+        timeout_seconds: parsedTimeout!,
         input_payload: {
           scenario,
-          step_delay_ms: parsedDelay,
+          step_delay_ms: parsedDelay!,
           ...(trimmedLabel ? { label: trimmedLabel } : {}),
         },
       },
@@ -228,12 +286,15 @@ function MockJobDialogContent({
       return;
     }
 
-    setValidationError(null);
+    setFieldErrors({});
+    setFormError(null);
     setSubmitError(null);
 
     const validated = validateForm();
     if (!validated.ok) {
-      setValidationError(validated.message);
+      setFieldErrors(validated.fieldErrors);
+      setFormError(validated.formError ?? null);
+      focusFirstInvalidField(validated.fieldErrors);
       return;
     }
 
@@ -264,7 +325,7 @@ function MockJobDialogContent({
     mockJobsEnabled && isOnline && eligibleChannels.length > 0 && !enqueueMutation.isPending;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4">
       <div
         className="fixed inset-0 bg-black/65 backdrop-blur-[2px]"
         aria-hidden="true"
@@ -279,27 +340,22 @@ function MockJobDialogContent({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
-        className="relative z-10 flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--vf-shadow-card)]"
+        className="relative z-10 flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--vf-shadow-card)]"
       >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="flex items-start gap-3">
-            <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-accent-surface text-accent">
-              <FlaskConical className="h-5 w-5" aria-hidden="true" />
+        {/* Compact Header */}
+        <div className="flex items-center justify-between gap-2.5 border-b border-border px-4 py-3 sm:px-5 sm:py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-surface text-accent">
+              <FlaskConical className="h-4 w-4" aria-hidden="true" />
             </span>
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2
-                  id={titleId}
-                  className="font-display text-lg font-semibold tracking-tight text-foreground"
-                >
-                  Run Mock Job
-                </h2>
-                <Badge variant="warning">Dev Only</Badge>
-              </div>
-              <p id={descriptionId} className="text-xs leading-relaxed text-foreground-secondary">
-                Simulated test job — no AI generation or publishing.
-              </p>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2
+                id={titleId}
+                className="font-display text-base font-semibold tracking-tight text-foreground sm:text-lg"
+              >
+                Run Mock Job
+              </h2>
+              <Badge variant="warning">Dev Only</Badge>
             </div>
           </div>
           <Button
@@ -322,13 +378,16 @@ function MockJobDialogContent({
           noValidate
           className="flex min-h-0 flex-1 flex-col"
         >
-          <div className="space-y-4 overflow-y-auto px-5 py-4">
-            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--vf-info-border)] bg-[var(--vf-info-bg)] px-3.5 py-2.5 text-xs text-[var(--vf-info-fg)]">
+          <div className="space-y-3 overflow-y-auto px-4 py-3 sm:space-y-3.5 sm:px-5 sm:py-4">
+            {/* Single prominent simulation notice */}
+            <div
+              id={descriptionId}
+              className="flex items-start gap-2 rounded-xl border border-[var(--vf-info-border)] bg-[var(--vf-info-bg)] px-3 py-2 text-xs leading-snug text-[var(--vf-info-fg)]"
+            >
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
                 <strong>Simulated test job — no AI generation or publishing.</strong> Exercises the
-                real PostgreSQL job queue and AI worker subprocess pipeline with zero external API
-                or quota usage.
+                PostgreSQL queue and worker subprocess pipeline with zero API usage.
               </span>
             </div>
 
@@ -340,7 +399,7 @@ function MockJobDialogContent({
 
             {eligibleChannels.length === 0 && (
               <Alert variant="warning" title="No eligible channels">
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <p>
                     Create or activate a channel first before running a simulated background job.
                   </p>
@@ -355,9 +414,9 @@ function MockJobDialogContent({
               </Alert>
             )}
 
-            {validationError && (
-              <Alert variant="error" title="Check mock job inputs">
-                {validationError}
+            {formError && (
+              <Alert variant="error" title="Cannot submit mock job">
+                {formError}
               </Alert>
             )}
 
@@ -368,7 +427,7 @@ function MockJobDialogContent({
             )}
 
             {/* Channel selection */}
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <label
                 htmlFor={channelSelectId}
                 className="block text-xs font-medium text-foreground"
@@ -376,15 +435,21 @@ function MockJobDialogContent({
                 Target Channel
               </label>
               <select
+                ref={channelSelectRef}
                 id={channelSelectId}
                 value={channelId}
                 disabled={enqueueMutation.isPending || eligibleChannels.length === 0}
+                aria-invalid={Boolean(fieldErrors.channelId)}
+                aria-describedby={fieldErrors.channelId ? channelErrorId : undefined}
                 onChange={(event) => {
                   setChannelId(event.target.value);
-                  setValidationError(null);
+                  clearFieldError("channelId");
                   setSubmitError(null);
                 }}
-                className="min-h-[44px] w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]"
+                className={cn(
+                  "min-h-[42px] w-full rounded-lg border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]",
+                  fieldErrors.channelId ? "border-[var(--vf-error-border)]" : "border-border",
+                )}
               >
                 <option value="">Select a channel…</option>
                 {eligibleChannels.map((ch) => (
@@ -393,6 +458,15 @@ function MockJobDialogContent({
                   </option>
                 ))}
               </select>
+              {fieldErrors.channelId && (
+                <p
+                  id={channelErrorId}
+                  role="alert"
+                  className="text-[11px] font-medium text-[var(--vf-error-fg)]"
+                >
+                  {fieldErrors.channelId}
+                </p>
+              )}
               {selectedTargetChannel && selectedTargetChannel.status !== "active" && (
                 <p className="text-[11px] text-[var(--vf-warning-fg)]">
                   This channel is currently <strong>{selectedTargetChannel.status}</strong>. The job
@@ -402,7 +476,7 @@ function MockJobDialogContent({
             </div>
 
             {/* Job type selection */}
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <label
                 htmlFor={jobTypeSelectId}
                 className="block text-xs font-medium text-foreground"
@@ -413,6 +487,7 @@ function MockJobDialogContent({
                 id={jobTypeSelectId}
                 value={jobType}
                 disabled={enqueueMutation.isPending}
+                aria-describedby={jobTypeHelpId}
                 onChange={(event) => {
                   const nextType = event.target.value as MockJobType;
                   setJobType(nextType);
@@ -429,22 +504,25 @@ function MockJobDialogContent({
                       setTimeoutSecondsInput(String(meta.defaultTimeoutSeconds));
                     }
                   }
-                  setValidationError(null);
+                  setFieldErrors({});
+                  setFormError(null);
                   setSubmitError(null);
                 }}
-                className="min-h-[44px] w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]"
+                className="min-h-[42px] w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]"
               >
-                <option value="mock_pipeline_simulation">
-                  Mock Pipeline Simulation (mock_pipeline_simulation)
-                </option>
-                <option value="mock_noop">Mock No-Op (mock_noop)</option>
+                <option value="mock_pipeline_simulation">Mock Pipeline Simulation</option>
+                <option value="mock_noop">Mock No-Op</option>
               </select>
+              <p id={jobTypeHelpId} className="text-[11px] text-foreground-muted">
+                Job type ID:{" "}
+                <code className="break-all font-mono text-foreground-secondary">{jobType}</code>
+              </p>
             </div>
 
             {/* Scenario & delay controls for mock_pipeline_simulation */}
             {jobType === "mock_pipeline_simulation" && (
               <>
-                <div className="space-y-1.5">
+                <div className="space-y-1">
                   <label
                     htmlFor={scenarioSelectId}
                     className="block text-xs font-medium text-foreground"
@@ -455,10 +533,11 @@ function MockJobDialogContent({
                     id={scenarioSelectId}
                     value={scenario}
                     disabled={enqueueMutation.isPending}
+                    aria-describedby={scenarioHelpId}
                     onChange={(event) =>
                       handleScenarioChange(event.target.value as MockPipelineScenario)
                     }
-                    className="min-h-[44px] w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]"
+                    className="min-h-[42px] w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--vf-focus-ring)] disabled:opacity-60 sm:min-h-[38px]"
                   >
                     {MOCK_PIPELINE_SCENARIO_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -467,13 +546,16 @@ function MockJobDialogContent({
                     ))}
                   </select>
                   {selectedScenarioMeta && (
-                    <p className="text-[11px] leading-relaxed text-foreground-secondary">
+                    <p
+                      id={scenarioHelpId}
+                      className="text-[11px] leading-snug text-foreground-secondary"
+                    >
                       {selectedScenarioMeta.description}
                     </p>
                   )}
                 </div>
 
-                <div className="space-y-1.5">
+                <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <label htmlFor={stepDelayId} className="text-xs font-medium text-foreground">
                       Step Delay (ms)
@@ -481,6 +563,7 @@ function MockJobDialogContent({
                     <span className="text-[11px] text-foreground-muted">0 – 2000 ms</span>
                   </div>
                   <Input
+                    ref={stepDelayInputRef}
                     id={stepDelayId}
                     type="number"
                     inputMode="numeric"
@@ -489,18 +572,32 @@ function MockJobDialogContent({
                     step={50}
                     disabled={enqueueMutation.isPending}
                     value={stepDelayInput}
+                    aria-invalid={Boolean(fieldErrors.stepDelay)}
+                    aria-describedby={fieldErrors.stepDelay ? stepDelayErrorId : undefined}
                     onChange={(event) => {
                       setStepDelayInput(event.target.value);
-                      setValidationError(null);
+                      clearFieldError("stepDelay");
                     }}
-                    className="min-h-[44px] sm:min-h-[38px]"
+                    className={cn(
+                      "min-h-[42px] sm:min-h-[38px]",
+                      fieldErrors.stepDelay && "border-[var(--vf-error-border)]",
+                    )}
                   />
+                  {fieldErrors.stepDelay && (
+                    <p
+                      id={stepDelayErrorId}
+                      role="alert"
+                      className="text-[11px] font-medium text-[var(--vf-error-fg)]"
+                    >
+                      {fieldErrors.stepDelay}
+                    </p>
+                  )}
                 </div>
               </>
             )}
 
             {/* Optional label */}
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <label htmlFor={labelInputId} className="text-xs font-medium text-foreground">
                   Label <span className="text-foreground-muted">(optional)</span>
@@ -510,30 +607,46 @@ function MockJobDialogContent({
                 </span>
               </div>
               <Input
+                ref={labelInputRef}
                 id={labelInputId}
                 type="text"
                 maxLength={80}
                 disabled={enqueueMutation.isPending}
                 value={label}
+                aria-invalid={Boolean(fieldErrors.label)}
+                aria-describedby={fieldErrors.label ? labelErrorId : undefined}
                 onChange={(event) => {
                   setLabel(event.target.value);
-                  setValidationError(null);
+                  clearFieldError("label");
                 }}
                 placeholder="e.g. smoke-test-run"
-                className="min-h-[44px] sm:min-h-[38px]"
+                className={cn(
+                  "min-h-[42px] sm:min-h-[38px]",
+                  fieldErrors.label && "border-[var(--vf-error-border)]",
+                )}
               />
+              {fieldErrors.label && (
+                <p
+                  id={labelErrorId}
+                  role="alert"
+                  className="text-[11px] font-medium text-[var(--vf-error-fg)]"
+                >
+                  {fieldErrors.label}
+                </p>
+              )}
             </div>
 
-            {/* Bounded execution limits */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
+            {/* Bounded execution limits — compact 2-column layout across mobile and desktop */}
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-1">
                   <label htmlFor={maxAttemptsId} className="text-xs font-medium text-foreground">
                     Max Attempts
                   </label>
-                  <span className="text-[11px] text-foreground-muted">1 – 5</span>
+                  <span className="text-[11px] text-foreground-muted">1–5</span>
                 </div>
                 <Input
+                  ref={maxAttemptsInputRef}
                   id={maxAttemptsId}
                   type="number"
                   inputMode="numeric"
@@ -541,22 +654,37 @@ function MockJobDialogContent({
                   max={5}
                   disabled={enqueueMutation.isPending}
                   value={maxAttemptsInput}
+                  aria-invalid={Boolean(fieldErrors.maxAttempts)}
+                  aria-describedby={fieldErrors.maxAttempts ? maxAttemptsErrorId : undefined}
                   onChange={(event) => {
                     setMaxAttemptsInput(event.target.value);
-                    setValidationError(null);
+                    clearFieldError("maxAttempts");
                   }}
-                  className="min-h-[44px] sm:min-h-[38px]"
+                  className={cn(
+                    "min-h-[42px] sm:min-h-[38px]",
+                    fieldErrors.maxAttempts && "border-[var(--vf-error-border)]",
+                  )}
                 />
+                {fieldErrors.maxAttempts && (
+                  <p
+                    id={maxAttemptsErrorId}
+                    role="alert"
+                    className="text-[11px] font-medium text-[var(--vf-error-fg)]"
+                  >
+                    {fieldErrors.maxAttempts}
+                  </p>
+                )}
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-1">
                   <label htmlFor={timeoutSecondsId} className="text-xs font-medium text-foreground">
                     Timeout (s)
                   </label>
-                  <span className="text-[11px] text-foreground-muted">5 – 300 s</span>
+                  <span className="text-[11px] text-foreground-muted">5–300 s</span>
                 </div>
                 <Input
+                  ref={timeoutSecondsInputRef}
                   id={timeoutSecondsId}
                   type="number"
                   inputMode="numeric"
@@ -564,28 +692,47 @@ function MockJobDialogContent({
                   max={300}
                   disabled={enqueueMutation.isPending}
                   value={timeoutSecondsInput}
+                  aria-invalid={Boolean(fieldErrors.timeoutSeconds)}
+                  aria-describedby={fieldErrors.timeoutSeconds ? timeoutSecondsErrorId : undefined}
                   onChange={(event) => {
                     setTimeoutSecondsInput(event.target.value);
-                    setValidationError(null);
+                    clearFieldError("timeoutSeconds");
                   }}
-                  className="min-h-[44px] sm:min-h-[38px]"
+                  className={cn(
+                    "min-h-[42px] sm:min-h-[38px]",
+                    fieldErrors.timeoutSeconds && "border-[var(--vf-error-border)]",
+                  )}
                 />
+                {fieldErrors.timeoutSeconds && (
+                  <p
+                    id={timeoutSecondsErrorId}
+                    role="alert"
+                    className="text-[11px] font-medium text-[var(--vf-error-fg)]"
+                  >
+                    {fieldErrors.timeoutSeconds}
+                  </p>
+                )}
               </div>
             </div>
           </div>
 
           {/* Footer */}
-          <div className="flex flex-col-reverse gap-2 border-t border-border px-5 py-3.5 sm:flex-row sm:justify-end">
+          <div className="flex flex-col-reverse gap-2 border-t border-border px-4 py-3 sm:flex-row sm:justify-end sm:px-5 sm:py-3.5">
             <Button
               type="button"
               variant="secondary"
               disabled={enqueueMutation.isPending}
               onClick={onClose}
-              className="min-h-[44px]"
+              className="min-h-[42px] sm:min-h-[40px]"
             >
               Cancel
             </Button>
-            <Button type="submit" variant="primary" disabled={!canSubmit} className="min-h-[44px]">
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!canSubmit}
+              className="min-h-[42px] sm:min-h-[40px]"
+            >
               {enqueueMutation.isPending && (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               )}
@@ -600,8 +747,8 @@ function MockJobDialogContent({
 
 /**
  * Strictly non-production modal for triggering controlled mock verification jobs
- * (`POST /api/v1/jobs/mock`) with client validation, idempotency key reuse, and
- * PWA update protection.
+ * (`POST /api/v1/jobs/mock`) with inline field-level validation, idempotency key reuse,
+ * and PWA update protection.
  */
 export function MockJobDialog({
   open,

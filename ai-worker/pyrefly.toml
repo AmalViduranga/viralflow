@@ -1,2 +1,12 @@
 python-version = "3.13"
 search-path = [".", "../backend"]
+# Resolve shared third-party types (Pydantic BaseModel, SQLAlchemy Session) from a
+# single site-packages root when both backend/.venv and ai-worker/.venv coexist in a
+# local monorepo workspace, while falling back cleanly to ai-worker/.venv when checked
+# standalone (e.g. isolated worker CI) across both Windows and Linux.
+site-package-path = [
+  "../backend/.venv/Lib/site-packages",
+  "../backend/.venv/lib/python3.13/site-packages",
+  ".venv/Lib/site-packages",
+  ".venv/lib/python3.13/site-packages",
+]

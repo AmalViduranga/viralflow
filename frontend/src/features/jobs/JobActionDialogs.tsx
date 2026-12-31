@@ -6,12 +6,13 @@ import { jobDetailPath } from "@/app/routes";
 import { Alert, Badge, ConfirmDialog } from "@/components/ui";
 import {
   createRetryIdempotencyKey,
+  evaluateJobRetryEligibility,
   formatJobApiError,
   formatJobTypeLabel,
   formatShortJobId,
   isJobCancellable,
-  isJobRetryable,
   JOB_STATUS_META,
+  type MockCapabilityState,
 } from "@/features/jobs/jobFormatters";
 import { useCancelJobMutation, useRetryJobMutation } from "@/features/jobs/useJobs";
 import { useSensitivePwaLock } from "@/hooks/usePwa";
@@ -91,6 +92,7 @@ function CancelJobDialogContent({
       }
       variant="danger"
       isBusy={cancelMutation.isPending}
+      confirmDisabled={!isEligible}
       onCancel={() => {
         if (!cancelMutation.isPending) {
           onClose();
@@ -189,6 +191,7 @@ export function CancelJobDialog({
 export interface RetryJobDialogProps {
   readonly job: JobSummary | null;
   readonly isChannelArchived?: boolean;
+  readonly mockCapability?: MockCapabilityState;
   readonly api?: JobsApiClient;
   readonly onClose: () => void;
   readonly onSuccess: (result: JobSubmissionResponse) => void;
@@ -198,6 +201,7 @@ export interface RetryJobDialogProps {
 function RetryJobDialogContent({
   job,
   isChannelArchived = false,
+  mockCapability = "unavailable",
   api,
   onClose,
   onSuccess,
@@ -211,10 +215,18 @@ function RetryJobDialogContent({
   const idempotencyKeyRef = useRef<{ scope: string; key: string } | null>(null);
 
   const retryMutation = useRetryJobMutation(api);
-  const isEligible = isJobRetryable(job.status) && !isChannelArchived;
+  const eligibility = evaluateJobRetryEligibility(job, {
+    mockCapability,
+    isChannelArchived,
+  });
+  const isEligible = eligibility.allowed;
 
   async function handleConfirm() {
-    if (retryMutation.isPending || !isEligible) {
+    const currentEligibility = evaluateJobRetryEligibility(job, {
+      mockCapability,
+      isChannelArchived,
+    });
+    if (retryMutation.isPending || !currentEligibility.allowed) {
       return;
     }
     setErrorMessage(null);
@@ -270,6 +282,7 @@ function RetryJobDialogContent({
       }
       variant="default"
       isBusy={retryMutation.isPending}
+      confirmDisabled={!isEligible}
       onCancel={() => {
         if (!retryMutation.isPending) {
           onClose();
@@ -292,16 +305,28 @@ function RetryJobDialogContent({
           </p>
         </div>
 
-        {isChannelArchived && (
+        {eligibility.reason === "channel_archived" && (
           <Alert variant="warning" title="Channel archived">
             Archived channels cannot accept retried jobs. Reactivate and resume the channel first.
           </Alert>
         )}
 
-        {!isChannelArchived && !isJobRetryable(job.status) && (
+        {eligibility.reason === "not_retryable_status" && (
           <Alert variant="warning" title="Job is not eligible for retry">
             Only terminal Failed or Cancelled jobs can be retried. Current status:{" "}
             <strong>{statusMeta.label}</strong>.
+          </Alert>
+        )}
+
+        {eligibility.reason === "mock_disabled" && (
+          <Alert variant="warning" title="Simulated mock retries disabled">
+            {eligibility.message}
+          </Alert>
+        )}
+
+        {eligibility.reason === "mock_capability_unavailable" && (
+          <Alert variant="warning" title="Mock capability unavailable">
+            {eligibility.message}
           </Alert>
         )}
 
@@ -344,6 +369,7 @@ function RetryJobDialogContent({
 export function RetryJobDialog({
   job,
   isChannelArchived = false,
+  mockCapability = "unavailable",
   api,
   onClose,
   onSuccess,
@@ -360,6 +386,7 @@ export function RetryJobDialog({
       key={job.id}
       job={job}
       isChannelArchived={isChannelArchived}
+      mockCapability={mockCapability}
       api={api}
       onClose={onClose}
       onSuccess={onSuccess}

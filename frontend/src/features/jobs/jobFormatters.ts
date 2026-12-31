@@ -3,8 +3,10 @@ import { isApiError } from "@/services/apiError";
 import type {
   JobAttemptStatus,
   JobSortOrder,
+  JobsOverviewSummaryResponse,
   JobStatus,
   JobStatusCounts,
+  JobSummary,
   MockJobType,
   MockPipelineScenario,
   WorkerFleetSummary,
@@ -363,6 +365,102 @@ export function isJobCancellable(status: JobStatus): boolean {
 
 export function isJobRetryable(status: JobStatus): boolean {
   return status === "failed" || status === "cancelled";
+}
+
+export type MockCapabilityState = "enabled" | "disabled" | "unavailable";
+
+export function isFrontendMockProductionLocked(): boolean {
+  return (
+    String((import.meta.env as Record<string, unknown>).VITE_APP_ENV ?? "")
+      .trim()
+      .toLowerCase() === "production"
+  );
+}
+
+/**
+ * Resolve backend mock-job capability with fail-closed semantics:
+ * - `"disabled"` when frontend production lock is active or backend reports `mock_jobs_enabled === false`.
+ * - `"unavailable"` when authoritative summary data is missing, errored, or placeholder data.
+ * - `"enabled"` ONLY when fresh scoped summary data explicitly reports `mock_jobs_enabled === true`.
+ */
+export function resolveMockCapabilityState(options: {
+  readonly summary: Pick<JobsOverviewSummaryResponse, "mock_jobs_enabled"> | undefined;
+  readonly isError: boolean;
+  readonly isPlaceholderData?: boolean;
+  readonly isFrontendProductionLocked?: boolean;
+}): MockCapabilityState {
+  const prodLocked = options.isFrontendProductionLocked ?? isFrontendMockProductionLocked();
+  if (prodLocked) {
+    return "disabled";
+  }
+  if (options.isError || options.isPlaceholderData || !options.summary) {
+    return "unavailable";
+  }
+  return options.summary.mock_jobs_enabled === true ? "enabled" : "disabled";
+}
+
+export interface JobRetryEligibility {
+  readonly allowed: boolean;
+  readonly reason:
+    | "allowed"
+    | "not_retryable_status"
+    | "channel_archived"
+    | "mock_disabled"
+    | "mock_capability_unavailable";
+  readonly message: string | null;
+}
+
+/**
+ * Shared retry eligibility rule used consistently across JobsDashboardPage (desktop
+ * table & mobile cards), JobDetailPage, and RetryJobDialog.
+ * - Real (non-simulated) jobs follow standard lifecycle & channel rules regardless of mock state.
+ * - Simulated mock jobs fail closed unless backend capability is explicitly `"enabled"`.
+ */
+export function evaluateJobRetryEligibility(
+  job: Pick<JobSummary, "status" | "is_simulated">,
+  options: {
+    readonly mockCapability: MockCapabilityState;
+    readonly isChannelArchived?: boolean;
+  },
+): JobRetryEligibility {
+  if (!isJobRetryable(job.status)) {
+    return {
+      allowed: false,
+      reason: "not_retryable_status",
+      message: "Only terminal Failed or Cancelled jobs can be retried.",
+    };
+  }
+  if (options.isChannelArchived) {
+    return {
+      allowed: false,
+      reason: "channel_archived",
+      message:
+        "Archived channels cannot accept retried jobs. Reactivate and resume the channel first.",
+    };
+  }
+  if (job.is_simulated) {
+    if (options.mockCapability === "disabled") {
+      return {
+        allowed: false,
+        reason: "mock_disabled",
+        message:
+          "Simulated mock jobs cannot be retried because mock execution is disabled in this environment.",
+      };
+    }
+    if (options.mockCapability !== "enabled") {
+      return {
+        allowed: false,
+        reason: "mock_capability_unavailable",
+        message:
+          "Mock job capability could not be verified. Refresh to check whether simulated retries are enabled.",
+      };
+    }
+  }
+  return {
+    allowed: true,
+    reason: "allowed",
+    message: null,
+  };
 }
 
 export type WorkerFleetCondition =

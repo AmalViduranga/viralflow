@@ -14,11 +14,13 @@ import { AuthProvider } from "@/features/auth/AuthProvider";
 import { ActiveChannelProvider } from "@/features/channels/ActiveChannelProvider";
 import { OverviewPage } from "@/features/dashboard/OverviewPage";
 import { JobDetailPage } from "@/features/jobs/JobDetailPage";
-import { countPollingEligibleJobs } from "@/features/jobs/jobFormatters";
 import {
+  countPollingEligibleJobs,
+  evaluateJobRetryEligibility,
   formatJobTimestampCompact,
   formatJobTimestampLocal,
   formatJobTypeLabel,
+  resolveMockCapabilityState,
 } from "@/features/jobs/jobFormatters";
 import { JobsDashboardPage } from "@/features/jobs/JobsDashboardPage";
 import { PwaProvider } from "@/features/pwa/PwaProvider";
@@ -529,7 +531,7 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
 
     const jobsApi: JobsApiClient = {
       listJobs: vi.fn(),
-      getJobsSummary: vi.fn(),
+      getJobsSummary: vi.fn(async () => makeSummary({ mock_jobs_enabled: true })),
       getJobDetail: vi.fn(async () => detailResp),
       enqueueMockJob: vi.fn(),
       cancelJob: vi.fn(),
@@ -1088,5 +1090,371 @@ describe("VF-044 Jobs Dashboard, Detail, Polling & Navigation", () => {
     expect(await screen.findByText(/simulated mock job queued/i)).toBeInTheDocument();
     const viewLink = screen.getByRole("link", { name: /view job/i });
     expect(viewLink).toHaveAttribute("href", `/jobs/${createdJob.id}`);
+  });
+
+  it("evaluates mock capability and retry eligibility consistently with fail-closed semantics", () => {
+    expect(
+      resolveMockCapabilityState({
+        summary: makeSummary({ mock_jobs_enabled: true }),
+        isError: false,
+        isFrontendProductionLocked: false,
+      }),
+    ).toBe("enabled");
+
+    expect(
+      resolveMockCapabilityState({
+        summary: makeSummary({ mock_jobs_enabled: false }),
+        isError: false,
+        isFrontendProductionLocked: false,
+      }),
+    ).toBe("disabled");
+
+    // Production lock overrides backend flag.
+    expect(
+      resolveMockCapabilityState({
+        summary: makeSummary({ mock_jobs_enabled: true }),
+        isError: false,
+        isFrontendProductionLocked: true,
+      }),
+    ).toBe("disabled");
+
+    // Missing, errored, or placeholder summary fails closed as unavailable.
+    expect(
+      resolveMockCapabilityState({
+        summary: undefined,
+        isError: false,
+        isFrontendProductionLocked: false,
+      }),
+    ).toBe("unavailable");
+    expect(
+      resolveMockCapabilityState({
+        summary: makeSummary({ mock_jobs_enabled: true }),
+        isError: true,
+        isFrontendProductionLocked: false,
+      }),
+    ).toBe("unavailable");
+    expect(
+      resolveMockCapabilityState({
+        summary: makeSummary({ mock_jobs_enabled: true }),
+        isError: false,
+        isPlaceholderData: true,
+        isFrontendProductionLocked: false,
+      }),
+    ).toBe("unavailable");
+
+    // Simulated jobs fail closed unless mockCapability === "enabled".
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "failed", is_simulated: true },
+        { mockCapability: "enabled" },
+      ).allowed,
+    ).toBe(true);
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "failed", is_simulated: true },
+        { mockCapability: "disabled" },
+      ),
+    ).toMatchObject({ allowed: false, reason: "mock_disabled" });
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "cancelled", is_simulated: true },
+        { mockCapability: "unavailable" },
+      ),
+    ).toMatchObject({ allowed: false, reason: "mock_capability_unavailable" });
+
+    // Non-simulated real jobs remain retryable even when mocks are disabled or unavailable.
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "failed", is_simulated: false },
+        { mockCapability: "disabled" },
+      ).allowed,
+    ).toBe(true);
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "cancelled", is_simulated: false },
+        { mockCapability: "unavailable" },
+      ).allowed,
+    ).toBe(true);
+    expect(
+      evaluateJobRetryEligibility(
+        { status: "failed", is_simulated: false },
+        { mockCapability: "enabled", isChannelArchived: true },
+      ),
+    ).toMatchObject({ allowed: false, reason: "channel_archived" });
+  });
+
+  it("hides Retry on simulated jobs across desktop and mobile list views when mocks are disabled or unavailable while preserving real retries, cancellation, and historical viewing", async () => {
+    const user = userEvent.setup();
+    let summaryMode: "disabled" | "enabled" | "error" = "disabled";
+
+    const failedSimulated = makeJob({
+      id: "11111111-1111-4111-8111-000000000001",
+      job_type: "mock_pipeline_simulation",
+      is_simulated: true,
+      status: "failed",
+      last_error_code: "simulated_permanent_failure",
+      last_error_message: "Simulated failure",
+    });
+    const runningSimulated = makeJob({
+      id: "11111111-1111-4111-8111-000000000002",
+      job_type: "mock_pipeline_simulation",
+      is_simulated: true,
+      status: "running",
+      progress_percent: 45,
+    });
+    const failedReal = makeJob({
+      id: "11111111-1111-4111-8111-000000000003",
+      job_type: "video.render_short",
+      is_simulated: false,
+      status: "failed",
+      last_error_code: "ffmpeg_failed",
+      last_error_message: "Render exited non-zero",
+    });
+
+    const jobsApi: JobsApiClient = {
+      listJobs: vi.fn(async () => ({
+        items: [failedSimulated, runningSimulated, failedReal],
+        pagination: { total: 3, limit: 20, offset: 0 },
+        counts_by_status: makeCounts({ failed: 2, running: 1 }),
+      })),
+      getJobsSummary: vi.fn(async () => {
+        if (summaryMode === "error") {
+          throw new ApiError({
+            status: 503,
+            code: "service_unavailable",
+            message: "Summary unavailable.",
+          });
+        }
+        return makeSummary({
+          counts_by_status: makeCounts({ failed: 2, running: 1 }),
+          mock_jobs_enabled: summaryMode === "enabled",
+        });
+      }),
+      getJobDetail: vi.fn(),
+      enqueueMockJob: vi.fn(),
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+
+    renderInProviders(<JobsDashboardPage jobsApi={jobsApi} pollIntervalMs={600_000} />);
+
+    // 1. Disabled: historical simulated jobs stay visible, running simulated Cancel stays available,
+    //    real job Retry stays available (2 buttons: desktop + mobile), simulated Retry is hidden!
+    expect(await screen.findAllByText("Video Render Short")).toHaveLength(2);
+    expect(screen.getAllByText("Mock Pipeline Simulation").length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole("button", { name: /run mock job/i })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Retry$/i })).toHaveLength(2); // only failedReal (desktop + mobile)
+    expect(screen.getAllByRole("button", { name: /^Cancel$/i })).toHaveLength(2); // runningSimulated (desktop + mobile)
+
+    // 2. Enabled: both failedReal and failedSimulated show Retry (4 buttons: 2 jobs x desktop+mobile).
+    summaryMode = "enabled";
+    await user.click(screen.getByRole("button", { name: "Refresh jobs and worker status" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: /^Retry$/i })).toHaveLength(4);
+    });
+
+    // Open RetryJobDialog on failedSimulated while enabled, then flip summary to error/unavailable ->
+    // confirm button disables and refuses to call retryJob!
+    await user.click(screen.getAllByRole("button", { name: /^Retry$/i })[0]!);
+    const dialog = await screen.findByRole("dialog", { name: "Retry background job?" });
+    expect(within(dialog).getByRole("button", { name: "Create Retry Job" })).toBeEnabled();
+
+    summaryMode = "error";
+    await user.click(screen.getByRole("button", { name: "Refresh jobs and worker status" }));
+    await waitFor(() => {
+      expect(within(dialog).getByText(/Mock capability unavailable/i)).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Unavailable" })).toBeDisabled();
+    });
+    expect(jobsApi.retryJob).not.toHaveBeenCalled();
+
+    // Close dialog: simulated Retry buttons remain hidden (only real job Retry buttons remain).
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getAllByRole("button", { name: /^Retry$/i })).toHaveLength(2);
+  });
+
+  it("enforces fail-closed mock retry capability on JobDetailPage without unnecessary summary calls for real or active jobs", async () => {
+    const failedSimulatedDetail: JobDetail = {
+      ...makeJob({
+        id: "aaaaaaaa-1111-4111-8111-111111111111",
+        is_simulated: true,
+        status: "failed",
+        last_error_code: "simulated_permanent_failure",
+        last_error_message: "Simulated failure",
+      }),
+      input_payload: { scenario: "permanent_fail" },
+      result_payload: null,
+      latest_retry_job_id: null,
+      attempts: [],
+    };
+    const failedRealDetail: JobDetail = {
+      ...makeJob({
+        id: "bbbbbbbb-2222-4222-8222-222222222222",
+        job_type: "video.render_short",
+        is_simulated: false,
+        status: "failed",
+        last_error_code: "render_error",
+        last_error_message: "Render failed",
+      }),
+      input_payload: {},
+      result_payload: null,
+      latest_retry_job_id: null,
+      attempts: [],
+    };
+
+    // Case A: Direct visit to failed simulated job when mocks are disabled -> hides Retry, shows note, keeps details viewable.
+    const disabledApi: JobsApiClient = {
+      listJobs: vi.fn(),
+      getJobsSummary: vi.fn(async () => makeSummary({ mock_jobs_enabled: false })),
+      getJobDetail: vi.fn(async () => failedSimulatedDetail),
+      enqueueMockJob: vi.fn(),
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+    const first = renderInProviders(
+      <JobDetailPage jobsApi={disabledApi} pollIntervalMs={600_000} />,
+      {
+        initialEntry: `/jobs/${failedSimulatedDetail.id}`,
+        routePath: ROUTES.JOB_DETAIL,
+      },
+    );
+    expect(await screen.findByText(/Simulated retry disabled/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry Job" })).not.toBeInTheDocument();
+    expect(screen.getByText("Execution Metadata")).toBeInTheDocument();
+    expect(disabledApi.getJobsSummary).toHaveBeenCalledTimes(1);
+    expect(disabledApi.getJobsSummary).toHaveBeenCalledWith(
+      null,
+      expect.objectContaining({ backgroundPoll: true }),
+    );
+    first.unmount();
+
+    // Case B: Direct visit to failed simulated job when summary fails -> fails closed (hides Retry, shows unavailable note).
+    const erroredApi: JobsApiClient = {
+      listJobs: vi.fn(),
+      getJobsSummary: vi
+        .fn()
+        .mockRejectedValue(
+          new ApiError({ status: 503, code: "service_unavailable", message: "Unavailable" }),
+        ),
+      getJobDetail: vi.fn(async () => failedSimulatedDetail),
+      enqueueMockJob: vi.fn(),
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+    const second = renderInProviders(
+      <JobDetailPage jobsApi={erroredApi} pollIntervalMs={600_000} />,
+      {
+        initialEntry: `/jobs/${failedSimulatedDetail.id}`,
+        routePath: ROUTES.JOB_DETAIL,
+      },
+    );
+    expect(await screen.findByText(/Simulated retry unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry Job" })).not.toBeInTheDocument();
+    second.unmount();
+
+    // Case C: Direct visit to failed non-simulated real job -> ZERO summary requests, Retry Job stays enabled!
+    const realApi: JobsApiClient = {
+      listJobs: vi.fn(),
+      getJobsSummary: vi.fn(async () => makeSummary({ mock_jobs_enabled: false })),
+      getJobDetail: vi.fn(async () => failedRealDetail),
+      enqueueMockJob: vi.fn(),
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+    renderInProviders(<JobDetailPage jobsApi={realApi} pollIntervalMs={600_000} />, {
+      initialEntry: `/jobs/${failedRealDetail.id}`,
+      routePath: ROUTES.JOB_DETAIL,
+    });
+    expect(await screen.findByRole("button", { name: "Retry Job" })).toBeInTheDocument();
+    expect(realApi.getJobsSummary).not.toHaveBeenCalled();
+  });
+
+  it("renders refined MockJobDialog with single simulation notice, concise type labels, accessible inline validation, focus management, and 0ms delay support", async () => {
+    const user = userEvent.setup();
+    const createdJob = makeJob({
+      id: "cccccccc-3333-4333-8333-333333333333",
+      status: "queued",
+      progress_percent: 0,
+    });
+    const enqueueMock = vi.fn(async () => ({
+      job: createdJob,
+      idempotent_replay: false,
+      channel_status_warning: null,
+    }));
+
+    const jobsApi: JobsApiClient = {
+      listJobs: vi.fn(async () => ({
+        items: [],
+        pagination: { total: 0, limit: 20, offset: 0 },
+        counts_by_status: makeCounts(),
+      })),
+      getJobsSummary: vi.fn(async () => makeSummary({ mock_jobs_enabled: true })),
+      getJobDetail: vi.fn(),
+      enqueueMockJob: enqueueMock,
+      cancelJob: vi.fn(),
+      retryJob: vi.fn(),
+    };
+
+    renderInProviders(<JobsDashboardPage jobsApi={jobsApi} pollIntervalMs={600_000} />);
+
+    await user.click(await screen.findByRole("button", { name: /run mock job/i }));
+    const dialog = await screen.findByRole("dialog", { name: /run mock job/i });
+
+    // Single prominent simulation notice (no duplication).
+    expect(
+      within(dialog).getAllByText(/Simulated test job — no AI generation or publishing\./i),
+    ).toHaveLength(1);
+
+    // Concise human-readable options with technical identifier preserved in helper text.
+    const jobTypeSelect = within(dialog).getByLabelText(/mock job type/i);
+    const optionTexts = within(jobTypeSelect)
+      .getAllByRole("option")
+      .map((opt) => opt.textContent);
+    expect(optionTexts).toEqual(["Mock Pipeline Simulation", "Mock No-Op"]);
+    expect(within(dialog).getByText("mock_pipeline_simulation")).toBeInTheDocument();
+
+    // Empty numeric values are rejected with field-level aria-invalid, inline errors, and focus moved to first invalid field.
+    const delayInput = within(dialog).getByLabelText(/step delay/i);
+    const attemptsInput = within(dialog).getByLabelText(/max attempts/i);
+    const timeoutInput = within(dialog).getByLabelText(/timeout/i);
+    await user.clear(delayInput);
+    await user.clear(attemptsInput);
+    await user.clear(timeoutInput);
+    await user.click(within(dialog).getByRole("button", { name: /enqueue mock job/i }));
+
+    expect(delayInput).toHaveAttribute("aria-invalid", "true");
+    expect(attemptsInput).toHaveAttribute("aria-invalid", "true");
+    expect(timeoutInput).toHaveAttribute("aria-invalid", "true");
+    expect(delayInput).toHaveFocus();
+    expect(
+      within(dialog).getByText(/step delay must be a whole number between 0 and 2000 ms/i),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/max attempts must be a whole number between 1 and 5/i),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/timeout must be a whole number between 5 and 300 seconds/i),
+    ).toBeInTheDocument();
+    expect(enqueueMock).not.toHaveBeenCalled();
+
+    // Valid 0ms step delay + valid bounds submit cleanly!
+    await user.type(delayInput, "0");
+    await user.type(attemptsInput, "2");
+    await user.type(timeoutInput, "30");
+    await user.click(within(dialog).getByRole("button", { name: /enqueue mock job/i }));
+
+    await waitFor(() => {
+      expect(enqueueMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          job_type: "mock_pipeline_simulation",
+          max_attempts: 2,
+          timeout_seconds: 30,
+          input_payload: {
+            scenario: "succeed",
+            step_delay_ms: 0,
+          },
+        }),
+        expect.anything(),
+      );
+    });
   });
 });
