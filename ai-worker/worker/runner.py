@@ -120,7 +120,7 @@ class WorkerRunner:
         wait_fn: Callable[[float], bool] | None = None,
         stop_event: threading.Event | None = None,
         install_signals: bool = True,
-        execution_mode: ExecutionMode = "auto",
+        execution_mode: ExecutionMode = "subprocess",
         recovery_interval_seconds: float | None = None,
         idle_heartbeat_interval_seconds: float | None = None,
         recovery_stale_limit: int = 20,
@@ -529,7 +529,16 @@ class WorkerRunner:
 
                         if job_result.requires_process_exit:
                             exit_code = EXIT_HUNG_HANDLER
-                            self.request_shutdown("hung_handler_containment")
+                            containment_reason = (
+                                "heartbeat_supervisor_unresponsive"
+                                if job_result.outcome == "supervisor_stuck"
+                                else "hung_handler_containment"
+                            )
+                            self.request_shutdown(containment_reason)
+                            # If heartbeat supervisor is still stuck, immediately close DB
+                            # manager so no late heartbeat update can corrupt offline state.
+                            if job_result.outcome == "supervisor_stuck":
+                                self._db_manager.close()
                             break
 
                         if self._run_mode is WorkerRunMode.ONCE:

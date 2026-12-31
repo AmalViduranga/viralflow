@@ -1,41 +1,48 @@
-"""Single-job execution engine with lease fencing, heartbeats, cancellation & hard deadlines (VF-042).
+"""Single-job execution engine with lease fencing, heartbeats, cancellation & hard deadlines (VF-042 / VF-042A).
 
 Concurrency, transaction, and security invariants:
-- Claims jobs in a short committed transaction and releases the SQLAlchemy Session
-  and database connection BEFORE handler validation, workspace setup, or execution.
+- Claims jobs in a short committed transaction, capturing a conservative pre-claim
+  monotonic anchor BEFORE opening the claim transaction so claim, validation, and
+  workspace setup latency consume the available lease and execution budget.
 - Never shares a SQLAlchemy ``Session`` between threads or passes DB engines,
   credentials, or ``lease_token`` values into handlers or handler subprocesses.
 - Supervises leases with a dedicated background heartbeat thread using independent
-  short-lived sessions, progress coalescing, and conservative monotonic lease-margin
-  tracking immune to host wall-clock skew.
-- Enforces an independent hard execution deadline matching ``execution_deadline_at``
-  so a healthy heartbeat thread can never allow a hanging handler to run indefinitely.
-- Uses ``multiprocessing.get_context("spawn")`` process isolation for picklable
-  handlers (compatible with Windows and Linux ARM64) so hanging handlers are
-  genuinely terminated (``terminate()`` -> ``kill()`` -> ``join()``) before
-  cleaning up the attempt workspace.
-- For unpicklable in-process test handlers that refuse to exit after timeout,
-  never falsely claims termination and never deletes an active workspace while
-  the handler thread is still alive; instead flags ``requires_process_exit=True``
-  so ``WorkerRunner`` drains and exits non-zero for clean process-supervisor restart.
+  short-lived sessions and progress coalescing.
+- Main supervisor independently enforces confirmed monotonic lease margins even
+  when the first heartbeat renewal blocks indefinitely (``failures == 0``) or the
+  heartbeat thread dies unexpectedly, while preserving healthy short-duration jobs
+  whose lease is capped by ``execution_deadline_at``.
+- Isolates handler subprocesses via ``subprocess.Popen`` with an explicit minimal
+  allowlisted OS environment (never mutating global ``os.environ``), ``cwd=attempt_dir``,
+  bounded NDJSON stdio IPC consumed concurrently while the child runs (preventing
+  pipe deadlocks and bounding memory), and genuine OS ``terminate()`` -> ``kill()``
+  termination before workspace cleanup.
+- Verifies ``hb_thread.is_alive()`` after bounded join before terminal finalization;
+  if the heartbeat thread remains blocked, skips terminal finalization and idle
+  updates and signals ``requires_process_exit=True`` (``supervisor_stuck``).
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import json
 import logging
-import multiprocessing
 from pathlib import Path
 import pickle
-import queue
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Literal
 import uuid
 
+from pydantic import SecretStr
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.jobs import (
     ClaimJobCommand,
@@ -56,7 +63,7 @@ from app.jobs import (
     sanitize_error_message,
 )
 from app.models.worker_heartbeat import WorkerStatus
-from worker.config import WorkerSettings
+from worker.config import WORKER_ROOT_DIR, WorkerSettings
 from worker.context import ExecutionContext
 from worker.database import WorkerDatabaseManager
 from worker.exceptions import (
@@ -75,10 +82,23 @@ from worker.exceptions import (
 )
 from worker.logging import log_worker_event
 from worker.registry import JobHandler, JobHandlerRegistry
-from worker.subprocess_entry import run_handler_in_subprocess
+from worker.subprocess_entry import (
+    MAX_IPC_INIT_BYTES,
+    MAX_IPC_LINE_BYTES,
+    build_isolated_subprocess_env,
+)
 from worker.workspace import AttemptWorkspaceManager
 
-ExecutionMode = Literal["auto", "subprocess", "in_process"]
+ExecutionMode = Literal["subprocess", "in_process"]
+
+_FORBIDDEN_HANDLER_ATTR_TYPES = (
+    WorkerSettings,
+    WorkerDatabaseManager,
+    Engine,
+    Session,
+    SecretStr,
+    WorkerLeaseProof,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +117,7 @@ class JobExecutionResult:
         "lease_lost",
         "shutdown_interrupted",
         "hung_handler",
+        "supervisor_stuck",
     ]
     final_job_status: str | None = None
     error_code: str | None = None
@@ -136,12 +157,14 @@ class _SupervisionState:
     lock: threading.Lock
     confirmed_lease_deadline_mono: float
     hard_execution_deadline_mono: float
+    lease_capped_by_deadline: bool
     cancel_requested_observed: bool = False
     lease_lost: bool = False
     self_aborted_lease_margin: bool = False
+    hb_thread_failed: bool = False
     consecutive_hb_failures: int = 0
     heartbeat_renewals: int = 0
-    draining_notified: bool = False
+    draining_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -153,12 +176,30 @@ class _HandlerOutcome:
     failure_kind: str = FailureKind.TRANSIENT.value
 
 
-def _can_pickle_handler(handler: JobHandler) -> bool:
+def _serialize_isolated_handler(handler: JobHandler) -> str:
+    """Validate that a handler contains no forbidden runtime secrets/sessions and serialize it."""
+    raw_dict = getattr(handler, "__dict__", None)
+    if isinstance(raw_dict, dict):
+        for attr_name, attr_val in raw_dict.items():
+            if isinstance(attr_val, _FORBIDDEN_HANDLER_ATTR_TYPES):
+                raise PermanentHandlerError(
+                    f"Handler attribute '{attr_name}' holds non-isolatable runtime state.",
+                    error_code="handler_not_isolatable",
+                )
     try:
-        pickle.dumps(handler)
-        return True
+        blob = pickle.dumps(handler)
     except Exception:
-        return False
+        raise PermanentHandlerError(
+            "Handler cannot be serialized for isolated subprocess execution.",
+            error_code="handler_not_isolatable",
+        ) from None
+    encoded = base64.b64encode(blob).decode("ascii")
+    if len(encoded) > MAX_IPC_INIT_BYTES // 2:
+        raise PermanentHandlerError(
+            "Serialized handler exceeded maximum allowed IPC initialization size.",
+            error_code="handler_not_isolatable",
+        )
+    return encoded
 
 
 def _classify_exception(exc: Exception) -> _HandlerOutcome:
@@ -235,7 +276,7 @@ def _classify_exception(exc: Exception) -> _HandlerOutcome:
 
 
 class JobExecutor:
-    """Claims and executes one job at a time with strict lease fencing and isolation."""
+    """Claims and executes one job at a time with strict lease fencing and process isolation."""
 
     def __init__(
         self,
@@ -250,11 +291,12 @@ class JobExecutor:
         logger: logging.Logger | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         utc_now_fn: Callable[[], datetime] | None = None,
-        execution_mode: ExecutionMode = "auto",
+        execution_mode: ExecutionMode = "subprocess",
         heartbeat_interval_seconds: float | None = None,
         progress_coalesce_seconds: float = 2.0,
         supervision_poll_seconds: float = 0.05,
         terminate_grace_seconds: float = 2.0,
+        hb_join_timeout_seconds: float | None = None,
         lease_safety_margin_seconds: float | None = None,
         shutdown_grace_seconds: float | None = None,
     ) -> None:
@@ -278,6 +320,11 @@ class JobExecutor:
         self._progress_coalesce = max(0.01, progress_coalesce_seconds)
         self._supervision_poll = max(0.005, supervision_poll_seconds)
         self._terminate_grace = max(0.05, terminate_grace_seconds)
+        self._hb_join_timeout = (
+            max(0.05, hb_join_timeout_seconds)
+            if hb_join_timeout_seconds is not None
+            else min(10.0, max(2.0, float(settings.worker_db_connect_timeout)))
+        )
         self._lease_safety_margin = (
             lease_safety_margin_seconds
             if lease_safety_margin_seconds is not None
@@ -288,10 +335,49 @@ class JobExecutor:
             if shutdown_grace_seconds is not None
             else float(settings.worker_shutdown_grace_seconds)
         )
+        self._claim_anchors_lock = threading.Lock()
+        self._claim_anchors: dict[uuid.UUID, float] = {}
 
     @property
     def worker_id(self) -> str:
         return self._worker_id
+
+    def _record_claim_anchor(self, attempt_id: uuid.UUID, anchor_mono: float) -> None:
+        with self._claim_anchors_lock:
+            if len(self._claim_anchors) >= 64:
+                self._claim_anchors.clear()
+            self._claim_anchors[attempt_id] = anchor_mono
+
+    def _pop_claim_anchor(self, attempt_id: uuid.UUID) -> float | None:
+        with self._claim_anchors_lock:
+            return self._claim_anchors.pop(attempt_id, None)
+
+    def _is_lease_unsafe(
+        self,
+        *,
+        now_mono: float,
+        confirmed_lease_deadline_mono: float,
+        lease_capped_by_deadline: bool,
+        consecutive_hb_failures: int,
+    ) -> bool:
+        """Return True when remaining confirmed lease margin is unsafe for continued execution.
+
+        Crucial distinction:
+        - When the lease expires strictly BEFORE ``execution_deadline_at``
+          (``not lease_capped_by_deadline``), ongoing renewal is REQUIRED; any
+          blocked, slow, crashed, or failing heartbeat that leaves
+          ``remaining_lease <= safety_margin`` triggers immediate local abort
+          even when ``consecutive_hb_failures == 0``.
+        - When the lease is already capped by ``execution_deadline_at`` (e.g. a
+          healthy short-duration job with ``timeout_seconds <= lease_seconds``),
+          a healthy job may run up to ``hard_execution_deadline_mono`` where the
+          hard execution timeout fires instead of prematurely aborting as
+          ``lease_lost``.
+        """
+        remaining_lease = confirmed_lease_deadline_mono - now_mono
+        if not lease_capped_by_deadline:
+            return remaining_lease <= self._lease_safety_margin
+        return remaining_lease <= 0.0 and consecutive_hb_failures > 0
 
     def claim_next_job(
         self,
@@ -300,13 +386,13 @@ class JobExecutor:
         runtime_metadata: dict[str, Any] | None = None,
         worker_started_at: datetime | None = None,
     ) -> ClaimedJob | None:
-        """Atomically claim one eligible job, mark worker busy, commit, and release DB session.
-
-        If ``db.commit()`` fails or raises an ambiguous transport error, rolls back
-        and re-raises so callers NEVER execute a handler for an uncommitted claim.
-        """
+        """Atomically claim one eligible job, record conservative pre-claim anchor, and commit."""
         if not supported_job_types:
             return None
+
+        # Conservative anchor captured BEFORE opening the claim transaction so claim
+        # RPC/commit latency can never overestimate remaining lease or execution time.
+        claim_started_mono = self._monotonic()
 
         with self._db_manager.session_scope() as db:
             claimed = self._repository.claim_next_job(
@@ -336,6 +422,7 @@ class JobExecutor:
                 ),
             )
             db.commit()
+            self._record_claim_anchor(claimed.attempt_id, claim_started_mono)
             return claimed
 
     def _upsert_worker_status_best_effort(
@@ -533,6 +620,7 @@ class JobExecutor:
         self,
         claimed: ClaimedJob,
         *,
+        claimed_anchor_mono: float | None = None,
         shutdown_event: threading.Event | None = None,
         shutdown_requested_mono_fn: Callable[[], float | None] | None = None,
         supported_job_types: tuple[str, ...] = (),
@@ -540,6 +628,26 @@ class JobExecutor:
         worker_started_at: datetime | None = None,
     ) -> JobExecutionResult:
         """Execute one already-committed claimed job outside any open DB transaction."""
+        # Anchor immediately using pre-claim monotonic timestamp (or entry timestamp
+        # if called directly) BEFORE validation and workspace preparation consume time.
+        stored_anchor = self._pop_claim_anchor(claimed.attempt_id)
+        if claimed_anchor_mono is not None:
+            anchor_mono = claimed_anchor_mono
+        elif stored_anchor is not None:
+            anchor_mono = stored_anchor
+        else:
+            anchor_mono = self._monotonic()
+
+        initial_lease_ttl = max(
+            0.0, (claimed.lease_expires_at - claimed.claimed_at).total_seconds()
+        )
+        initial_deadline_ttl = max(
+            0.0, (claimed.execution_deadline_at - claimed.claimed_at).total_seconds()
+        )
+        confirmed_lease_deadline_mono = anchor_mono + initial_lease_ttl
+        hard_execution_deadline_mono = anchor_mono + initial_deadline_ttl
+        lease_capped_by_deadline = claimed.lease_expires_at >= claimed.execution_deadline_at
+
         proof = WorkerLeaseProof(
             job_id=claimed.job_id,
             attempt_id=claimed.attempt_id,
@@ -579,12 +687,15 @@ class JobExecutor:
             )
             return res
 
-        # Step 5: Validate handler registration & strict input schema BEFORE allocating workspace.
+        # Step 5: Validate handler registration, isolation safety & strict input schema.
         try:
             handler = self._registry.resolve(claimed.job_type)
             validated_input = self._registry.validate_input(
                 claimed.job_type, claimed.input_payload
             )
+            serialized_handler_b64: str | None = None
+            if self._execution_mode == "subprocess":
+                serialized_handler_b64 = _serialize_isolated_handler(handler)
         except WorkerError as exc:
             classified = _classify_exception(exc)
             res = self._finalize_failure(
@@ -619,36 +730,67 @@ class JobExecutor:
             )
             return res
 
-        # Step 8: Initialize conservative monotonic lease & hard execution deadlines.
-        anchor_mono = self._monotonic()
-        initial_lease_ttl = max(
-            0.0, (claimed.lease_expires_at - claimed.claimed_at).total_seconds()
-        )
-        initial_deadline_ttl = max(
-            0.0, (claimed.execution_deadline_at - claimed.claimed_at).total_seconds()
-        )
+        # Pre-launch safety check: never start a handler if claim/validation/workspace
+        # delays already consumed the execution deadline or safe lease window.
+        pre_launch_mono = self._monotonic()
+        if pre_launch_mono >= hard_execution_deadline_mono:
+            self._workspace_manager.release_attempt_workspace(job_dir, attempt_dir, cleanup=True)
+            res = self._finalize_failure(
+                claimed=claimed,
+                proof=proof,
+                error_code="handler_timeout",
+                error_message="Job execution deadline expired before handler startup completed.",
+                failure_kind=FailureKind.TIMEOUT.value,
+            )
+            self._return_worker_idle(
+                effective_shutdown, effective_types, runtime_metadata, worker_started_at
+            )
+            return res
+
+        if self._is_lease_unsafe(
+            now_mono=pre_launch_mono,
+            confirmed_lease_deadline_mono=confirmed_lease_deadline_mono,
+            lease_capped_by_deadline=lease_capped_by_deadline,
+            consecutive_hb_failures=0,
+        ):
+            self._workspace_manager.release_attempt_workspace(job_dir, attempt_dir, cleanup=True)
+            log_worker_event(
+                self._logger,
+                logging.WARNING,
+                "worker.pre_launch_aborted_unsafe_lease",
+                "Skipped handler startup because remaining confirmed lease margin was already unsafe.",
+                worker_name=self._settings.worker_name,
+                job_id=str(claimed.job_id),
+                attempt_id=str(claimed.attempt_id),
+                channel_id=str(claimed.channel_id),
+                job_type=claimed.job_type,
+            )
+            self._return_worker_idle(
+                effective_shutdown, effective_types, runtime_metadata, worker_started_at
+            )
+            return JobExecutionResult(
+                job_id=claimed.job_id,
+                attempt_id=claimed.attempt_id,
+                job_type=claimed.job_type,
+                outcome="lease_lost",
+                error_code="lease_lost",
+            )
+
+        # Step 8: Initialize supervision state anchored to pre-claim monotonic time.
         state = _SupervisionState(
             lock=threading.Lock(),
-            confirmed_lease_deadline_mono=anchor_mono + initial_lease_ttl,
-            hard_execution_deadline_mono=anchor_mono + initial_deadline_ttl,
+            confirmed_lease_deadline_mono=confirmed_lease_deadline_mono,
+            hard_execution_deadline_mono=hard_execution_deadline_mono,
+            lease_capped_by_deadline=lease_capped_by_deadline,
         )
         progress_buffer = _ProgressBuffer()
         stop_supervision = threading.Event()
         wake_heartbeat = threading.Event()
         wake_supervisor = threading.Event()
-
-        use_subprocess = self._execution_mode == "subprocess" or (
-            self._execution_mode == "auto" and _can_pickle_handler(handler)
-        )
-
-        mp_ctx = multiprocessing.get_context("spawn") if use_subprocess else None
-        mp_cancel_event: Any = mp_ctx.Event() if mp_ctx is not None else None
-        in_process_cancel = threading.Event()
+        cancel_event = threading.Event()
 
         def _signal_cancel() -> None:
-            in_process_cancel.set()
-            if mp_cancel_event is not None:
-                mp_cancel_event.set()
+            cancel_event.set()
             wake_supervisor.set()
 
         # Step 9: Start lease renewal & worker heartbeat supervision thread.
@@ -657,6 +799,7 @@ class JobExecutor:
             kwargs={
                 "claimed": claimed,
                 "proof": proof,
+                "anchor_mono": anchor_mono,
                 "state": state,
                 "progress_buffer": progress_buffer,
                 "stop_supervision": stop_supervision,
@@ -673,6 +816,7 @@ class JobExecutor:
         hb_thread.start()
 
         execution_still_alive = False
+        supervisor_still_alive = False
         process_terminated = False
         timed_out = False
         shutdown_aborted = False
@@ -680,7 +824,8 @@ class JobExecutor:
 
         try:
             # Step 10: Execute handler outside any DB transaction with independent supervision.
-            if use_subprocess and mp_ctx is not None:
+            if self._execution_mode == "subprocess":
+                assert serialized_handler_b64 is not None
                 (
                     handler_outcome,
                     timed_out,
@@ -688,22 +833,19 @@ class JobExecutor:
                     process_terminated,
                     execution_still_alive,
                 ) = self._run_supervised_subprocess(
-                    mp_ctx=mp_ctx,
-                    handler=handler,
+                    serialized_handler_b64=serialized_handler_b64,
                     validated_input_dict=validated_input.model_dump(mode="json"),
                     claimed=claimed,
                     attempt_dir=attempt_dir,
-                    mp_cancel_event=mp_cancel_event,
+                    cancel_event=cancel_event,
                     state=state,
+                    hb_thread=hb_thread,
                     progress_buffer=progress_buffer,
                     wake_heartbeat=wake_heartbeat,
                     wake_supervisor=wake_supervisor,
                     shutdown_event=effective_shutdown,
                     shutdown_requested_mono_fn=shutdown_requested_mono_fn,
                     signal_cancel=_signal_cancel,
-                    supported_job_types=effective_types,
-                    runtime_metadata=runtime_metadata,
-                    worker_started_at=worker_started_at,
                 )
             else:
                 (
@@ -716,26 +858,51 @@ class JobExecutor:
                     validated_input=validated_input,
                     claimed=claimed,
                     attempt_dir=attempt_dir,
-                    cancel_event=in_process_cancel,
+                    cancel_event=cancel_event,
                     state=state,
+                    hb_thread=hb_thread,
                     progress_buffer=progress_buffer,
                     wake_heartbeat=wake_heartbeat,
                     wake_supervisor=wake_supervisor,
                     shutdown_event=effective_shutdown,
                     shutdown_requested_mono_fn=shutdown_requested_mono_fn,
                     signal_cancel=_signal_cancel,
-                    supported_job_types=effective_types,
-                    runtime_metadata=runtime_metadata,
-                    worker_started_at=worker_started_at,
                 )
 
-            # Step 13 (pre-finalization): Stop and join heartbeat thread completely
-            # so heartbeat renewals can NEVER race against terminal job finalization.
+            # Step 13 (pre-finalization): Stop and join heartbeat thread with bounded wait,
+            # then VERIFY hb_thread.is_alive() before any terminal DB write.
             stop_supervision.set()
             wake_heartbeat.set()
-            hb_thread.join(timeout=max(5.0, float(self._settings.worker_db_connect_timeout)))
+            hb_thread.join(timeout=self._hb_join_timeout)
+            supervisor_still_alive = hb_thread.is_alive()
 
-            # Step 11 & 12: Strictly fenced, single-path finalization.
+            if supervisor_still_alive:
+                log_worker_event(
+                    self._logger,
+                    logging.ERROR,
+                    "worker.heartbeat_supervisor_unresponsive",
+                    (
+                        "Heartbeat supervision thread remained blocked after bounded join; "
+                        "skipping terminal job finalization to prevent concurrent race and "
+                        "requesting worker process containment exit."
+                    ),
+                    worker_name=self._settings.worker_name,
+                    job_id=str(claimed.job_id),
+                    attempt_id=str(claimed.attempt_id),
+                    channel_id=str(claimed.channel_id),
+                    job_type=claimed.job_type,
+                )
+                return JobExecutionResult(
+                    job_id=claimed.job_id,
+                    attempt_id=claimed.attempt_id,
+                    job_type=claimed.job_type,
+                    outcome="supervisor_stuck",
+                    error_code="heartbeat_supervisor_unresponsive",
+                    process_terminated=process_terminated,
+                    requires_process_exit=True,
+                )
+
+            # Step 11 & 12: Strictly fenced, single-path finalization (HB thread confirmed stopped).
             with state.lock:
                 lease_lost = state.lease_lost
                 self_aborted = state.self_aborted_lease_margin
@@ -769,8 +936,6 @@ class JobExecutor:
                 )
 
             if shutdown_aborted and not cancel_observed:
-                # Shutdown grace expired before completion: leave job recoverable
-                # via stale-lease recovery without corrupting DB state or claiming success.
                 log_worker_event(
                     self._logger,
                     logging.WARNING,
@@ -797,9 +962,6 @@ class JobExecutor:
 
             if timed_out:
                 if execution_still_alive:
-                    # Non-cooperative in-process thread refused to exit; attempt fenced
-                    # timeout finalization (respecting lease fencing) AND signal caller
-                    # to exit non-zero so process supervisor restarts a clean worker.
                     res = self._finalize_failure(
                         claimed=claimed,
                         proof=proof,
@@ -868,7 +1030,6 @@ class JobExecutor:
                         proof=proof,
                     )
                 if effective_shutdown.is_set():
-                    # Handler cooperatively aborted because worker shutdown requested drain.
                     return JobExecutionResult(
                         job_id=claimed.job_id,
                         attempt_id=claimed.attempt_id,
@@ -876,7 +1037,6 @@ class JobExecutor:
                         outcome="shutdown_interrupted",
                         error_code="worker_shutdown",
                     )
-                # Handler raised HandlerCancelledError spontaneously without cancel_requested.
                 return self._finalize_failure(
                     claimed=claimed,
                     proof=proof,
@@ -886,7 +1046,6 @@ class JobExecutor:
                     failure_kind=FailureKind.TRANSIENT.value,
                 )
 
-            # Error outcome (transient, permanent, or timeout raised directly by handler).
             return self._finalize_failure(
                 claimed=claimed,
                 proof=proof,
@@ -897,18 +1056,20 @@ class JobExecutor:
         finally:
             stop_supervision.set()
             wake_heartbeat.set()
-            if hb_thread.is_alive():
-                hb_thread.join(timeout=5.0)
+            if hb_thread.is_alive() and not supervisor_still_alive:
+                hb_thread.join(timeout=self._hb_join_timeout)
+                supervisor_still_alive = hb_thread.is_alive()
             # Step 14: Clean attempt workspace ONLY if handler execution has genuinely stopped.
             self._workspace_manager.release_attempt_workspace(
                 job_dir,
                 attempt_dir,
                 cleanup=not execution_still_alive,
             )
-            # Step 15: Return worker liveness to idle/draining unless DB is closed.
-            self._return_worker_idle(
-                effective_shutdown, effective_types, runtime_metadata, worker_started_at
-            )
+            # Step 15: Return worker liveness to idle/draining ONLY when supervisor stopped cleanly.
+            if not supervisor_still_alive:
+                self._return_worker_idle(
+                    effective_shutdown, effective_types, runtime_metadata, worker_started_at
+                )
 
     def _return_worker_idle(
         self,
@@ -935,6 +1096,7 @@ class JobExecutor:
         *,
         claimed: ClaimedJob,
         proof: WorkerLeaseProof,
+        anchor_mono: float,
         state: _SupervisionState,
         progress_buffer: _ProgressBuffer,
         stop_supervision: threading.Event,
@@ -945,117 +1107,171 @@ class JobExecutor:
         runtime_metadata: dict[str, Any] | None,
         worker_started_at: datetime | None,
     ) -> None:
-        last_renewal_mono = self._monotonic()
-        last_progress_flush_mono = last_renewal_mono
+        last_renewal_mono = anchor_mono
+        last_progress_flush_mono = anchor_mono
+        draining_persisted = False
 
-        while not stop_supervision.is_set():
-            now_mono = self._monotonic()
-            with state.lock:
-                confirmed_lease_deadline = state.confirmed_lease_deadline_mono
-                failures = state.consecutive_hb_failures
-
-            remaining_lease = confirmed_lease_deadline - now_mono
-            if failures > 0 and remaining_lease <= self._lease_safety_margin:
+        try:
+            while not stop_supervision.is_set():
+                now_mono = self._monotonic()
                 with state.lock:
-                    state.self_aborted_lease_margin = True
-                signal_cancel()
-                return
+                    confirmed_lease_deadline = state.confirmed_lease_deadline_mono
+                    lease_capped = state.lease_capped_by_deadline
+                    failures = state.consecutive_hb_failures
+                    already_aborted = state.lease_lost or state.self_aborted_lease_margin
 
-            _, _, progress_dirty = progress_buffer.peek()
-            if failures > 0:
-                retry_delay = min(
-                    self._heartbeat_interval,
-                    max(0.1, min(5.0, max(0.0, remaining_lease - self._lease_safety_margin) / 3.0)),
-                )
-                next_due_mono = last_renewal_mono + retry_delay
-            else:
-                next_due_mono = last_renewal_mono + self._heartbeat_interval
-                if progress_dirty:
-                    progress_due = last_progress_flush_mono + self._progress_coalesce
-                    next_due_mono = min(next_due_mono, progress_due)
+                if already_aborted:
+                    return
 
-            wait_seconds = next_due_mono - now_mono
-            if wait_seconds > 0:
-                # Cap wait so monotonic clock injections or lease-margin checks respond promptly.
-                wake_heartbeat.wait(timeout=min(wait_seconds, self._supervision_poll * 4.0))
-                wake_heartbeat.clear()
-                continue
+                if self._is_lease_unsafe(
+                    now_mono=now_mono,
+                    confirmed_lease_deadline_mono=confirmed_lease_deadline,
+                    lease_capped_by_deadline=lease_capped,
+                    consecutive_hb_failures=failures,
+                ):
+                    with state.lock:
+                        state.self_aborted_lease_margin = True
+                    signal_cancel()
+                    return
 
-            if stop_supervision.is_set():
-                return
-
-            req_start_mono = self._monotonic()
-            pending_percent, pending_msg, is_dirty = progress_buffer.peek()
-            # Bound statement timeout strictly below remaining lease margin where possible.
-            bounded_stmt_timeout = max(
-                1,
-                min(
-                    self._settings.worker_db_statement_timeout,
-                    int(max(1.0, confirmed_lease_deadline - req_start_mono)),
-                ),
-            )
-            try:
-                with self._db_manager.session_scope(
-                    statement_timeout_seconds=bounded_stmt_timeout
-                ) as db:
-                    renewed = self._lifecycle.renew_job_lease(
-                        db,
-                        RenewJobLeaseCommand(
-                            lease=proof,
-                            lease_seconds=self._settings.worker_lease_seconds,
-                            progress_percent=pending_percent if is_dirty else None,
-                            progress_message=pending_msg if is_dirty else None,
+                _, _, progress_dirty = progress_buffer.peek()
+                need_draining_flush = shutdown_event.is_set() and not draining_persisted
+                if need_draining_flush:
+                    next_due_mono = now_mono
+                elif failures > 0:
+                    remaining_lease = confirmed_lease_deadline - now_mono
+                    retry_delay = min(
+                        self._heartbeat_interval,
+                        max(
+                            0.1,
+                            min(5.0, max(0.0, remaining_lease - self._lease_safety_margin) / 3.0),
                         ),
                     )
-                    hb_status = (
-                        WorkerStatus.DRAINING.value
-                        if shutdown_event.is_set()
-                        else WorkerStatus.BUSY.value
-                    )
-                    self._repository.upsert_worker_heartbeat(
-                        db,
-                        UpsertWorkerHeartbeatCommand(
-                            worker_id=self._worker_id,
-                            worker_name=self._settings.worker_name,
-                            status=hb_status,
-                            current_job_id=claimed.job_id,
-                            concurrency_limit=self._settings.worker_max_concurrency,
-                            supported_job_types=supported_job_types,
-                            runtime_metadata=runtime_metadata or {},
-                            started_at=worker_started_at,
-                        ),
-                    )
-                    db.commit()
+                    next_due_mono = last_renewal_mono + retry_delay
+                else:
+                    next_due_mono = last_renewal_mono + self._heartbeat_interval
+                    if progress_dirty:
+                        progress_due = last_progress_flush_mono + self._progress_coalesce
+                        next_due_mono = min(next_due_mono, progress_due)
 
-                if is_dirty:
-                    progress_buffer.mark_flushed(pending_percent, pending_msg)
-                    last_progress_flush_mono = self._monotonic()
+                wait_seconds = next_due_mono - now_mono
+                if wait_seconds > 0:
+                    wake_heartbeat.wait(timeout=min(wait_seconds, self._supervision_poll * 4.0))
+                    wake_heartbeat.clear()
+                    continue
 
-                confirmed_lease_ttl = max(
-                    0.0, (renewed.lease_expires_at - renewed.last_heartbeat_at).total_seconds()
+                if stop_supervision.is_set():
+                    return
+
+                req_start_mono = self._monotonic()
+                pending_percent, pending_msg, is_dirty = progress_buffer.peek()
+                bounded_stmt_timeout = max(
+                    1,
+                    min(
+                        self._settings.worker_db_statement_timeout,
+                        int(max(1.0, confirmed_lease_deadline - req_start_mono)),
+                    ),
                 )
-                confirmed_deadline_ttl = max(
-                    0.0,
-                    (renewed.execution_deadline_at - renewed.last_heartbeat_at).total_seconds(),
-                )
-                with state.lock:
-                    state.confirmed_lease_deadline_mono = req_start_mono + confirmed_lease_ttl
-                    state.hard_execution_deadline_mono = min(
-                        state.hard_execution_deadline_mono,
-                        req_start_mono + confirmed_deadline_ttl,
+                try:
+                    with self._db_manager.session_scope(
+                        statement_timeout_seconds=bounded_stmt_timeout
+                    ) as db:
+                        renewed = self._lifecycle.renew_job_lease(
+                            db,
+                            RenewJobLeaseCommand(
+                                lease=proof,
+                                lease_seconds=self._settings.worker_lease_seconds,
+                                progress_percent=pending_percent if is_dirty else None,
+                                progress_message=pending_msg if is_dirty else None,
+                            ),
+                        )
+                        hb_status = (
+                            WorkerStatus.DRAINING.value
+                            if shutdown_event.is_set()
+                            else WorkerStatus.BUSY.value
+                        )
+                        # Guard before writing worker heartbeat / committing: if supervision
+                        # already stopped or locally aborted while renewal ran, roll back cleanly!
+                        with state.lock:
+                            abort_now = (
+                                stop_supervision.is_set()
+                                or state.self_aborted_lease_margin
+                                or state.lease_lost
+                            )
+                        if abort_now:
+                            db.rollback()
+                            return
+
+                        self._repository.upsert_worker_heartbeat(
+                            db,
+                            UpsertWorkerHeartbeatCommand(
+                                worker_id=self._worker_id,
+                                worker_name=self._settings.worker_name,
+                                status=hb_status,
+                                current_job_id=claimed.job_id,
+                                concurrency_limit=self._settings.worker_max_concurrency,
+                                supported_job_types=supported_job_types,
+                                runtime_metadata=runtime_metadata or {},
+                                started_at=worker_started_at,
+                            ),
+                        )
+                        db.commit()
+
+                    if hb_status == WorkerStatus.DRAINING.value:
+                        draining_persisted = True
+                    if is_dirty:
+                        progress_buffer.mark_flushed(pending_percent, pending_msg)
+                        last_progress_flush_mono = self._monotonic()
+
+                    confirmed_lease_ttl = max(
+                        0.0, (renewed.lease_expires_at - renewed.last_heartbeat_at).total_seconds()
                     )
-                    state.consecutive_hb_failures = 0
-                    state.heartbeat_renewals += 1
+                    confirmed_deadline_ttl = max(
+                        0.0,
+                        (renewed.execution_deadline_at - renewed.last_heartbeat_at).total_seconds(),
+                    )
+                    renewed_capped = renewed.lease_expires_at >= renewed.execution_deadline_at
+                    with state.lock:
+                        # Late renewal response after local abort must NEVER undo abort state!
+                        if (
+                            stop_supervision.is_set()
+                            or state.self_aborted_lease_margin
+                            or state.lease_lost
+                        ):
+                            return
+                        state.confirmed_lease_deadline_mono = req_start_mono + confirmed_lease_ttl
+                        state.hard_execution_deadline_mono = min(
+                            state.hard_execution_deadline_mono,
+                            req_start_mono + confirmed_deadline_ttl,
+                        )
+                        state.lease_capped_by_deadline = renewed_capped
+                        state.consecutive_hb_failures = 0
+                        state.heartbeat_renewals += 1
+                        if renewed.cancel_requested:
+                            state.cancel_requested_observed = True
+
+                    last_renewal_mono = self._monotonic()
                     if renewed.cancel_requested:
-                        state.cancel_requested_observed = True
-
-                last_renewal_mono = self._monotonic()
-                if renewed.cancel_requested:
+                        log_worker_event(
+                            self._logger,
+                            logging.INFO,
+                            "worker.cancel_requested_observed",
+                            "Observed cancel_requested during lease renewal; signaling handler abort.",
+                            worker_name=self._settings.worker_name,
+                            job_id=str(claimed.job_id),
+                            attempt_id=str(claimed.attempt_id),
+                            channel_id=str(claimed.channel_id),
+                            job_type=claimed.job_type,
+                        )
+                        signal_cancel()
+                except JobLeaseLostError:
+                    with state.lock:
+                        state.lease_lost = True
                     log_worker_event(
                         self._logger,
-                        logging.INFO,
-                        "worker.cancel_requested_observed",
-                        "Observed cancel_requested during lease renewal; signaling handler abort.",
+                        logging.WARNING,
+                        "worker.lease_lost_detected",
+                        "Lease renewal rejected with JobLeaseLostError; aborting handler immediately.",
                         worker_name=self._settings.worker_name,
                         job_id=str(claimed.job_id),
                         attempt_id=str(claimed.attempt_id),
@@ -1063,138 +1279,323 @@ class JobExecutor:
                         job_type=claimed.job_type,
                     )
                     signal_cancel()
-            except JobLeaseLostError:
-                with state.lock:
-                    state.lease_lost = True
-                log_worker_event(
-                    self._logger,
-                    logging.WARNING,
-                    "worker.lease_lost_detected",
-                    "Lease renewal rejected with JobLeaseLostError; aborting handler immediately.",
-                    worker_name=self._settings.worker_name,
-                    job_id=str(claimed.job_id),
-                    attempt_id=str(claimed.attempt_id),
-                    channel_id=str(claimed.channel_id),
-                    job_type=claimed.job_type,
-                )
-                signal_cancel()
-                return
-            except (
-                SQLAlchemyError,
-                JobQueueStorageUnavailableError,
-                WorkerDatabaseClosedError,
-                OSError,
-            ) as exc:
-                last_renewal_mono = self._monotonic()
-                with state.lock:
-                    state.consecutive_hb_failures += 1
-                    failures_now = state.consecutive_hb_failures
-                    rem = state.confirmed_lease_deadline_mono - last_renewal_mono
-                log_worker_event(
-                    self._logger,
-                    logging.WARNING,
-                    "worker.lease_renewal_db_error",
-                    f"Lease renewal failed ({type(exc).__name__}); preserving previous confirmed lease deadline.",
-                    worker_name=self._settings.worker_name,
-                    job_id=str(claimed.job_id),
-                    attempt_id=str(claimed.attempt_id),
-                    extra={
-                        "consecutive_failures": failures_now,
-                        "remaining_confirmed_lease_seconds": round(max(0.0, rem), 2),
-                    },
-                )
-                if rem <= self._lease_safety_margin:
-                    with state.lock:
-                        state.self_aborted_lease_margin = True
-                    signal_cancel()
                     return
+                except (
+                    SQLAlchemyError,
+                    JobQueueStorageUnavailableError,
+                    WorkerDatabaseClosedError,
+                    OSError,
+                ) as exc:
+                    last_renewal_mono = self._monotonic()
+                    with state.lock:
+                        state.consecutive_hb_failures += 1
+                        failures_now = state.consecutive_hb_failures
+                        rem = state.confirmed_lease_deadline_mono - last_renewal_mono
+                        capped_now = state.lease_capped_by_deadline
+                    log_worker_event(
+                        self._logger,
+                        logging.WARNING,
+                        "worker.lease_renewal_db_error",
+                        f"Lease renewal failed ({type(exc).__name__}); preserving previous confirmed lease deadline.",
+                        worker_name=self._settings.worker_name,
+                        job_id=str(claimed.job_id),
+                        attempt_id=str(claimed.attempt_id),
+                        extra={
+                            "consecutive_failures": failures_now,
+                            "remaining_confirmed_lease_seconds": round(max(0.0, rem), 2),
+                        },
+                    )
+                    if self._is_lease_unsafe(
+                        now_mono=last_renewal_mono,
+                        confirmed_lease_deadline_mono=last_renewal_mono + rem,
+                        lease_capped_by_deadline=capped_now,
+                        consecutive_hb_failures=failures_now,
+                    ):
+                        with state.lock:
+                            state.self_aborted_lease_margin = True
+                        signal_cancel()
+                        return
+        except Exception as exc:
+            # Unexpected non-DB exception inside heartbeat thread: record failure safely
+            # so main supervisor enforces lease safety without unhandled thread crashes.
+            with state.lock:
+                state.hb_thread_failed = True
+                state.consecutive_hb_failures += 1
+            log_worker_event(
+                self._logger,
+                logging.ERROR,
+                "worker.heartbeat_thread_crashed",
+                f"Heartbeat supervision thread terminated unexpectedly ({type(exc).__name__}).",
+                worker_name=self._settings.worker_name,
+                job_id=str(claimed.job_id),
+                attempt_id=str(claimed.attempt_id),
+            )
+            wake_supervisor_needed = False
+            with state.lock:
+                if self._is_lease_unsafe(
+                    now_mono=self._monotonic(),
+                    confirmed_lease_deadline_mono=state.confirmed_lease_deadline_mono,
+                    lease_capped_by_deadline=state.lease_capped_by_deadline,
+                    consecutive_hb_failures=state.consecutive_hb_failures,
+                ):
+                    state.self_aborted_lease_margin = True
+                    wake_supervisor_needed = True
+            if wake_supervisor_needed:
+                signal_cancel()
 
     def _run_supervised_subprocess(
         self,
         *,
-        mp_ctx: Any,
-        handler: JobHandler,
+        serialized_handler_b64: str,
         validated_input_dict: dict[str, Any],
         claimed: ClaimedJob,
         attempt_dir: Path,
-        mp_cancel_event: Any,
+        cancel_event: threading.Event,
         state: _SupervisionState,
+        hb_thread: threading.Thread,
         progress_buffer: _ProgressBuffer,
         wake_heartbeat: threading.Event,
         wake_supervisor: threading.Event,
         shutdown_event: threading.Event,
         shutdown_requested_mono_fn: Callable[[], float | None] | None,
         signal_cancel: Callable[[], None],
-        supported_job_types: tuple[str, ...],
-        runtime_metadata: dict[str, Any] | None,
-        worker_started_at: datetime | None,
     ) -> tuple[_HandlerOutcome | None, bool, bool, bool, bool]:
-        progress_queue = mp_ctx.Queue(maxsize=64)
-        result_queue = mp_ctx.Queue(maxsize=1)
-        proc = mp_ctx.Process(
-            target=run_handler_in_subprocess,
-            kwargs={
-                "handler": handler,
-                "validated_input_dict": validated_input_dict,
-                "job_id": claimed.job_id,
-                "channel_id": claimed.channel_id,
-                "attempt_id": claimed.attempt_id,
-                "attempt_number": claimed.attempt_number,
-                "job_type": claimed.job_type,
-                "temp_dir_str": str(attempt_dir),
-                "execution_deadline_at": claimed.execution_deadline_at,
-                "mp_cancel_event": mp_cancel_event,
-                "progress_queue": progress_queue,
-                "result_queue": result_queue,
-            },
-            name=f"vf-job-{claimed.job_id.hex[:8]}",
-            daemon=False,
+        init_payload = (
+            json.dumps(
+                {
+                    "handler_b64": serialized_handler_b64,
+                    "validated_input_dict": validated_input_dict,
+                    "job_id": str(claimed.job_id),
+                    "channel_id": str(claimed.channel_id),
+                    "attempt_id": str(claimed.attempt_id),
+                    "attempt_number": claimed.attempt_number,
+                    "job_type": claimed.job_type,
+                    "temp_dir_str": str(attempt_dir),
+                    "execution_deadline_at": claimed.execution_deadline_at.isoformat(),
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        if len(init_payload) > MAX_IPC_INIT_BYTES:
+            return (
+                _HandlerOutcome(
+                    kind="error",
+                    error_code="invalid_job_input",
+                    error_message="Serialized job initialization payload exceeded IPC limit.",
+                    failure_kind=FailureKind.PERMANENT.value,
+                ),
+                False,
+                False,
+                False,
+                False,
+            )
+
+        isolated_env = build_isolated_subprocess_env(
+            attempt_dir=attempt_dir,
+            worker_root_dir=WORKER_ROOT_DIR,
         )
-        proc.start()
+
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "worker.subprocess_entry"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=isolated_env,
+                cwd=str(attempt_dir),
+            )
+        except OSError as exc:
+            return (
+                _HandlerOutcome(
+                    kind="error",
+                    error_code="worker_subprocess_start_failed",
+                    error_message=f"Failed to spawn isolated handler subprocess ({type(exc).__name__}).",
+                    failure_kind=FailureKind.TRANSIENT.value,
+                ),
+                False,
+                False,
+                False,
+                False,
+            )
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stdin_pipe = proc.stdin
+        stdout_pipe = proc.stdout
+        stderr_pipe = proc.stderr
+        stdin_lock = threading.Lock()
+        cancel_sent = [False]
+
+        def _send_cancel_to_child() -> None:
+            with stdin_lock:
+                if cancel_sent[0]:
+                    return
+                cancel_sent[0] = True
+                try:
+                    stdin_pipe.write(b"CANCEL\n")
+                    stdin_pipe.flush()
+                except (OSError, ValueError):
+                    pass
+
+        outcome_lock = threading.Lock()
+        terminal_outcome: list[_HandlerOutcome] = []
+        result_received = threading.Event()
+
+        def _set_terminal_outcome(item: _HandlerOutcome) -> None:
+            with outcome_lock:
+                if not terminal_outcome:
+                    terminal_outcome.append(item)
+            result_received.set()
+            wake_supervisor.set()
+
+        def _read_stdout_loop() -> None:
+            try:
+                while True:
+                    raw_line = stdout_pipe.readline(MAX_IPC_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > MAX_IPC_LINE_BYTES:
+                        _set_terminal_outcome(
+                            _HandlerOutcome(
+                                kind="error",
+                                error_code="invalid_job_output",
+                                error_message="Handler IPC output line exceeded maximum allowed size.",
+                                failure_kind=FailureKind.PERMANENT.value,
+                            )
+                        )
+                        break
+                    try:
+                        msg = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    msg_type = msg.get("type")
+                    if msg_type == "progress":
+                        pct = msg.get("percent")
+                        if isinstance(pct, int) and not isinstance(pct, bool) and 0 <= pct <= 100:
+                            raw_msg = msg.get("message")
+                            progress_buffer.record(
+                                pct, raw_msg if isinstance(raw_msg, str) else None
+                            )
+                            wake_heartbeat.set()
+                    elif msg_type == "result":
+                        kind = msg.get("kind")
+                        if kind == "ok":
+                            _set_terminal_outcome(
+                                _HandlerOutcome(kind="ok", output=msg.get("output"))
+                            )
+                        elif kind == "cancelled":
+                            _set_terminal_outcome(
+                                _HandlerOutcome(
+                                    kind="cancelled",
+                                    error_code=str(msg.get("error_code") or "handler_cancelled"),
+                                    error_message=str(
+                                        msg.get("error_message")
+                                        or "Job execution was cancelled cooperatively."
+                                    ),
+                                    failure_kind="cancelled",
+                                )
+                            )
+                        else:
+                            _set_terminal_outcome(
+                                _HandlerOutcome(
+                                    kind="error",
+                                    error_code=str(msg.get("error_code") or "handler_error"),
+                                    error_message=str(
+                                        msg.get("error_message") or "Job execution failed."
+                                    ),
+                                    failure_kind=str(
+                                        msg.get("failure_kind") or FailureKind.TRANSIENT.value
+                                    ),
+                                )
+                            )
+                        break
+            except (OSError, ValueError):
+                pass
+            finally:
+                wake_supervisor.set()
+
+        def _drain_stderr_loop() -> None:
+            try:
+                while stderr_pipe.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        stdout_thread = threading.Thread(
+            target=_read_stdout_loop,
+            name=f"vf-ipc-out-{claimed.job_id.hex[:8]}",
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_drain_stderr_loop,
+            name=f"vf-ipc-err-{claimed.job_id.hex[:8]}",
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        # Write init payload line to child stdin (keeping stdin open for instant CANCEL signal).
+        try:
+            with stdin_lock:
+                stdin_pipe.write(init_payload)
+                stdin_pipe.flush()
+        except (OSError, ValueError):
+            pass
 
         timed_out = False
         shutdown_aborted = False
         process_terminated = False
         shutdown_grace_deadline_mono: float | None = None
 
-        def _drain_progress() -> None:
-            while True:
-                try:
-                    msg = progress_queue.get_nowait()
-                except queue.Empty:
-                    break
-                except (OSError, ValueError):
-                    break
-                if isinstance(msg, dict) and isinstance(msg.get("percent"), int):
-                    progress_buffer.record(msg["percent"], msg.get("message"))
-                    wake_heartbeat.set()
-
         def _force_terminate_subprocess() -> bool:
             signal_cancel()
-            proc.join(timeout=self._terminate_grace)
-            if not proc.is_alive():
+            _send_cancel_to_child()
+            try:
+                proc.wait(timeout=self._terminate_grace)
                 return False
-            proc.terminate()
-            proc.join(timeout=min(2.0, self._terminate_grace))
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=min(2.0, self._terminate_grace))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except OSError:
+                    pass
+            except OSError:
+                pass
             return True
 
         try:
-            while proc.is_alive():
-                _drain_progress()
+            while proc.poll() is None:
+                if cancel_event.is_set():
+                    _send_cancel_to_child()
+
                 now_mono = self._monotonic()
                 with state.lock:
                     lease_lost = state.lease_lost
                     self_aborted = state.self_aborted_lease_margin
                     confirmed_lease_deadline = state.confirmed_lease_deadline_mono
                     hard_deadline = state.hard_execution_deadline_mono
+                    lease_capped = state.lease_capped_by_deadline
                     failures = state.consecutive_hb_failures
-                    draining_notified = state.draining_notified
+                    draining_requested = state.draining_requested
 
-                # Independent local lease-margin guard (protects against blocked HB thread too).
-                if failures > 0 and (confirmed_lease_deadline - now_mono) <= self._lease_safety_margin:
+                # Independent lease safety check (protects against blocked FIRST renewal,
+                # slow renewals, DB disconnects, and dead heartbeat threads).
+                hb_dead = not hb_thread.is_alive()
+                if self._is_lease_unsafe(
+                    now_mono=now_mono,
+                    confirmed_lease_deadline_mono=confirmed_lease_deadline,
+                    lease_capped_by_deadline=lease_capped,
+                    consecutive_hb_failures=failures + (1 if hb_dead else 0),
+                ):
                     with state.lock:
                         state.self_aborted_lease_margin = True
                     self_aborted = True
@@ -1209,16 +1610,11 @@ class JobExecutor:
                     break
 
                 if shutdown_event.is_set():
-                    if not draining_notified:
+                    if not draining_requested:
                         with state.lock:
-                            state.draining_notified = True
-                        self._upsert_worker_status_best_effort(
-                            status=WorkerStatus.DRAINING.value,
-                            current_job_id=claimed.job_id,
-                            supported_job_types=supported_job_types,
-                            runtime_metadata=runtime_metadata,
-                            worker_started_at=worker_started_at,
-                        )
+                            state.draining_requested = True
+                        # Delegate draining heartbeat to HB thread — never block supervisor on DB!
+                        wake_heartbeat.set()
                     if shutdown_grace_deadline_mono is None:
                         req_mono = (
                             shutdown_requested_mono_fn()
@@ -1233,60 +1629,63 @@ class JobExecutor:
                         process_terminated = _force_terminate_subprocess()
                         break
 
+                if result_received.is_set():
+                    # Terminal frame received; give child a brief moment to exit cleanly.
+                    try:
+                        proc.wait(timeout=min(1.0, self._terminate_grace))
+                    except subprocess.TimeoutExpired:
+                        process_terminated = _force_terminate_subprocess()
+                    break
+
                 wake_supervisor.wait(timeout=self._supervision_poll)
                 wake_supervisor.clear()
 
-            _drain_progress()
-            if proc.is_alive():
-                proc.join(timeout=1.0)
-            still_alive = proc.is_alive()
+            # Wait briefly for stdout reader to finish consuming final buffered bytes.
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=1.0)
+            still_alive = proc.poll() is None
 
             outcome: _HandlerOutcome | None = None
-            if not timed_out and not shutdown_aborted:
-                try:
-                    raw_msg = result_queue.get(timeout=1.0)
-                    if isinstance(raw_msg, dict):
-                        kind = raw_msg.get("kind")
-                        if kind == "ok":
-                            outcome = _HandlerOutcome(kind="ok", output=raw_msg.get("output"))
-                        elif kind == "cancelled":
-                            outcome = _HandlerOutcome(
-                                kind="cancelled",
-                                error_code=raw_msg.get("error_code"),
-                                error_message=raw_msg.get("error_message"),
-                                failure_kind="cancelled",
-                            )
-                        else:
-                            outcome = _HandlerOutcome(
-                                kind="error",
-                                error_code=raw_msg.get("error_code") or "handler_error",
-                                error_message=raw_msg.get("error_message")
-                                or "Job execution failed.",
-                                failure_kind=raw_msg.get("failure_kind")
-                                or FailureKind.TRANSIENT.value,
-                            )
-                except queue.Empty:
-                    exit_code = proc.exitcode
-                    outcome = _HandlerOutcome(
-                        kind="error",
-                        error_code="worker_subprocess_crashed",
-                        error_message=(
-                            f"Isolated handler subprocess exited unexpectedly (exit_code={exit_code})."
-                        ),
-                        failure_kind=FailureKind.TRANSIENT.value,
-                    )
+            with outcome_lock:
+                if terminal_outcome:
+                    outcome = terminal_outcome[0]
+
+            if outcome is None and not timed_out and not shutdown_aborted:
+                exit_code = proc.returncode
+                outcome = _HandlerOutcome(
+                    kind="error",
+                    error_code="worker_subprocess_crashed",
+                    error_message=(
+                        f"Isolated handler subprocess exited unexpectedly (exit_code={exit_code})."
+                    ),
+                    failure_kind=FailureKind.TRANSIENT.value,
+                )
 
             return outcome, timed_out, shutdown_aborted, process_terminated, still_alive
         finally:
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=1.0)
-            for q in (progress_queue, result_queue):
+            if proc.poll() is None:
                 try:
-                    q.close()
-                    q.join_thread()
-                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except OSError:
                     pass
+            with stdin_lock:
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
+            for pipe in (stdout_pipe, stderr_pipe):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
 
     def _run_supervised_thread(
         self,
@@ -1297,15 +1696,13 @@ class JobExecutor:
         attempt_dir: Path,
         cancel_event: threading.Event,
         state: _SupervisionState,
+        hb_thread: threading.Thread,
         progress_buffer: _ProgressBuffer,
         wake_heartbeat: threading.Event,
         wake_supervisor: threading.Event,
         shutdown_event: threading.Event,
         shutdown_requested_mono_fn: Callable[[], float | None] | None,
         signal_cancel: Callable[[], None],
-        supported_job_types: tuple[str, ...],
-        runtime_metadata: dict[str, Any] | None,
-        worker_started_at: datetime | None,
     ) -> tuple[_HandlerOutcome | None, bool, bool, bool]:
         done_event = threading.Event()
         outcome_holder: list[_HandlerOutcome] = []
@@ -1354,10 +1751,17 @@ class JobExecutor:
                 self_aborted = state.self_aborted_lease_margin
                 confirmed_lease_deadline = state.confirmed_lease_deadline_mono
                 hard_deadline = state.hard_execution_deadline_mono
+                lease_capped = state.lease_capped_by_deadline
                 failures = state.consecutive_hb_failures
-                draining_notified = state.draining_notified
+                draining_requested = state.draining_requested
 
-            if failures > 0 and (confirmed_lease_deadline - now_mono) <= self._lease_safety_margin:
+            hb_dead = not hb_thread.is_alive()
+            if self._is_lease_unsafe(
+                now_mono=now_mono,
+                confirmed_lease_deadline_mono=confirmed_lease_deadline,
+                lease_capped_by_deadline=lease_capped,
+                consecutive_hb_failures=failures + (1 if hb_dead else 0),
+            ):
                 with state.lock:
                     state.self_aborted_lease_margin = True
                 self_aborted = True
@@ -1374,16 +1778,10 @@ class JobExecutor:
                 break
 
             if shutdown_event.is_set():
-                if not draining_notified:
+                if not draining_requested:
                     with state.lock:
-                        state.draining_notified = True
-                    self._upsert_worker_status_best_effort(
-                        status=WorkerStatus.DRAINING.value,
-                        current_job_id=claimed.job_id,
-                        supported_job_types=supported_job_types,
-                        runtime_metadata=runtime_metadata,
-                        worker_started_at=worker_started_at,
-                    )
+                        state.draining_requested = True
+                    wake_heartbeat.set()
                 if shutdown_grace_deadline_mono is None:
                     req_mono = (
                         shutdown_requested_mono_fn()

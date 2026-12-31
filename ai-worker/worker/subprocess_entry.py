@@ -1,24 +1,37 @@
-"""Process-isolated handler execution entrypoint for ViralFlow AI Worker (VF-042).
+"""Process-isolated handler execution entrypoint for ViralFlow AI Worker (VF-042 / VF-042A).
 
 Security & isolation guarantees:
-- Executed strictly via ``multiprocessing.get_context("spawn")`` so behavior is
-  identical on Windows development hosts and Linux AMD64/ARM64 production hosts.
-- Receives ZERO SQLAlchemy engines, ZERO database sessions, ZERO database
-  credentials, and ZERO lease fencing tokens.
-- Communicates progress updates and sanitized final result/error envelopes back
-  to the parent ``JobExecutor`` over a bounded ``multiprocessing.Queue``.
-- Enables genuine OS-level ``terminate()`` / ``kill()`` enforcement when a
-  non-cooperative or hanging handler ignores cooperative cancellation past its
-  authoritative ``execution_deadline_at``.
+- Launched via ``subprocess.Popen([sys.executable, "-m", "worker.subprocess_entry"], env=minimal_env, cwd=attempt_dir)``
+  so isolated handler processes receive ONLY a minimal OS runtime environment and
+  NEVER inherit parent ``DATABASE_URL``, ``AUTH_*``, ``TOTP_*``, OAuth secrets,
+  cloud credentials, or unrelated worker/backend environment variables.
+- Running with ``cwd=attempt_dir`` prevents accidental ``.env`` auto-loading from
+  ``ai-worker/`` or ``backend/``.
+- Saves the protocol pipe before redirecting ``sys.stdout`` to ``sys.stderr`` so
+  accidental handler ``print()`` calls can never corrupt NDJSON IPC frames.
+- Enforces strict serialized IPC byte limits (``MAX_IPC_RESULT_BYTES``) BEFORE
+  writing results, rejecting oversized outputs (e.g. 1 MiB) cleanly without
+  pipe stalls or unbounded memory buffering.
+- Listens on ``sys.stdin`` for instant cooperative ``CANCEL`` signals without
+  ``multiprocessing.Queue`` feeder-thread deadlocks.
+
+Note on scope: this provides clean process & environment credential isolation and
+enforceable OS-level process termination (Windows & Linux ARM64), not OS-kernel
+sandboxing (containers/seccomp/AppArmor belong to Milestone 15).
 """
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime
+import json
+import os
 from pathlib import Path
-import queue
+import pickle
+import sys
 import threading
-from typing import Any
+import time
+from typing import Any, TextIO
 import uuid
 
 from app.jobs.lifecycle import sanitize_error_code, sanitize_error_message
@@ -34,25 +47,86 @@ from worker.exceptions import (
     UnsupportedJobTypeError,
     WorkerError,
 )
-from worker.registry import JobHandler
+
+# Bounded IPC limits: comfortably above JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES (49,152 B)
+# while rejecting multi-hundred-KiB / 1 MiB oversized payloads before pipe transfer.
+MAX_IPC_INIT_BYTES = 262_144
+MAX_IPC_RESULT_BYTES = 65_536
+MAX_IPC_LINE_BYTES = 98_304
+_MIN_PROGRESS_INTERVAL_SECONDS = 0.05
+
+_COMMON_ALLOWED_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "VIRTUAL_ENV",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+
+_WINDOWS_ALLOWED_ENV_KEYS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "OS",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
 
 
-def _bridge_cancel_event(
-    mp_cancel_event: Any,
-    local_cancel_event: threading.Event,
-    stop_bridge: threading.Event,
-) -> None:
-    """Mirror a ``multiprocessing.Event`` into a standard ``threading.Event``."""
-    while not stop_bridge.is_set():
-        if mp_cancel_event.wait(0.05):
-            local_cancel_event.set()
-            return
+def build_isolated_subprocess_env(
+    *,
+    attempt_dir: Path,
+    worker_root_dir: Path,
+    parent_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct a minimal allowlisted environment for an isolated handler child process.
+
+    Never mutates global ``os.environ``; excludes all database URLs, auth secrets,
+    TOTP keys, OAuth credentials, cloud keys, and ``WORKER_*`` configuration.
+    """
+    source = parent_env if parent_env is not None else dict(os.environ)
+    isolated: dict[str, str] = {}
+
+    allowed_keys = list(_COMMON_ALLOWED_ENV_KEYS)
+    if sys.platform == "win32":
+        allowed_keys.extend(_WINDOWS_ALLOWED_ENV_KEYS)
+
+    # Case-insensitive lookup on Windows so SystemRoot/SYSTEMROOT both match cleanly.
+    if sys.platform == "win32":
+        lower_map = {k.upper(): v for k, v in source.items()}
+        for key in allowed_keys:
+            if key.upper() in lower_map:
+                isolated[key] = lower_map[key.upper()]
+    else:
+        for key in allowed_keys:
+            if key in source:
+                isolated[key] = source[key]
+
+    attempt_str = str(attempt_dir)
+    isolated["TMP"] = attempt_str
+    isolated["TEMP"] = attempt_str
+    isolated["TMPDIR"] = attempt_str
+    isolated["HOME"] = attempt_str
+    if sys.platform == "win32":
+        isolated["USERPROFILE"] = attempt_str
+
+    isolated["PYTHONUTF8"] = "1"
+    isolated["PYTHONDONTWRITEBYTECODE"] = "1"
+    isolated["PYTHONNOUSERSITE"] = "1"
+    isolated["PYTHONPATH"] = str(worker_root_dir)
+    isolated["VIRALFLOW_ISOLATED_HANDLER"] = "1"
+    return isolated
 
 
 def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
     """Serialize any handler exception into a strictly sanitized IPC error envelope."""
     if isinstance(exc, HandlerCancelledError):
         return {
+            "type": "result",
             "kind": "cancelled",
             "error_code": "handler_cancelled",
             "error_message": sanitize_error_message(exc.message)
@@ -61,6 +135,7 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
         }
     if isinstance(exc, HandlerTimeoutError):
         return {
+            "type": "result",
             "kind": "error",
             "error_code": sanitize_error_code(exc.error_code),
             "error_message": sanitize_error_message(exc.message)
@@ -78,6 +153,7 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
         ),
     ):
         return {
+            "type": "result",
             "kind": "error",
             "error_code": sanitize_error_code(exc.error_code),
             "error_message": sanitize_error_message(exc.message)
@@ -86,6 +162,7 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
         }
     if isinstance(exc, RetryableHandlerError):
         return {
+            "type": "result",
             "kind": "error",
             "error_code": sanitize_error_code(exc.error_code),
             "error_message": sanitize_error_message(exc.message)
@@ -94,6 +171,7 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
         }
     if isinstance(exc, WorkerError):
         return {
+            "type": "result",
             "kind": "error",
             "error_code": sanitize_error_code(exc.error_code),
             "error_message": sanitize_error_message(exc.message)
@@ -101,6 +179,7 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
             "failure_kind": "transient" if exc.retryable else "permanent",
         }
     return {
+        "type": "result",
         "kind": "error",
         "error_code": "unhandled_handler_exception",
         "error_message": sanitize_error_message(
@@ -111,50 +190,121 @@ def _classify_for_ipc(exc: Exception) -> dict[str, Any]:
     }
 
 
-def _safe_queue_put(ipc_queue: Any, item: dict[str, Any], *, block: bool = True) -> None:
-    try:
-        if block:
-            ipc_queue.put(item, timeout=2.0)
-        else:
-            ipc_queue.put_nowait(item)
-    except (queue.Full, OSError, ValueError):
-        pass
+def _write_frame(proto_out: TextIO, write_lock: threading.Lock, frame: dict[str, Any]) -> None:
+    line = json.dumps(frame, separators=(",", ":"), ensure_ascii=False) + "\n"
+    with write_lock:
+        try:
+            proto_out.write(line)
+            proto_out.flush()
+        except OSError:
+            pass
 
 
-def run_handler_in_subprocess(
-    *,
-    handler: JobHandler,
-    validated_input_dict: dict[str, Any],
-    job_id: uuid.UUID,
-    channel_id: uuid.UUID,
-    attempt_id: uuid.UUID,
-    attempt_number: int,
-    job_type: str,
-    temp_dir_str: str,
-    execution_deadline_at: datetime,
-    mp_cancel_event: Any,
-    progress_queue: Any,
-    result_queue: Any,
+def _cancel_listener(
+    stdin_stream: TextIO,
+    local_cancel: threading.Event,
+    stop_listener: threading.Event,
 ) -> None:
-    """Execute a single validated allowlisted handler inside an isolated child process."""
-    local_cancel = threading.Event()
-    if mp_cancel_event.is_set():
-        local_cancel.set()
+    """Wait on parent stdin for a cooperative CANCEL line or EOF."""
+    while not stop_listener.is_set():
+        try:
+            line = stdin_stream.readline(64)
+        except (OSError, ValueError):
+            local_cancel.set()
+            return
+        if not line:
+            if not stop_listener.is_set():
+                local_cancel.set()
+            return
+        if line.strip().upper() == "CANCEL":
+            local_cancel.set()
+            return
 
-    stop_bridge = threading.Event()
-    bridge_thread = threading.Thread(
-        target=_bridge_cancel_event,
-        args=(mp_cancel_event, local_cancel, stop_bridge),
-        name="vf-subprocess-cancel-bridge",
+
+def _run_from_stdio() -> int:
+    """Subprocess entrypoint reading init envelope from stdin and emitting NDJSON on stdout."""
+    proto_out = sys.stdout
+    # Redirect user handler stdout prints to stderr so NDJSON IPC can never be corrupted.
+    sys.stdout = sys.stderr
+    write_lock = threading.Lock()
+
+    try:
+        raw_init = sys.stdin.readline(MAX_IPC_INIT_BYTES + 1)
+        if not raw_init or len(raw_init.encode("utf-8")) > MAX_IPC_INIT_BYTES:
+            _write_frame(
+                proto_out,
+                write_lock,
+                {
+                    "type": "result",
+                    "kind": "error",
+                    "error_code": "worker_ipc_init_error",
+                    "error_message": "Invalid or oversized subprocess init payload.",
+                    "failure_kind": "permanent",
+                },
+            )
+            return 2
+
+        init_msg = json.loads(raw_init)
+        handler_bytes = base64.b64decode(init_msg["handler_b64"].encode("ascii"))
+        handler = pickle.loads(handler_bytes)
+        validated_input_dict: dict[str, Any] = init_msg["validated_input_dict"]
+        job_id = uuid.UUID(init_msg["job_id"])
+        channel_id = uuid.UUID(init_msg["channel_id"])
+        attempt_id = uuid.UUID(init_msg["attempt_id"])
+        attempt_number = int(init_msg["attempt_number"])
+        job_type = str(init_msg["job_type"])
+        temp_dir = Path(str(init_msg["temp_dir_str"]))
+        execution_deadline_at = datetime.fromisoformat(str(init_msg["execution_deadline_at"]))
+    except Exception as exc:
+        _write_frame(
+            proto_out,
+            write_lock,
+            {
+                "type": "result",
+                "kind": "error",
+                "error_code": "worker_ipc_init_error",
+                "error_message": sanitize_error_message(
+                    f"Failed to initialize isolated handler subprocess ({type(exc).__name__})."
+                )
+                or "Failed to initialize isolated handler subprocess.",
+                "failure_kind": "permanent",
+            },
+        )
+        return 2
+
+    local_cancel = threading.Event()
+    stop_listener = threading.Event()
+    listener_thread = threading.Thread(
+        target=_cancel_listener,
+        args=(sys.stdin, local_cancel, stop_listener),
+        name="vf-subprocess-cancel-listener",
         daemon=True,
     )
-    bridge_thread.start()
+    listener_thread.start()
+
+    last_progress_mono = [0.0]
+    last_progress_pct = [-1]
 
     def _report_progress(percent: int, message: str | None) -> None:
-        _safe_queue_put(
-            progress_queue,
-            {"percent": percent, "message": message},
-            block=False,
+        now = time.monotonic()
+        # Coalesce rapid flood bursts inside the child to protect IPC bandwidth.
+        if (
+            percent < 100
+            and last_progress_pct[0] != -1
+            and abs(percent - last_progress_pct[0]) < 5
+            and (now - last_progress_mono[0]) < _MIN_PROGRESS_INTERVAL_SECONDS
+        ):
+            return
+        last_progress_mono[0] = now
+        last_progress_pct[0] = percent
+        _write_frame(
+            proto_out,
+            write_lock,
+            {
+                "type": "progress",
+                "percent": percent,
+                "message": message,
+            },
         )
 
     context = ExecutionContext(
@@ -163,7 +313,7 @@ def run_handler_in_subprocess(
         attempt_id=attempt_id,
         attempt_number=attempt_number,
         job_type=job_type,
-        temp_dir=Path(temp_dir_str),
+        temp_dir=temp_dir,
         cancel_event=local_cancel,
         execution_deadline_at=execution_deadline_at,
         _progress_reporter=_report_progress,
@@ -176,9 +326,40 @@ def run_handler_in_subprocess(
             output_payload: Any = raw_output.model_dump(mode="json")
         else:
             output_payload = raw_output
-        _safe_queue_put(result_queue, {"kind": "ok", "output": output_payload})
+
+        result_frame: dict[str, Any] = {
+            "type": "result",
+            "kind": "ok",
+            "output": output_payload,
+        }
+        encoded = json.dumps(result_frame, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_IPC_RESULT_BYTES:
+            _write_frame(
+                proto_out,
+                write_lock,
+                {
+                    "type": "result",
+                    "kind": "error",
+                    "error_code": "invalid_job_output",
+                    "error_message": (
+                        f"Handler output payload ({len(encoded)} bytes) exceeded "
+                        f"maximum allowed IPC result limit ({MAX_IPC_RESULT_BYTES} bytes)."
+                    ),
+                    "failure_kind": "permanent",
+                },
+            )
+            return 0
+
+        with write_lock:
+            proto_out.write(encoded.decode("utf-8") + "\n")
+            proto_out.flush()
+        return 0
     except Exception as exc:
-        _safe_queue_put(result_queue, _classify_for_ipc(exc))
+        _write_frame(proto_out, write_lock, _classify_for_ipc(exc))
+        return 0
     finally:
-        stop_bridge.set()
-        bridge_thread.join(timeout=1.0)
+        stop_listener.set()
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_from_stdio())

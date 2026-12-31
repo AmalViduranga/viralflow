@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -128,6 +129,85 @@ class PicklableBadOutputHandler:
 
     def execute(self, payload: EchoInput, context: ExecutionContext) -> Any:
         return {"unexpected_field": "bad", "echoed": "x"}
+
+
+class EnvProbeOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    saw_database_url: bool
+    saw_synthetic_secret: bool
+    saw_auth_secret: bool
+    saw_oauth_secret: bool
+    cwd_matches_temp_dir: bool
+
+
+class PicklableEnvProbeHandler:
+    """Checks whether sensitive parent environment variables leaked into the child process."""
+
+    job_type = "test_env_probe"
+    input_model = EchoInput
+    output_model = EnvProbeOutput
+    is_simulated = False
+
+    def execute(self, payload: EchoInput, context: ExecutionContext) -> EnvProbeOutput:
+        return EnvProbeOutput(
+            saw_database_url="DATABASE_URL" in os.environ,
+            saw_synthetic_secret="VF_TEST_SYNTHETIC_SECRET" in os.environ,
+            saw_auth_secret="AUTH_CSRF_SECRET" in os.environ,
+            saw_oauth_secret="YOUTUBE_OAUTH_CLIENT_SECRET" in os.environ,
+            cwd_matches_temp_dir=Path.cwd().resolve() == context.temp_dir.resolve(),
+        )
+
+
+class LargeOutputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    blob: str
+    progress_count: int = 0
+
+
+class PicklableLargeOutputHandler:
+    """Emits a valid ~24 KiB payload (larger than OS pipe buffers) + optional progress flood."""
+
+    job_type = "test_large_output"
+    input_model = EchoInput
+    output_model = LargeOutputModel
+    is_simulated = False
+
+    def execute(self, payload: EchoInput, context: ExecutionContext) -> LargeOutputModel:
+        # payload.steps controls progress flood count; payload.value encodes desired KiB size.
+        size_bytes = int(payload.value) if payload.value.isdigit() else 24_000
+        for idx in range(payload.steps):
+            pct = min(99, idx % 100)
+            context.report_progress(pct, f"flood-{idx}")
+        return LargeOutputModel(blob="A" * size_bytes, progress_count=payload.steps)
+
+
+class PicklableCrashHandler:
+    """Terminates the child process abruptly before emitting any IPC result."""
+
+    job_type = "test_crash"
+    input_model = EchoInput
+    output_model = EchoOutput
+    is_simulated = False
+
+    def execute(self, payload: EchoInput, context: ExecutionContext) -> EchoOutput:
+        os._exit(99)
+
+
+class PicklableDelayThenFinishHandler:
+    """Waits briefly (honoring cancel) then returns valid output near deadline."""
+
+    job_type = "test_near_deadline"
+    input_model = EchoInput
+    output_model = EchoOutput
+    is_simulated = False
+
+    def execute(self, payload: EchoInput, context: ExecutionContext) -> EchoOutput:
+        delay_ms = int(payload.value) if payload.value.isdigit() else 100
+        deadline = time.monotonic() + (delay_ms / 1000.0)
+        while time.monotonic() < deadline:
+            context.check_cancelled()
+            time.sleep(0.01)
+        return EchoOutput(echoed=f"done-{delay_ms}")
 
 
 class FakeClock:
