@@ -15,7 +15,7 @@ Design & Least-Privilege Guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 import threading
 
@@ -106,7 +106,7 @@ class WorkerDatabaseManager:
         return self._session_factory
 
     @contextmanager
-    def session_scope(self) -> Iterator[Session]:
+    def session_scope(self) -> Generator[Session]:
         """Yield a short-lived ``Session`` with explicit rollback on error and guaranteed close.
 
         Callers own ``session.commit()`` explicitly; never hold this context open

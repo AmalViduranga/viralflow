@@ -157,8 +157,10 @@ def configure_worker_logging(
     target_stream = stream if stream is not None else sys.stdout
     existing_handler: logging.StreamHandler[Any] | None = None
     for handler in logger.handlers:
-        if getattr(handler, _WORKER_HANDLER_ATTR, False):
-            existing_handler = handler  # type: ignore[assignment]
+        if isinstance(handler, logging.StreamHandler) and getattr(
+            handler, _WORKER_HANDLER_ATTR, False
+        ):
+            existing_handler = handler
             break
 
     if existing_handler is None:

@@ -71,7 +71,7 @@ def _format_sanitized_validation_error(exc: ValidationError) -> str:
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_input=False):
         loc = ".".join(str(segment) for segment in err.get("loc", ())) or "config"
-        msg = redact_log_text(str(err.get("msg", "Invalid configuration value.")))
+        msg = redact_log_text(err.get("msg", "Invalid configuration value."))
         parts.append(f"{loc}: {msg}")
     return "; ".join(parts) if parts else "Worker configuration validation failed."
 

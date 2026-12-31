@@ -15,7 +15,7 @@ Security & Reliability Guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -189,7 +189,7 @@ class AttemptWorkspaceManager:
         """Check available free disk space under ``base_dir`` and return free MiB."""
         root = self._ensure_safe_base_dir()
         usage = self._disk_usage_fn(root)
-        free_mib = int(usage.free // _BYTES_PER_MIB)
+        free_mib = usage.free // _BYTES_PER_MIB
         if free_mib < self._min_free_disk_mib:
             raise InsufficientDiskSpaceError(
                 f"Available free disk space ({free_mib} MiB) is below required "
@@ -236,7 +236,7 @@ class AttemptWorkspaceManager:
         self,
         job_id: uuid.UUID | str,
         attempt_number: int,
-    ) -> Iterator[Path]:
+    ) -> Generator[Path]:
         """Allocate an isolated per-attempt directory and deterministically clean it up."""
         self.ensure_free_disk_space()
         job_dir, attempt_dir = self._resolve_attempt_path(

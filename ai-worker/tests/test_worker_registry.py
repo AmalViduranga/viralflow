@@ -219,6 +219,45 @@ def test_production_blocks_mock_registration_resolution_and_previously_queued_mo
     assert "mock_test_only" in dev_reg.supported_job_types()
 
 
+def test_registry_normalizes_app_env_strings_and_enums_while_preserving_prod_guards(
+    tmp_path: Path,
+) -> None:
+    """Validates lowercase, mixed-case, whitespace-padded string and enum app_env inputs."""
+    # Valid lowercase string.
+    dev_str_reg = JobHandlerRegistry(app_env="development", enable_mock_handlers=True)
+    assert dev_str_reg.mock_handlers_allowed is True
+    dev_str_reg.register(_TestMockHandler())
+    assert "mock_test_only" in dev_str_reg.supported_job_types()
+
+    # Mixed-case & whitespace-padded non-production string.
+    testing_str_reg = JobHandlerRegistry(app_env="  TeStInG \t", enable_mock_handlers=True)
+    assert testing_str_reg.mock_handlers_allowed is True
+    testing_str_reg.register(_TestMockHandler())
+
+    # Enum input with mocks disabled stays fail-closed.
+    enum_reg = JobHandlerRegistry(
+        app_env=WorkerAppEnvironment.DEVELOPMENT, enable_mock_handlers=False
+    )
+    assert enum_reg.mock_handlers_allowed is False
+    with pytest.raises(MockHandlersDisabledError):
+        enum_reg.register(_TestMockHandler())
+
+    # Whitespace-padded mixed-case production string enforces hard mock lockout.
+    with pytest.raises(MockHandlersDisabledError):
+        JobHandlerRegistry(app_env="  PrOdUcTiOn  ", enable_mock_handlers=True)
+
+    prod_str_reg = JobHandlerRegistry(app_env="  PRODUCTION\n", enable_mock_handlers=False)
+    assert prod_str_reg.mock_handlers_allowed is False
+    with pytest.raises(MockHandlersDisabledError):
+        prod_str_reg.register(_TestMockHandler())
+    with pytest.raises(MockHandlersDisabledError):
+        prod_str_reg.execute_handler("mock_noop", {}, _make_context(tmp_path))
+
+    # Unknown environment string fails fast with ValueError.
+    with pytest.raises(ValueError):
+        JobHandlerRegistry(app_env="staging", enable_mock_handlers=False)
+
+
 def test_execution_context_cancellation_progress_and_deadline_contracts(
     tmp_path: Path,
 ) -> None:

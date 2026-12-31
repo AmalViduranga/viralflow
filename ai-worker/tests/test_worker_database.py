@@ -59,7 +59,7 @@ def test_database_manager_applies_conservative_pool_budget_and_disposes_cleanly(
 
         mgr.dispose()
         fake_engine.dispose.assert_called_once()
-        assert mgr.has_engine is False
+        assert not mgr.has_engine
 
 
 def test_session_scope_isolates_sessions_rolls_back_on_error_and_closes() -> None:

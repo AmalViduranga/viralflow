@@ -53,10 +53,10 @@ def test_worker_settings_numeric_and_cross_field_boundaries() -> None:
     """Enforces concurrency <= 4, poll_min <= poll_max, and heartbeat < lease/2."""
     # Max concurrency cap = 4.
     assert WorkerSettings(_env_file=None, worker_max_concurrency=4).worker_max_concurrency == 4
-    with pytest.raises(ValidationError):
-        WorkerSettings(_env_file=None, worker_max_concurrency=5)
-    with pytest.raises(ValidationError):
-        WorkerSettings(_env_file=None, worker_max_concurrency=0)
+    invalid_concurrencies: tuple[int, ...] = (5, 0)
+    for invalid_concurrency in invalid_concurrencies:
+        with pytest.raises(ValidationError):
+            WorkerSettings(_env_file=None, worker_max_concurrency=invalid_concurrency)
 
     # Poll min must not exceed poll max.
     with pytest.raises(ValidationError, match="WORKER_POLL_MIN_SECONDS"):

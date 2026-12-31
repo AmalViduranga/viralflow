@@ -86,7 +86,7 @@ class JobHandlerRegistry:
         normalized_env = (
             app_env
             if isinstance(app_env, WorkerAppEnvironment)
-            else WorkerAppEnvironment(str(app_env).strip().lower())
+            else WorkerAppEnvironment(app_env.strip().lower())
         )
         if normalized_env is WorkerAppEnvironment.PRODUCTION and enable_mock_handlers:
             raise MockHandlersDisabledError(
