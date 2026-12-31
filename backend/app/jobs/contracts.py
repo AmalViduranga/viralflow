@@ -17,6 +17,13 @@ from typing import Any
 import uuid
 
 from app.jobs.exceptions import InvalidQueueConfigurationError
+from app.jobs.lifecycle import (
+    DEFAULT_RETRY_BASE_DELAY_SECONDS,
+    DEFAULT_RETRY_JITTER_MAX_FACTOR,
+    DEFAULT_RETRY_JITTER_MIN_FACTOR,
+    DEFAULT_RETRY_MAX_DELAY_SECONDS,
+    RetryBackoffPolicy,
+)
 from app.models.job import JobStatus
 
 DEFAULT_MAX_QUEUED_PER_CHANNEL = 25
@@ -50,6 +57,10 @@ class QueuePolicyConfig:
     default_lease_seconds: int = DEFAULT_LEASE_SECONDS
     priority_aging_step_seconds: int = DEFAULT_PRIORITY_AGING_STEP_SECONDS
     worker_stale_threshold_seconds: int = DEFAULT_WORKER_STALE_THRESHOLD_SECONDS
+    retry_base_delay_seconds: float = DEFAULT_RETRY_BASE_DELAY_SECONDS
+    retry_max_delay_seconds: float = DEFAULT_RETRY_MAX_DELAY_SECONDS
+    retry_jitter_min_factor: float = DEFAULT_RETRY_JITTER_MIN_FACTOR
+    retry_jitter_max_factor: float = DEFAULT_RETRY_JITTER_MAX_FACTOR
     app_env: str = "development"
     enable_mock_jobs: bool = False
 
@@ -94,6 +105,23 @@ class QueuePolicyConfig:
                 f"worker_stale_threshold_seconds must be between "
                 f"{MIN_WORKER_STALE_THRESHOLD_SECONDS} and {MAX_WORKER_STALE_THRESHOLD_SECONDS}."
             )
+        # Validate retry backoff configuration bounds eagerly.
+        RetryBackoffPolicy(
+            base_delay_seconds=self.retry_base_delay_seconds,
+            max_delay_seconds=self.retry_max_delay_seconds,
+            jitter_min_factor=self.retry_jitter_min_factor,
+            jitter_max_factor=self.retry_jitter_max_factor,
+        )
+
+    @property
+    def retry_backoff(self) -> RetryBackoffPolicy:
+        """Return the validated bounded exponential backoff policy."""
+        return RetryBackoffPolicy(
+            base_delay_seconds=self.retry_base_delay_seconds,
+            max_delay_seconds=self.retry_max_delay_seconds,
+            jitter_min_factor=self.retry_jitter_min_factor,
+            jitter_max_factor=self.retry_jitter_max_factor,
+        )
 
     @property
     def mock_execution_allowed(self) -> bool:
@@ -365,3 +393,177 @@ class WorkerFleetSummary:
     stale_threshold_seconds: int
     observed_at: datetime
     items: tuple[WorkerHeartbeatSummary, ...]
+
+
+# ---------------------------------------------------------------------------
+# VF-040 Lifecycle, Lease Fencing, Cancellation, Retry, Recovery & Retention
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerLeaseProof:
+    """Internal worker fencing proof required for every worker-authorized write.
+
+    ``__repr__`` redacts ``lease_token`` to prevent secret fencing tokens from
+    appearing in application logs or exception traces.
+    """
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    lease_token: uuid.UUID
+
+    def __repr__(self) -> str:
+        return (
+            f"<WorkerLeaseProof job_id={self.job_id!r} "
+            f"attempt_id={self.attempt_id!r}>"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RenewJobLeaseCommand:
+    """Fenced worker command to renew an active lease and optionally update progress."""
+
+    lease: WorkerLeaseProof
+    lease_seconds: int | None = None
+    progress_percent: int | None = None
+    progress_message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseRenewalResult:
+    """Result of a fenced lease renewal or progress update."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    status: str
+    cancel_requested: bool
+    lease_expires_at: datetime
+    execution_deadline_at: datetime
+    last_heartbeat_at: datetime
+    progress_percent: int
+    progress_message: str | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateJobProgressCommand:
+    """Fenced worker command to report bounded execution progress without extending lease."""
+
+    lease: WorkerLeaseProof
+    progress_percent: int
+    progress_message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteJobCommand:
+    """Fenced worker command to atomically complete a job and its running attempt."""
+
+    lease: WorkerLeaseProof
+    result_payload: dict[str, Any] = field(default_factory=dict)
+    result_summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FailJobCommand:
+    """Fenced worker command to fail an attempt with transient, permanent, or timeout semantics."""
+
+    lease: WorkerLeaseProof
+    error_code: str
+    error_message: str
+    failure_kind: str = "transient"
+    result_summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FinalizeCancelledJobCommand:
+    """Fenced worker command to cooperatively finalize a ``cancel_requested`` job."""
+
+    lease: WorkerLeaseProof
+    reason: str | None = None
+    result_summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelJobCommand:
+    """Owner-scoped administrator command to cancel a non-terminal job."""
+
+    actor: QueueActorContext
+    job_id: uuid.UUID
+    expected_version: int
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelJobResult:
+    """Result of an administrator job cancellation request."""
+
+    job: JobSummary
+    already_cancel_requested: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RetryJobCommand:
+    """Owner-scoped administrator command to idempotently create a retry child job."""
+
+    actor: QueueActorContext
+    job_id: uuid.UUID
+    expected_version: int
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetryJobResult:
+    """Result of an administrator manual retry operation."""
+
+    job: JobSummary
+    idempotent_replay: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredLeaseItem:
+    """Summary of one stale lease recovered by ``recover_stale_leases``."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    previous_status: str
+    new_status: str
+    attempt_outcome: str
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverStaleLeasesResult:
+    """Bounded result of a single ``recover_stale_leases`` maintenance sweep."""
+
+    recovered_count: int
+    items: tuple[RecoveredLeaseItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExpireOverdueJobsResult:
+    """Bounded result of a single ``expire_overdue_jobs`` maintenance sweep."""
+
+    expired_count: int
+    expired_job_ids: tuple[uuid.UUID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelArchiveJobsResult:
+    """Summary of channel jobs updated inside an ``archive_channel`` transaction."""
+
+    cancelled_queued_count: int
+    cancel_requested_running_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeTerminalJobsResult:
+    """Summary of one opt-in leaf-first ``purge_expired_terminal_jobs`` invocation."""
+
+    deleted_attempts_count: int
+    deleted_jobs_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeWorkerHeartbeatsResult:
+    """Summary of one opt-in ``purge_stale_worker_heartbeats`` invocation."""
+
+    deleted_heartbeats_count: int

@@ -62,6 +62,38 @@ class JobIdempotencyConflictError(JobQueueError):
     )
 
 
+class JobLeaseLostError(JobQueueError):
+    """Raised when a worker's lease token, attempt ownership, state, or deadline check fails."""
+
+    status_code = 409
+    code = "job_lease_lost"
+    default_message = "Worker lease ownership is no longer valid."
+
+
+class InvalidJobStateTransitionError(JobQueueError):
+    """Raised when a requested job lifecycle state transition is not permitted."""
+
+    status_code = 409
+    code = "invalid_job_state"
+    default_message = "Job state does not allow the requested operation."
+
+
+class JobVersionConflictError(JobQueueError):
+    """Raised when an optimistic concurrency version check fails on a job mutation."""
+
+    status_code = 409
+    code = "version_conflict"
+    default_message = "Job was modified concurrently. Refresh and retry."
+
+
+class ActiveRetryAlreadyExistsError(JobQueueError):
+    """Raised when a manual retry is requested while a non-terminal retry child already exists."""
+
+    status_code = 409
+    code = "active_retry_already_exists"
+    default_message = "An active retry job already exists for this job."
+
+
 class MockJobsDisabledError(JobQueueError):
     """Raised when mock job submission or claiming is attempted while disabled or in production."""
 

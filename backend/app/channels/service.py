@@ -57,7 +57,9 @@ from app.channels.schemas import (
     validate_automation_combination,
     validate_daily_quotas,
 )
+from app.jobs.exceptions import JobQueueError
 from app.jobs.repository import channel_claim_lock_key
+from app.jobs.service import cancel_channel_jobs_on_archive
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_schedule_slot import ChannelScheduleSlot, ScheduleSlotSource
@@ -650,6 +652,19 @@ def transition_channel_lifecycle(
                 settings.require_manual_review = True
                 settings.version += 1
                 settings.updated_at = current_time
+
+        # VF-040: Atomically cancel queued/retry_scheduled jobs and flag running jobs
+        # cancel_requested within the exact same archive transaction (strict lock order:
+        # channels -> channel_settings -> channel_claim_lock_key -> jobs -> audit_logs).
+        try:
+            cancel_channel_jobs_on_archive(
+                db,
+                channel_id=channel.id,
+                actor_id=owner_id,
+                now_utc=current_time,
+            )
+        except JobQueueError:
+            raise ChannelStorageUnavailableError() from None
 
     elif action == "reactivate":
         # Always return to paused (never directly active) and never enable publishing.

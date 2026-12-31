@@ -38,25 +38,38 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.channels.schemas import ChannelLifecycleActionRequest
 from app.channels.service import transition_channel_lifecycle
 from app.jobs.contracts import (
+    CancelJobCommand,
     ClaimJobCommand,
+    CompleteJobCommand,
     EnqueueJobCommand,
+    FailJobCommand,
+    FinalizeCancelledJobCommand,
     QueueActorContext,
     QueuePolicyConfig,
+    RenewJobLeaseCommand,
+    RetryJobCommand,
     UpsertWorkerHeartbeatCommand,
+    WorkerLeaseProof,
 )
 from app.jobs.exceptions import (
+    ActiveRetryAlreadyExistsError,
     ChannelQueueLimitReachedError,
     GlobalQueueCapacityExceededError,
+    InvalidJobStateTransitionError,
     JobIdempotencyConflictError,
+    JobLeaseLostError,
     JobQueueStorageUnavailableError,
+    JobVersionConflictError,
     MockJobsDisabledError,
 )
+from app.jobs.lifecycle import FailureKind
 from app.jobs.policies import (
     DEFAULT_JOB_TYPE_REGISTRY,
     JobTypeRegistry,
     JobTypeSpec,
 )
 from app.jobs.repository import JobQueueRepository
+from app.jobs.service import JobLifecycleService
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import ChannelSettings
@@ -182,6 +195,18 @@ def _make_dev_repo(**policy_overrides: object) -> JobQueueRepository:
     }
     params.update(policy_overrides)
     return JobQueueRepository(policy=QueuePolicyConfig(**params))  # type: ignore[arg-type]
+
+
+def _make_dev_lifecycle_service(**policy_overrides: object) -> JobLifecycleService:
+    params: dict[str, object] = {
+        "app_env": "development",
+        "enable_mock_jobs": True,
+    }
+    params.update(policy_overrides)
+    return JobLifecycleService(
+        policy=QueuePolicyConfig(**params),  # type: ignore[arg-type]
+        jitter_fn=lambda _a, _b: 1.0,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1408,6 +1433,760 @@ def scenario_worker_heartbeat_atomic_upsert_and_stale_threshold(
         _assert(len(fleet.items) == 3, f"Expected 3 fleet items, got {len(fleet.items)}.")
 
 
+# ---------------------------------------------------------------------------
+# Scenario 16 (VF-040): Stale-lease recovery vs late worker completion
+# ---------------------------------------------------------------------------
+
+
+def scenario_recovery_vs_late_worker_completion(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s16-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service(retry_base_delay_seconds=1.0, retry_max_delay_seconds=10.0)
+
+    with factory() as db:
+        repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor=QueueActorContext(owner_id=owner_id),
+                channel_id=ch_id,
+                job_type="mock_noop",
+                idempotency_key="s16-recover-vs-late",
+                timeout_seconds=120,
+                max_attempts=3,
+            ),
+        )
+        c1 = repo.claim_next_job(
+            db,
+            ClaimJobCommand(
+                worker_id="ci-s16-worker-a",
+                worker_name="worker-a",
+                supported_job_types=("mock_noop",),
+                lease_seconds=30,
+            ),
+        )
+        _assert(c1 is not None, "Expected Worker A to claim job.")
+        # Backdate lease_expires_at strictly into the past so lease is expired on real PG17.
+        job_row = db.get(Job, c1.job_id)
+        _assert(job_row is not None, "Job row missing.")
+        job_row.lease_expires_at = _db_clock_now(engine) - timedelta(seconds=5)
+        db.commit()
+
+    stale_proof = WorkerLeaseProof(c1.job_id, c1.attempt_id, c1.lease_token)
+    barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _recovery_worker() -> int:
+        with factory() as db:
+            barrier.wait()
+            res = svc.recover_stale_leases(db, limit=20)
+            db.commit()
+            return res.recovered_count
+
+    def _late_worker() -> str:
+        with factory() as db:
+            barrier.wait()
+            try:
+                svc.complete_job(
+                    db,
+                    CompleteJobCommand(lease=stale_proof, result_payload={"late": True}),
+                )
+                db.commit()
+                return "unexpected_success"
+            except JobLeaseLostError:
+                db.rollback()
+                return "lease_lost"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rec_fut = pool.submit(_recovery_worker)
+        late_fut = pool.submit(_late_worker)
+        recovered_count = rec_fut.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        late_outcome = late_fut.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(late_outcome == "lease_lost", f"Late worker must receive JobLeaseLostError, got {late_outcome!r}.")
+    # If late_worker briefly held the row lock while evaluating JobLeaseLostError,
+    # SKIP LOCKED skips the contended row cleanly without blocking; a follow-up sweep recovers it.
+    if recovered_count == 0:
+        with factory() as db:
+            follow_up = svc.recover_stale_leases(db, limit=20)
+            db.commit()
+            recovered_count += follow_up.recovered_count
+    _assert(recovered_count == 1, f"Expected exactly 1 recovered job, got {recovered_count}.")
+
+    # Make retry immediately claimable, let Worker B reclaim & complete, and verify stale Worker A still fails.
+    with factory() as db:
+        job_row = db.get(Job, c1.job_id)
+        _assert(job_row is not None and job_row.status == JobStatus.RETRY_SCHEDULED.value, "Expected retry_scheduled.")
+        job_row.scheduled_for = _db_clock_now(engine) - timedelta(seconds=1)
+        db.commit()
+
+        c2 = repo.claim_next_job(
+            db,
+            ClaimJobCommand(
+                worker_id="ci-s16-worker-b",
+                worker_name="worker-b",
+                supported_job_types=("mock_noop",),
+                lease_seconds=60,
+            ),
+        )
+        _assert(c2 is not None and c2.attempt_number == 2, f"Expected Worker B attempt #2, got {c2!r}.")
+        db.commit()
+
+        stale_rejected = False
+        try:
+            svc.complete_job(db, CompleteJobCommand(lease=stale_proof, result_payload={"stale": 2}))
+        except JobLeaseLostError:
+            stale_rejected = True
+            db.rollback()
+        _assert(stale_rejected, "Stale Worker A must be rejected after Worker B reclaims.")
+
+        done = svc.complete_job(
+            db,
+            CompleteJobCommand(
+                lease=WorkerLeaseProof(c2.job_id, c2.attempt_id, c2.lease_token),
+                result_payload={"winner": "worker-b"},
+            ),
+        )
+        db.commit()
+        _assert(done.status == JobStatus.COMPLETED.value, f"Expected completed, got {done.status!r}.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 17 (VF-040): Lease renewal vs lease/deadline expiration (post-lock clock_timestamp)
+# ---------------------------------------------------------------------------
+
+
+def scenario_renewal_vs_lease_expiration(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s17-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+
+    with factory() as db:
+        repo.enqueue_job(
+            db,
+            EnqueueJobCommand(
+                actor=QueueActorContext(owner_id=owner_id),
+                channel_id=ch_id,
+                job_type="mock_noop",
+                idempotency_key="s17-renew-expire",
+                timeout_seconds=60,
+            ),
+        )
+        claimed = repo.claim_next_job(
+            db,
+            ClaimJobCommand(
+                worker_id="ci-s17-worker",
+                worker_name="worker-s17",
+                supported_job_types=("mock_noop",),
+                lease_seconds=30,
+            ),
+        )
+        _assert(claimed is not None, "Expected job claim.")
+        # Set lease_expires_at to 900ms in the future so we can open tx before expiry and wait past it.
+        expires_at = _db_clock_now(engine) + timedelta(milliseconds=900)
+        job_row = db.get(Job, claimed.job_id)
+        _assert(job_row is not None, "Job missing.")
+        job_row.lease_expires_at = expires_at
+        db.commit()
+
+    proof = WorkerLeaseProof(claimed.job_id, claimed.attempt_id, claimed.lease_token)
+
+    with factory() as db_worker:
+        tx_now = db_worker.execute(text("SELECT now()")).scalar_one()
+        tx_now_utc = tx_now.astimezone(UTC) if tx_now.tzinfo is not None else tx_now.replace(tzinfo=UTC)
+        _assert(tx_now_utc < expires_at, f"Expected tx start now() {tx_now_utc} < {expires_at}.")
+
+        deadline = time.monotonic() + 5.0
+        while _db_clock_now(engine) <= expires_at:
+            _assert(time.monotonic() < deadline, "Timed out waiting for lease expiration.")
+            time.sleep(0.02)
+
+        # Transaction-start now() is STILL < expires_at, yet renew_job_lease MUST reject via clock_timestamp().
+        stale_now_check = bool(
+            db_worker.execute(text("SELECT now() < :exp"), {"exp": expires_at}).scalar_one()
+        )
+        _assert(stale_now_check, "Expected transaction-start now() to remain before expires_at.")
+
+        rejected = False
+        try:
+            svc.renew_job_lease(db_worker, RenewJobLeaseCommand(lease=proof, lease_seconds=30))
+        except JobLeaseLostError:
+            rejected = True
+            db_worker.rollback()
+        _assert(rejected, "Expected JobLeaseLostError when lease expired before recovery sweep.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 18 (VF-040): Cancellation vs successful completion race
+# ---------------------------------------------------------------------------
+
+
+def scenario_cancellation_vs_successful_completion(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s18-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    # Path A: Concurrent cancel_job and complete_job race under Barrier(2).
+    with factory() as db:
+        repo.enqueue_job(
+            db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s18-race-a")
+        )
+        c1 = repo.claim_next_job(db, ClaimJobCommand("ci-s18-w1", "w1", ("mock_noop",)))
+        _assert(c1 is not None, "Expected claim for Path A.")
+        db.commit()
+
+    barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _admin_cancel() -> str:
+        with factory() as db:
+            barrier.wait()
+            try:
+                res = svc.cancel_job(
+                    db, CancelJobCommand(actor, c1.job_id, expected_version=c1.version, reason="Admin stop")
+                )
+                db.commit()
+                return res.job.status
+            except (JobVersionConflictError, InvalidJobStateTransitionError):
+                db.rollback()
+                return "conflict_or_terminal"
+
+    def _worker_complete() -> str:
+        with factory() as db:
+            barrier.wait()
+            res = svc.complete_job(
+                db,
+                CompleteJobCommand(
+                    lease=WorkerLeaseProof(c1.job_id, c1.attempt_id, c1.lease_token),
+                    result_payload={"ok": True},
+                ),
+            )
+            db.commit()
+            return res.status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_cancel = pool.submit(_admin_cancel)
+        f_comp = pool.submit(_worker_complete)
+        cancel_out = f_cancel.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        comp_out = f_comp.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    _assert(comp_out == JobStatus.COMPLETED.value, f"Expected worker completion to succeed, got {comp_out!r}.")
+    _assert(
+        cancel_out in {JobStatus.CANCEL_REQUESTED.value, "conflict_or_terminal"},
+        f"Unexpected admin cancel race result: {cancel_out!r}.",
+    )
+
+    with factory() as db:
+        row = db.get(Job, c1.job_id)
+        att = db.get(JobAttempt, c1.attempt_id)
+        _assert(row is not None and row.status == JobStatus.COMPLETED.value and row.lease_token is None, "Path A final job state invalid.")
+        _assert(att is not None and att.status == JobAttemptStatus.SUCCEEDED.value, "Path A attempt should be succeeded.")
+
+    # Path B: Cooperative finalize_cancelled_job commits first -> subsequent complete_job gets JobLeaseLostError.
+    with factory() as db:
+        repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s18-race-b"))
+        c2 = repo.claim_next_job(db, ClaimJobCommand("ci-s18-w2", "w2", ("mock_noop",)))
+        _assert(c2 is not None, "Expected claim for Path B.")
+        svc.cancel_job(db, CancelJobCommand(actor, c2.job_id, expected_version=c2.version, reason="Stop B"))
+        p2 = WorkerLeaseProof(c2.job_id, c2.attempt_id, c2.lease_token)
+        fin = svc.finalize_cancelled_job(db, FinalizeCancelledJobCommand(lease=p2))
+        db.commit()
+        _assert(fin.status == JobStatus.CANCELLED.value, "Expected Path B cancelled.")
+
+        late_comp_blocked = False
+        try:
+            svc.complete_job(db, CompleteJobCommand(lease=p2, result_payload={"late": True}))
+        except JobLeaseLostError:
+            late_comp_blocked = True
+            db.rollback()
+        _assert(late_comp_blocked, "Late completion after cooperative cancel must raise JobLeaseLostError.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 19 (VF-040): Concurrent identical and conflicting-key manual retries
+# ---------------------------------------------------------------------------
+
+
+def scenario_concurrent_identical_manual_retries(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s19-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    with factory() as db:
+        orig1 = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s19-orig-1"))
+        orig2 = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s19-orig-2"))
+        c1 = svc.cancel_job(db, CancelJobCommand(actor, orig1.job.id, expected_version=1))
+        c2 = svc.cancel_job(db, CancelJobCommand(actor, orig2.job.id, expected_version=1))
+        db.commit()
+
+    # A: 3 concurrent identical retries (default deterministic key) -> 1 created + 2 replays!
+    b_same = threading.Barrier(3, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _retry_same() -> tuple[uuid.UUID, bool]:
+        with factory() as db:
+            b_same.wait()
+            res = svc.retry_job(
+                db, RetryJobCommand(actor, orig1.job.id, expected_version=c1.job.version)
+            )
+            db.commit()
+            return res.job.id, res.idempotent_replay
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        same_results = [
+            f.result(timeout=_THREAD_TIMEOUT_SECONDS)
+            for f in (pool.submit(_retry_same), pool.submit(_retry_same), pool.submit(_retry_same))
+        ]
+
+    unique_children = {jid for jid, _ in same_results}
+    created = sum(1 for _, replay in same_results if not replay)
+    replays = sum(1 for _, replay in same_results if replay)
+    _assert(len(unique_children) == 1 and created == 1 and replays == 2, f"Unexpected same-key retry results: {same_results!r}.")
+
+    # B: 2 concurrent retries with DIFFERENT keys on orig2 -> 1 created + 1 ActiveRetryAlreadyExistsError!
+    b_diff = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _retry_diff(key: str) -> str:
+        with factory() as db:
+            b_diff.wait()
+            try:
+                svc.retry_job(
+                    db,
+                    RetryJobCommand(
+                        actor, orig2.job.id, expected_version=c2.job.version, idempotency_key=key
+                    ),
+                )
+                db.commit()
+                return "created"
+            except ActiveRetryAlreadyExistsError:
+                db.rollback()
+                return "active_retry_exists"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        diff_results = sorted(
+            f.result(timeout=_THREAD_TIMEOUT_SECONDS)
+            for f in (pool.submit(_retry_diff, "s19-diff-k1"), pool.submit(_retry_diff, "s19-diff-k2"))
+        )
+    _assert(
+        diff_results == ["active_retry_exists", "created"],
+        f"Expected ['active_retry_exists', 'created'], got {diff_results!r}.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 20 (VF-040): Concurrent stale-lease recovery sweeps (no double recovery)
+# ---------------------------------------------------------------------------
+
+
+def scenario_concurrent_recovery_sweeps(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, ch_ids = _seed_owner_and_channels(
+        factory, slugs=("ci-s20-ch1", "ci-s20-ch2", "ci-s20-ch3")
+    )
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    expected_ids: set[uuid.UUID] = set()
+    with factory() as db:
+        past_ts = _db_clock_now(engine) - timedelta(seconds=10)
+        for idx, cid in enumerate(ch_ids):
+            repo.enqueue_job(db, EnqueueJobCommand(actor, cid, "mock_noop", f"s20-job-{idx}"))
+            claimed = repo.claim_next_job(
+                db, ClaimJobCommand(f"ci-s20-w{idx}", f"w{idx}", ("mock_noop",))
+            )
+            _assert(claimed is not None, "Expected claim in s20.")
+            row = db.get(Job, claimed.job_id)
+            _assert(row is not None, "Job row missing.")
+            row.lease_expires_at = past_ts
+            expected_ids.add(claimed.job_id)
+        db.commit()
+
+    barrier = threading.Barrier(3, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _sweep() -> list[uuid.UUID]:
+        with factory() as db:
+            barrier.wait()
+            res = svc.recover_stale_leases(db, limit=20)
+            db.commit()
+            return [item.job_id for item in res.items]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        per_worker = [
+            f.result(timeout=_THREAD_TIMEOUT_SECONDS)
+            for f in (pool.submit(_sweep), pool.submit(_sweep), pool.submit(_sweep))
+        ]
+
+    all_recovered = [jid for batch in per_worker for jid in batch]
+    _assert(
+        len(all_recovered) == 3 and set(all_recovered) == expected_ids,
+        f"Expected each of 3 stale jobs recovered exactly once, got {per_worker!r}.",
+    )
+
+    with factory() as db:
+        audits = int(
+            db.execute(
+                select(func.count(AuditLog.id)).where(AuditLog.action == "job.lease_recovered")
+            ).scalar_one()
+        )
+        _assert(audits == 3, f"Expected 3 job.lease_recovered audit rows, found {audits}.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 21 (VF-040): Channel archive (with job cancellation) vs atomic job claiming
+# ---------------------------------------------------------------------------
+
+
+def scenario_archive_vs_atomic_job_claiming(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s21-ch",))
+    repo = _make_dev_repo(max_active_per_channel=2)
+    actor = QueueActorContext(owner_id=owner_id)
+
+    with factory() as db:
+        j_run = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s21-run"))
+        j_q1 = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s21-q1"))
+        j_q2 = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s21-q2"))
+        c_run = repo.claim_next_job(db, ClaimJobCommand("ci-s21-w0", "w0", ("mock_noop",)))
+        _assert(c_run is not None and c_run.job_id == j_run.job.id, "Expected j_run claimed.")
+        db.commit()
+
+    barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+
+    def _archive_worker() -> None:
+        with factory() as db:
+            barrier.wait()
+            transition_channel_lifecycle(
+                db,
+                owner_id=owner_id,
+                channel_id=ch_id,
+                action="archive",
+                payload=ChannelLifecycleActionRequest(version=1),
+            )
+            db.commit()
+
+    def _claim_worker() -> uuid.UUID | None:
+        with factory() as db:
+            barrier.wait()
+            claimed = repo.claim_next_job(
+                db, ClaimJobCommand("ci-s21-w1", "w1", ("mock_noop",))
+            )
+            db.commit()
+            return claimed.job_id if claimed is not None else None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_arch = pool.submit(_archive_worker)
+        f_claim = pool.submit(_claim_worker)
+        f_arch.result(timeout=_THREAD_TIMEOUT_SECONDS)
+        claimed_during_race = f_claim.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    with factory() as db:
+        ch_row = db.get(Channel, ch_id)
+        _assert(ch_row is not None and ch_row.status == ChannelStatus.ARCHIVED.value, "Channel must be archived.")
+
+        for jid in (j_run.job.id, j_q1.job.id, j_q2.job.id):
+            row = db.get(Job, jid)
+            _assert(row is not None, "Job row missing.")
+            if jid == j_run.job.id or jid == claimed_during_race:
+                # Any job that was already running (or claimed just before archive locked) must be cancel_requested.
+                _assert(
+                    row.status == JobStatus.CANCEL_REQUESTED.value
+                    and row.cancel_reason == "channel_archived",
+                    f"Running job {jid} should be cancel_requested/channel_archived, got {row.status!r}/{row.cancel_reason!r}.",
+                )
+            else:
+                _assert(
+                    row.status == JobStatus.CANCELLED.value
+                    and row.cancel_reason == "channel_archived",
+                    f"Queued job {jid} should be cancelled/channel_archived, got {row.status!r}/{row.cancel_reason!r}.",
+                )
+
+        # Post-archive claim must ALWAYS return None.
+        _assert(
+            repo.claim_next_job(db, ClaimJobCommand("ci-s21-w2", "w2", ("mock_noop",))) is None,
+            "Archived channel must never yield claims.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 22 (VF-040): Overdue expiration sweep under row lock contention
+# ---------------------------------------------------------------------------
+
+
+def scenario_expiration_during_lock_contention(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s22-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    expires_at = _db_clock_now(engine) + timedelta(milliseconds=800)
+    with factory() as db:
+        j_exp = repo.enqueue_job(
+            db,
+            EnqueueJobCommand(actor, ch_id, "mock_noop", "s22-exp", expires_at=expires_at),
+        )
+        db.commit()
+
+    locked_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _holder() -> None:
+        with factory() as db:
+            db.execute(select(Job.id).where(Job.id == j_exp.job.id).with_for_update()).scalar_one()
+            locked_ev.set()
+            _assert(release_ev.wait(timeout=_THREAD_TIMEOUT_SECONDS), "Holder timeout.")
+            db.rollback()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder_fut = pool.submit(_holder)
+        _assert(locked_ev.wait(timeout=_THREAD_TIMEOUT_SECONDS), "Lock wait timeout.")
+        try:
+            deadline = time.monotonic() + 5.0
+            while _db_clock_now(engine) <= expires_at:
+                _assert(time.monotonic() < deadline, "Timed out waiting for expiry.")
+                time.sleep(0.02)
+
+            # While locked, SKIP LOCKED expiry sweep skips cleanly without blocking.
+            with factory() as db_sweep1:
+                res1 = svc.expire_overdue_jobs(db_sweep1, limit=50)
+                db_sweep1.commit()
+                _assert(res1.expired_count == 0, f"Expected SKIP LOCKED to skip locked job, got {res1}.")
+        finally:
+            release_ev.set()
+            holder_fut.result(timeout=_THREAD_TIMEOUT_SECONDS)
+
+    # After lock release: claim refuses expired job, and expire_overdue_jobs cancels it cleanly.
+    with factory() as db:
+        _assert(
+            repo.claim_next_job(db, ClaimJobCommand("ci-s22-w", "w", ("mock_noop",))) is None,
+            "Expired job must not be claimed after lock release.",
+        )
+        res2 = svc.expire_overdue_jobs(db, limit=50)
+        db.commit()
+        _assert(res2.expired_count == 1 and res2.expired_job_ids == (j_exp.job.id,), f"Expected 1 expired job, got {res2}.")
+        row = db.get(Job, j_exp.job.id)
+        _assert(row is not None and row.status == JobStatus.CANCELLED.value and row.cancel_reason == "job_expired", "Expected cancelled/job_expired.")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 23 (VF-040): Atomic job + attempt rollback on forced transaction failure
+# ---------------------------------------------------------------------------
+
+
+def scenario_job_and_attempt_rollback_on_forced_failure(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s23-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+
+    with factory() as db:
+        repo.enqueue_job(
+            db, EnqueueJobCommand(QueueActorContext(owner_id=owner_id), ch_id, "mock_noop", "s23-rb")
+        )
+        c1 = repo.claim_next_job(db, ClaimJobCommand("ci-s23-w", "w", ("mock_noop",)))
+        _assert(c1 is not None, "Expected claim in s23.")
+        db.commit()
+
+    # Complete flushes both jobs & job_attempts, then caller forces a DB error & rollback before commit.
+    with factory() as db:
+        svc.complete_job(
+            db,
+            CompleteJobCommand(
+                lease=WorkerLeaseProof(c1.job_id, c1.attempt_id, c1.lease_token),
+                result_payload={"should_rollback": True},
+            ),
+        )
+        db.rollback()
+
+    with factory() as db:
+        job = db.get(Job, c1.job_id)
+        att = db.get(JobAttempt, c1.attempt_id)
+        _assert(
+            job is not None
+            and job.status == JobStatus.RUNNING.value
+            and job.lease_token == c1.lease_token
+            and job.version == c1.version
+            and job.result_payload is None,
+            f"Expected job rolled back cleanly to running, got {job!r}.",
+        )
+        _assert(
+            att is not None
+            and att.status == JobAttemptStatus.RUNNING.value
+            and att.finished_at is None,
+            f"Expected attempt rolled back cleanly to running, got {att!r}.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 24 (VF-040): Opt-in leaf-first retention cleanup with linked retry chains
+# ---------------------------------------------------------------------------
+
+
+def scenario_retention_cleanup_with_linked_retry_chains(
+    engine: Engine,
+    factory: sessionmaker[Session],
+) -> None:
+    owner_id, (ch_id,) = _seed_owner_and_channels(factory, slugs=("ci-s24-ch",))
+    repo = _make_dev_repo()
+    svc = _make_dev_lifecycle_service()
+    actor = QueueActorContext(owner_id=owner_id)
+
+    now = _db_clock_now(engine)
+    old_ts = now - timedelta(days=45)
+    recent_ts = now - timedelta(days=5)
+
+    with factory() as db:
+        # Chain A (3-level chain, all terminal & aged 45d): root_a <- mid_a <- leaf_a (each with 1 attempt).
+        root_a = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s24-root-a"))
+        c_ra = repo.claim_next_job(db, ClaimJobCommand("ci-s24-w", "w", ("mock_noop",)))
+        _assert(c_ra is not None, "Expected root_a claim.")
+        svc.fail_job(
+            db,
+            FailJobCommand(
+                WorkerLeaseProof(c_ra.job_id, c_ra.attempt_id, c_ra.lease_token),
+                "perm_a",
+                "Failed A",
+                FailureKind.PERMANENT.value,
+            ),
+        )
+        mid_a = svc.retry_job(db, RetryJobCommand(actor, root_a.job.id, expected_version=db.get(Job, root_a.job.id).version))  # type: ignore[union-attr]
+        c_ma = repo.claim_next_job(db, ClaimJobCommand("ci-s24-w", "w", ("mock_noop",)))
+        _assert(c_ma is not None, "Expected mid_a claim.")
+        svc.fail_job(
+            db,
+            FailJobCommand(
+                WorkerLeaseProof(c_ma.job_id, c_ma.attempt_id, c_ma.lease_token),
+                "perm_m",
+                "Failed M",
+                FailureKind.PERMANENT.value,
+            ),
+        )
+        leaf_a = svc.retry_job(db, RetryJobCommand(actor, mid_a.job.id, expected_version=db.get(Job, mid_a.job.id).version))  # type: ignore[union-attr]
+        c_la = repo.claim_next_job(db, ClaimJobCommand("ci-s24-w", "w", ("mock_noop",)))
+        _assert(c_la is not None, "Expected leaf_a claim.")
+        svc.complete_job(
+            db,
+            CompleteJobCommand(
+                WorkerLeaseProof(c_la.job_id, c_la.attempt_id, c_la.lease_token),
+                {"done": True},
+            ),
+        )
+
+        # Chain B (old parent 45d ago <- recent child 5d ago -> BOTH preserved).
+        root_b = repo.enqueue_job(db, EnqueueJobCommand(actor, ch_id, "mock_noop", "s24-root-b"))
+        svc.cancel_job(db, CancelJobCommand(actor, root_b.job.id, expected_version=1))
+        child_b = svc.retry_job(db, RetryJobCommand(actor, root_b.job.id, expected_version=db.get(Job, root_b.job.id).version))  # type: ignore[union-attr]
+        svc.cancel_job(db, CancelJobCommand(actor, child_b.job.id, expected_version=1))
+
+        # Backdate created_at/started_at/completed_at cleanly respecting all PostgreSQL CHECK constraints.
+        for jid in (root_a.job.id, mid_a.job.id, leaf_a.job.id, root_b.job.id):
+            row = db.get(Job, jid)
+            _assert(row is not None, "Chain job missing.")
+            row.created_at = old_ts - timedelta(minutes=5)
+            row.scheduled_for = old_ts - timedelta(minutes=5)
+            if row.started_at is not None:
+                row.started_at = old_ts - timedelta(minutes=4)
+            if row.last_heartbeat_at is not None:
+                row.last_heartbeat_at = old_ts - timedelta(minutes=3)
+            if row.cancel_requested_at is not None:
+                row.cancel_requested_at = old_ts - timedelta(minutes=2)
+            row.completed_at = old_ts
+            row.updated_at = old_ts
+
+        rb_child = db.get(Job, child_b.job.id)
+        _assert(rb_child is not None, "child_b missing.")
+        rb_child.created_at = recent_ts - timedelta(minutes=5)
+        rb_child.scheduled_for = recent_ts - timedelta(minutes=5)
+        rb_child.cancel_requested_at = recent_ts - timedelta(minutes=1)
+        rb_child.completed_at = recent_ts
+        rb_child.updated_at = recent_ts
+
+        # Stale offline worker heartbeat (10d ago) vs busy worker heartbeat (10d ago w/ current_job_id).
+        hb_old = now - timedelta(days=10)
+        db.add_all(
+            [
+                WorkerHeartbeat(
+                    worker_id="ci-s24-hb-old-off",
+                    worker_name="old-off",
+                    status=WorkerStatus.OFFLINE.value,
+                    current_job_id=None,
+                    concurrency_limit=1,
+                    supported_job_types=["mock_noop"],
+                    runtime_metadata={},
+                    started_at=hb_old - timedelta(hours=1),
+                    last_heartbeat_at=hb_old,
+                    updated_at=hb_old,
+                ),
+                WorkerHeartbeat(
+                    worker_id="ci-s24-hb-old-busy",
+                    worker_name="old-busy",
+                    status=WorkerStatus.BUSY.value,
+                    current_job_id=child_b.job.id,
+                    concurrency_limit=1,
+                    supported_job_types=["mock_noop"],
+                    runtime_metadata={},
+                    started_at=hb_old - timedelta(hours=1),
+                    last_heartbeat_at=hb_old,
+                    updated_at=hb_old,
+                ),
+            ]
+        )
+        db.commit()
+
+        audits_before = int(db.execute(select(func.count(AuditLog.id))).scalar_one())
+
+        # Leaf-first 3 passes purge leaf_a -> mid_a -> root_a with zero ON DELETE RESTRICT errors.
+        p1 = svc.purge_expired_terminal_jobs(db, retention_days=30, batch_size=100)
+        db.commit()
+        _assert(p1.deleted_jobs_count == 1 and p1.deleted_attempts_count == 1, f"Pass 1 unexpected: {p1}.")
+        _assert(db.get(Job, leaf_a.job.id) is None and db.get(Job, mid_a.job.id) is not None, "Pass 1 must delete leaf_a only.")
+
+        p2 = svc.purge_expired_terminal_jobs(db, retention_days=30, batch_size=100)
+        db.commit()
+        _assert(p2.deleted_jobs_count == 1 and p2.deleted_attempts_count == 1, f"Pass 2 unexpected: {p2}.")
+        _assert(db.get(Job, mid_a.job.id) is None and db.get(Job, root_a.job.id) is not None, "Pass 2 must delete mid_a only.")
+
+        p3 = svc.purge_expired_terminal_jobs(db, retention_days=30, batch_size=100)
+        db.commit()
+        _assert(p3.deleted_jobs_count == 1 and p3.deleted_attempts_count == 1, f"Pass 3 unexpected: {p3}.")
+        _assert(db.get(Job, root_a.job.id) is None, "Pass 3 must delete root_a.")
+
+        p4 = svc.purge_expired_terminal_jobs(db, retention_days=30, batch_size=100)
+        db.commit()
+        _assert(p4.deleted_jobs_count == 0 and p4.deleted_attempts_count == 0, f"Pass 4 must delete 0, got {p4}.")
+
+        # Chain B and all audit_logs must remain completely intact.
+        _assert(db.get(Job, root_b.job.id) is not None and db.get(Job, child_b.job.id) is not None, "Chain B must be preserved.")
+        audits_after = int(db.execute(select(func.count(AuditLog.id))).scalar_one())
+        _assert(audits_after == audits_before, f"audit_logs must never be deleted ({audits_before} vs {audits_after}).")
+
+        # Worker heartbeat retention removes only old row with current_job_id IS NULL.
+        hb_purge = svc.purge_stale_worker_heartbeats(db, stale_days=7)
+        db.commit()
+        _assert(hb_purge.deleted_heartbeats_count == 1, f"Expected 1 purged heartbeat, got {hb_purge}.")
+        _assert(db.get(WorkerHeartbeat, "ci-s24-hb-old-off") is None, "Old offline heartbeat should be deleted.")
+        _assert(db.get(WorkerHeartbeat, "ci-s24-hb-old-busy") is not None, "Busy heartbeat with current_job_id must be preserved.")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ...] = (
     (
         "concurrent_claim_single_job_two_workers",
@@ -1468,6 +2247,42 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine, sessionmaker[Session]], None]], ..
     (
         "worker_heartbeat_atomic_upsert_and_stale_threshold",
         scenario_worker_heartbeat_atomic_upsert_and_stale_threshold,
+    ),
+    (
+        "recovery_vs_late_worker_completion",
+        scenario_recovery_vs_late_worker_completion,
+    ),
+    (
+        "renewal_vs_lease_expiration",
+        scenario_renewal_vs_lease_expiration,
+    ),
+    (
+        "cancellation_vs_successful_completion",
+        scenario_cancellation_vs_successful_completion,
+    ),
+    (
+        "concurrent_identical_manual_retries",
+        scenario_concurrent_identical_manual_retries,
+    ),
+    (
+        "concurrent_recovery_sweeps",
+        scenario_concurrent_recovery_sweeps,
+    ),
+    (
+        "archive_vs_atomic_job_claiming",
+        scenario_archive_vs_atomic_job_claiming,
+    ),
+    (
+        "expiration_during_lock_contention",
+        scenario_expiration_during_lock_contention,
+    ),
+    (
+        "job_and_attempt_rollback_on_forced_failure",
+        scenario_job_and_attempt_rollback_on_forced_failure,
+    ),
+    (
+        "retention_cleanup_with_linked_retry_chains",
+        scenario_retention_cleanup_with_linked_retry_chains,
     ),
 )
 
