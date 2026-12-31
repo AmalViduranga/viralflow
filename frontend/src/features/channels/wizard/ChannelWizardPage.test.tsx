@@ -417,7 +417,7 @@ function renderWizardApp(channelsApi: ChannelsApiClient, initialPath: string = R
               <Routes>
                 <Route path={ROUTES.LOGIN} element={<LoginPage />} />
                 <Route element={<AuthGuardBoundary />}>
-                  <Route element={<AppShell />}>
+                  <Route element={<AppShell channelsApi={channelsApi} />}>
                     <Route
                       path={ROUTES.CHANNELS}
                       element={<ChannelsDashboardPage api={channelsApi} />}
@@ -500,7 +500,9 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
     // Step 2: Audience (version 1 -> 2)
     expect(await screen.findByText("Language & target markets")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /united kingdom/i }));
-    await user.type(screen.getByLabelText(/search iana timezones/i), "New_York");
+    const timezoneSearchInput = screen.getByLabelText(/search iana timezones/i);
+    await user.click(timezoneSearchInput);
+    await user.paste("New_York");
     await user.selectOptions(
       screen.getByRole("combobox", { name: /^iana timezone/i }),
       "America/New_York",
@@ -516,7 +518,9 @@ describe("VF-034A & VF-034B Complete 8-Step Channel Wizard", () => {
 
     // Step 3: Content (version 2 -> 3)
     expect(await screen.findByText("Content niches")).toBeInTheDocument();
-    await user.type(screen.getByLabelText(/custom niche label/i), "Deep Sea Mysteries");
+    const customNicheInput = screen.getByLabelText(/custom niche label/i);
+    await user.click(customNicheInput);
+    await user.paste("Deep Sea Mysteries");
     await user.click(screen.getByRole("button", { name: "Add custom niche" }));
     await user.click(screen.getByRole("button", { name: /save & continue/i }));
     await waitFor(() =>

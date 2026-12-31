@@ -7,11 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAppQueryClient } from "@/app/queryClient";
 import { ThemeProvider } from "@/app/ThemeProvider";
 import { AuthProvider } from "@/features/auth/AuthProvider";
+import { ActiveChannelProvider } from "@/features/channels/ActiveChannelProvider";
 import { OverviewPage } from "@/features/dashboard/OverviewPage";
 import { BACKGROUND_POLL_HEADER_NAME, createApiClient } from "@/services/apiClient";
+import { ApiError } from "@/services/apiError";
 import type { AuthApiClient } from "@/services/authApi";
+import type { ChannelsApiClient } from "@/services/channelsApi";
 import { createHealthApi, type HealthApiClient } from "@/services/healthApi";
+import type { JobsApiClient } from "@/services/jobsApi";
 import type { AdminProfile, CurrentSession } from "@/types/auth";
+import type { ChannelListItem } from "@/types/channels";
 import type { HealthResponse, ReadinessResponse } from "@/types/health";
 
 const SYNTHETIC_ADMIN: AdminProfile = {
@@ -87,29 +92,163 @@ function setVisibilityState(state: DocumentVisibilityState) {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
+function createEmptyJobsApi(): JobsApiClient {
+  return {
+    listJobs: vi.fn(async () => ({
+      items: [],
+      pagination: { total: 0, limit: 20, offset: 0 },
+      counts_by_status: {
+        queued: 0,
+        running: 0,
+        retry_scheduled: 0,
+        cancel_requested: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+      },
+    })),
+    getJobsSummary: vi.fn(async (channelId) => ({
+      scope: { channel_id: channelId ?? null },
+      counts_by_status: {
+        queued: 0,
+        running: 0,
+        retry_scheduled: 0,
+        cancel_requested: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+      },
+      active_jobs_count: 0,
+      capacity: {
+        queued_global: 0,
+        max_queued_global: 200,
+        queued_channel: channelId ? 0 : null,
+        max_queued_per_channel: 25,
+        max_active_per_channel: 1,
+      },
+      workers: {
+        online_count: 0,
+        busy_count: 0,
+        idle_count: 0,
+        draining_count: 0,
+        offline_count: 0,
+        stale_count: 0,
+        stale_threshold_seconds: 90,
+        items: [],
+      },
+      unclaimable_queued_count: 0,
+      mock_jobs_enabled: false,
+      observed_at: "2026-12-21T01:05:00Z",
+    })),
+    getJobDetail: vi.fn(),
+    cancelJob: vi.fn(),
+    retryJob: vi.fn(),
+  };
+}
+
+function makeChannelListItem(overrides: Partial<ChannelListItem> = {}): ChannelListItem {
+  return {
+    id: "11111111-1111-4111-8111-111111111111",
+    slug: "twistloop",
+    display_name: "TwistLoop",
+    description: "Original short-form twists.",
+    status: "active",
+    version: 2,
+    categories: ["mystery_horror"],
+    language: "en",
+    target_regions: ["US"],
+    timezone: "America/New_York",
+    daily_target: 2,
+    automation_mode: "manual",
+    auto_publish: false,
+    destination_summary: {
+      total: 2,
+      active: 0,
+      pending: 2,
+      platforms: ["youtube", "facebook"],
+    },
+    activated_at: "2026-12-20T00:00:00Z",
+    paused_at: null,
+    archived_at: null,
+    created_at: "2026-12-20T00:00:00Z",
+    updated_at: "2026-12-20T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function createChannelsApiWithItems(items: readonly ChannelListItem[]): ChannelsApiClient {
+  const counts = {
+    draft: items.filter((c) => c.status === "draft").length,
+    active: items.filter((c) => c.status === "active").length,
+    paused: items.filter((c) => c.status === "paused").length,
+    archived: items.filter((c) => c.status === "archived").length,
+  };
+  return {
+    listChannels: vi.fn(async () => ({
+      items: [...items],
+      pagination: { total: items.length, limit: 50, offset: 0 },
+      counts_by_status: counts,
+    })),
+    getChannel: vi.fn(),
+    createChannel: vi.fn(),
+    updateChannel: vi.fn(),
+    getChannelSettings: vi.fn(),
+    updateChannelSettings: vi.fn(),
+    getChannelSchedule: vi.fn(),
+    replaceChannelSchedule: vi.fn(),
+    listChannelDestinations: vi.fn(),
+    createChannelDestination: vi.fn(),
+    updateChannelDestination: vi.fn(),
+    disconnectChannelDestination: vi.fn(),
+    getNicheCatalog: vi.fn(),
+    activateChannel: vi.fn(),
+    pauseChannel: vi.fn(),
+    resumeChannel: vi.fn(),
+    archiveChannel: vi.fn(),
+    reactivateChannel: vi.fn(),
+    runLifecycleAction: vi.fn(),
+  };
+}
+
 function renderOverview({
   healthApi,
   authApi = createMockAuthApi(),
+  channelsApi,
+  jobsApi = createEmptyJobsApi(),
   pollIntervalMs = 120_000,
 }: {
   healthApi: HealthApiClient;
   authApi?: AuthApiClient;
+  channelsApi?: ChannelsApiClient;
+  jobsApi?: JobsApiClient;
   pollIntervalMs?: number;
 }) {
   const queryClient = createAppQueryClient();
+  const page = (
+    <OverviewPage
+      healthApi={healthApi}
+      channelsApi={channelsApi}
+      jobsApi={jobsApi}
+      pollIntervalMs={pollIntervalMs}
+    />
+  );
   const utils = render(
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <AuthProvider api={authApi} pollIntervalMs={60_000}>
           <MemoryRouter initialEntries={["/overview"]}>
-            <OverviewPage healthApi={healthApi} pollIntervalMs={pollIntervalMs} />
+            {channelsApi ? (
+              <ActiveChannelProvider api={channelsApi}>{page}</ActiveChannelProvider>
+            ) : (
+              page
+            )}
           </MemoryRouter>
         </AuthProvider>
       </QueryClientProvider>
     </ThemeProvider>,
   );
 
-  return { ...utils, authApi, queryClient };
+  return { ...utils, authApi, jobsApi, queryClient };
 }
 
 describe("OverviewPage live system health monitoring", () => {
@@ -283,5 +422,170 @@ describe("OverviewPage live system health monitoring", () => {
       await Promise.resolve();
     });
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(callsWhileOffline + 4);
+  });
+
+  it("aggregates zero, pending OAuth, and connected destinations across multiple channels without outdated worker copy", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse(HEALTHY_LIVENESS, 200);
+      if (url === "/ready") return jsonResponse(HEALTHY_READINESS, 200);
+      return new Response(null, { status: 404 });
+    });
+    const healthApi = createHealthApi(createApiClient({ baseUrl: "", fetchImpl: fetchMock }));
+    const channelsApi = createChannelsApiWithItems([
+      makeChannelListItem({
+        id: "11111111-1111-4111-8111-111111111111",
+        daily_target: 2,
+        destination_summary: {
+          total: 2,
+          active: 0,
+          pending: 2,
+          platforms: ["youtube", "facebook"],
+        },
+      }),
+      makeChannelListItem({
+        id: "22222222-2222-4222-8222-222222222222",
+        slug: "pixellaughs",
+        display_name: "PixelLaughs",
+        daily_target: 3,
+        destination_summary: { total: 2, active: 1, pending: 0, platforms: ["youtube"] },
+      }),
+    ]);
+
+    renderOverview({ healthApi, channelsApi });
+
+    expect(
+      await screen.findByText("1 connected · 2 pending OAuth · 1 inactive"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("5 videos / day")).toBeInTheDocument();
+    expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Automated workers are not active yet/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Automated generation and live publishing remain disabled/i),
+    ).toBeInTheDocument();
+  });
+
+  it("preserves legitimate zero destinations (0 configured) and renders Unavailable instead of NaN on malformed fields", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse(HEALTHY_LIVENESS, 200);
+      if (url === "/ready") return jsonResponse(HEALTHY_READINESS, 200);
+      return new Response(null, { status: 404 });
+    });
+    const healthApi = createHealthApi(createApiClient({ baseUrl: "", fetchImpl: fetchMock }));
+
+    // Case 1: Legitimate zero destinations across an active channel
+    const zeroChannelsApi = createChannelsApiWithItems([
+      makeChannelListItem({
+        destination_summary: { total: 0, active: 0, pending: 0, platforms: [] },
+      }),
+    ]);
+    const first = renderOverview({ healthApi, channelsApi: zeroChannelsApi });
+    expect(await screen.findByText("0 configured")).toBeInTheDocument();
+    first.unmount();
+
+    // Case 2: Malformed API payload (e.g., active undefined / daily_target NaN) -> never renders NaN!
+    const malformedChannel = makeChannelListItem({
+      daily_target: Number.NaN,
+      destination_summary: {
+        total: 2,
+        active: undefined as unknown as number,
+        pending: 2,
+        platforms: ["youtube"],
+      },
+    });
+    const malformedChannelsApi = createChannelsApiWithItems([malformedChannel]);
+    renderOverview({ healthApi, channelsApi: malformedChannelsApi });
+
+    expect(
+      await screen.findByText("Destination counts could not be verified from the API response."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Daily video target summary could not be verified from the API response."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Infinity/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/undefined/i)).not.toBeInTheDocument();
+  });
+
+  it("handles partial API failure on jobs summary and distinguishes last-known cached data after refresh failure", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse(HEALTHY_LIVENESS, 200);
+      if (url === "/ready") return jsonResponse(HEALTHY_READINESS, 200);
+      return new Response(null, { status: 404 });
+    });
+    const healthApi = createHealthApi(createApiClient({ baseUrl: "", fetchImpl: fetchMock }));
+
+    let failJobs = false;
+    const jobsApi: JobsApiClient = {
+      ...createEmptyJobsApi(),
+      getJobsSummary: vi.fn<JobsApiClient["getJobsSummary"]>(async (channelId) => {
+        if (failJobs) {
+          throw new ApiError({
+            status: 503,
+            code: "service_unavailable",
+            message: "Queue summary temporarily unreachable.",
+          });
+        }
+        return {
+          scope: { channel_id: channelId ?? null },
+          counts_by_status: {
+            queued: 1,
+            running: 1,
+            retry_scheduled: 0,
+            cancel_requested: 0,
+            completed: 4,
+            failed: 0,
+            cancelled: 0,
+          },
+          active_jobs_count: 2,
+          capacity: {
+            queued_global: 1,
+            max_queued_global: 200,
+            queued_channel: null,
+            max_queued_per_channel: 25,
+            max_active_per_channel: 1,
+          },
+          workers: {
+            online_count: 1,
+            busy_count: 1,
+            idle_count: 0,
+            draining_count: 0,
+            offline_count: 0,
+            stale_count: 0,
+            stale_threshold_seconds: 90,
+            items: [
+              {
+                worker_name: "vf-worker-1",
+                status: "busy" as const,
+                is_online: true,
+                is_stale: false,
+                concurrency_limit: 1,
+                supported_job_types: ["mock_noop"],
+                current_job_id: null,
+                started_at: "2026-12-21T01:00:00Z",
+                last_heartbeat_at: "2026-12-21T01:04:50Z",
+              },
+            ],
+          },
+          unclaimable_queued_count: 0,
+          mock_jobs_enabled: true,
+          observed_at: "2026-12-21T01:05:00Z",
+        };
+      }),
+    };
+
+    renderOverview({ healthApi, jobsApi });
+    expect(await screen.findByText("1 Online · 1 Busy")).toBeInTheDocument();
+
+    // Subsequent refresh fails -> cached queue counts remain visible but are explicitly labeled Last known!
+    failJobs = true;
+    await user.click(screen.getByRole("button", { name: "Refresh system health" }));
+    expect(await screen.findByText("Last known")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Showing last known queue snapshot — live refresh failed/i),
+    ).toBeInTheDocument();
   });
 });

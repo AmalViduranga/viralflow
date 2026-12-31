@@ -48,19 +48,35 @@ export function PlatformChip({ platform }: { readonly platform: string }) {
   );
 }
 
-export function DestinationReadinessRow({ summary }: { readonly summary: DestinationSummary }) {
+export function DestinationReadinessRow({
+  summary,
+}: {
+  readonly summary: DestinationSummary | null | undefined;
+}) {
   const readiness = formatDestinationReadinessLabel(summary);
-  const disconnectedCount = Math.max(0, summary.total - summary.active - summary.pending);
+  const platforms = Array.isArray(summary?.platforms) ? summary.platforms : [];
+  const hasValidCounts =
+    summary !== null &&
+    summary !== undefined &&
+    typeof summary.total === "number" &&
+    Number.isFinite(summary.total) &&
+    typeof summary.active === "number" &&
+    Number.isFinite(summary.active) &&
+    typeof summary.pending === "number" &&
+    Number.isFinite(summary.pending);
+  const disconnectedCount = hasValidCounts
+    ? Math.max(0, summary.total - summary.active - summary.pending)
+    : 0;
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-1.5">
-      {summary.platforms.map((platform) => (
+      {platforms.map((platform) => (
         <PlatformChip key={platform} platform={platform} />
       ))}
       <Badge variant={readiness.variant} className="shrink-0 px-2 py-0 text-[11px]">
         {readiness.label}
       </Badge>
-      {disconnectedCount > 0 && (summary.active > 0 || summary.pending > 0) && (
+      {hasValidCounts && disconnectedCount > 0 && (summary.active > 0 || summary.pending > 0) && (
         <Badge variant="default" className="shrink-0 px-2 py-0 text-[11px]">
           {disconnectedCount} inactive
         </Badge>

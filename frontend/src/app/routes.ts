@@ -1,5 +1,6 @@
 import {
   LayoutGrid,
+  ListChecks,
   type LucideIcon,
   MonitorSmartphone,
   SlidersHorizontal,
@@ -14,6 +15,8 @@ export const ROUTES = {
   CHANNEL_NEW: "/channels/new",
   CHANNEL_DETAIL: "/channels/:channelId",
   CHANNEL_EDIT: "/channels/:channelId/edit",
+  JOBS: "/jobs",
+  JOB_DETAIL: "/jobs/:jobId",
   SESSIONS: "/sessions",
   SETTINGS: "/settings",
 } as const;
@@ -24,6 +27,10 @@ export function channelDetailPath(channelId: string): string {
 
 export function channelEditPath(channelId: string): string {
   return `${ROUTES.CHANNELS}/${encodeURIComponent(channelId)}/edit`;
+}
+
+export function jobDetailPath(jobId: string): string {
+  return `${ROUTES.JOBS}/${encodeURIComponent(jobId)}`;
 }
 
 export type AppRoutePath = (typeof ROUTES)[keyof typeof ROUTES];
@@ -69,13 +76,22 @@ export const NAV_ITEMS: readonly NavItemConfig[] = [
     mobilePrimary: true,
   },
   {
+    id: "jobs",
+    label: "Jobs",
+    shortLabel: "Jobs",
+    path: ROUTES.JOBS,
+    icon: ListChecks,
+    group: "workspace",
+    mobilePrimary: true,
+  },
+  {
     id: "sessions",
     label: "Sessions",
     shortLabel: "Sessions",
     path: ROUTES.SESSIONS,
     icon: MonitorSmartphone,
     group: "account",
-    mobilePrimary: true,
+    mobilePrimary: false,
   },
   {
     id: "settings",
@@ -113,6 +129,9 @@ export function getRouteTitle(pathname: string): string {
   }
   if (pathname.startsWith(`${ROUTES.CHANNELS}/`)) {
     return "Channel details";
+  }
+  if (pathname.startsWith(`${ROUTES.JOBS}/`)) {
+    return "Job details";
   }
   if (pathname === ROUTES.LOGIN) {
     return "Sign in";

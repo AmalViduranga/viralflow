@@ -368,7 +368,7 @@ function renderChannelsApp(
               <Routes>
                 <Route path={ROUTES.LOGIN} element={<LoginPage />} />
                 <Route element={<AuthGuardBoundary />}>
-                  <Route element={<AppShell />}>
+                  <Route element={<AppShell channelsApi={channelsApi} />}>
                     <Route
                       path={ROUTES.CHANNELS}
                       element={<ChannelsDashboardPage api={channelsApi} pageLimit={pageLimit} />}
