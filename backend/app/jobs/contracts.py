@@ -604,6 +604,7 @@ class PurgeTerminalJobsResult:
 
     deleted_attempts_count: int
     deleted_jobs_count: int
+    detached_ideas_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

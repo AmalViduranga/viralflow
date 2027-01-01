@@ -125,8 +125,8 @@ def test_truncate_statement_targets_only_expected_head_app_tables() -> None:
 def test_ci_workflow_executes_offline_tests_migrations_and_concurrency_without_skip() -> None:
     content = WORKFLOW_PATH.read_text(encoding="utf-8")
 
-    # Preserves branch triggers and disposable PostgreSQL 17 service.
-    assert "feature/authentication-access-control" in content
+    # Preserves wildcard feature branch trigger and disposable PostgreSQL 17 service.
+    assert '"feature/**"' in content
     assert "image: postgres:17" in content
 
     # Preserves least-privilege security posture and zero repository secrets.

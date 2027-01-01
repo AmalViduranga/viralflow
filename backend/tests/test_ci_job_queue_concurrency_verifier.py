@@ -147,7 +147,7 @@ def test_job_queue_truncate_statement_targets_only_expected_head_app_tables() ->
 def test_ci_workflow_executes_job_queue_concurrency_verifier_in_order() -> None:
     content = WORKFLOW_PATH.read_text(encoding="utf-8")
 
-    assert "feature/job-queue-ai-worker" in content
+    assert '"feature/**"' in content
     assert '"ai-worker/**"' in content
     assert '"backend/pyproject.toml"' in content
     assert "image: postgres:17" in content

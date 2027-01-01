@@ -76,6 +76,11 @@ EXPECTED_ALL_TABLES: frozenset[str] = frozenset(
         "jobs",
         "job_attempts",
         "worker_heartbeats",
+        "trend_sources",
+        "trends",
+        "trend_observations",
+        "content_ideas",
+        "api_usage",
     )
 )
 

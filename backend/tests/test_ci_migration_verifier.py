@@ -331,7 +331,7 @@ def test_running_verifier_script_locally_fails_closed_without_skip() -> None:
 
 
 def test_verify_head_schema_specs_match_complete_head_table_counts() -> None:
-    """Head schema specification matches Base.metadata across all 14 tables, 188 cols, 141 constraints."""
+    """Head schema specification matches Base.metadata across all 19 tables, 304 cols, 246 constraints."""
     from sqlalchemy import (
         CheckConstraint,
         ForeignKeyConstraint,
@@ -342,11 +342,11 @@ def test_verify_head_schema_specs_match_complete_head_table_counts() -> None:
     from app.db.models import Base
 
     assert set(EXPECTED_HEAD_APP_TABLES) == set(Base.metadata.tables.keys())
-    assert len(EXPECTED_HEAD_APP_TABLES) == 14
-    assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 188
-    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 141
-    assert len(EXPECTED_HEAD_BACKING_INDEXES) == 26
-    assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 34
+    assert len(EXPECTED_HEAD_APP_TABLES) == 19
+    assert sum(len(cols) for cols in EXPECTED_HEAD_COLUMNS.values()) == 304
+    assert sum(len(cons) for cons in EXPECTED_HEAD_CONSTRAINTS.values()) == 246
+    assert len(EXPECTED_HEAD_BACKING_INDEXES) == 39
+    assert len(EXPECTED_HEAD_EXPLICIT_INDEXES) == 53
 
     # Cross-check every column name, constraint name, and explicit index name against Base.metadata.
     for table_name in EXPECTED_HEAD_APP_TABLES:
@@ -604,6 +604,11 @@ def test_verify_head_runtime_constraints_isolates_negative_cases_without_index_c
                 "jobs",
                 "job_attempts",
                 "worker_heartbeats",
+                "trend_sources",
+                "trends",
+                "trend_observations",
+                "content_ideas",
+                "api_usage",
             ):
                 conn.execute(text(f"CREATE TABLE {tbl} (id TEXT PRIMARY KEY)"))
 

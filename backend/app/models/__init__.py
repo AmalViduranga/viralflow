@@ -1,5 +1,11 @@
-"""Core, authentication, channel, and background job SQLAlchemy 2.x ORM models."""
+"""Core, authentication, channel, background job, and ideation SQLAlchemy 2.x ORM models."""
 
+from app.models.api_usage import (
+    ApiUsage,
+    ApiUsageMetric,
+    ApiUsageState,
+    ApiUsageWindowKind,
+)
 from app.models.audit_log import AuditLog
 from app.models.auth_challenge import AuthChallenge, AuthChallengePurpose
 from app.models.auth_rate_limit import AuthRateLimit, AuthRateLimitScope
@@ -19,6 +25,25 @@ from app.models.channel_settings import (
     normalize_and_validate_channel_niches,
     normalize_and_validate_custom_niches,
     normalize_niche_slug,
+)
+from app.models.content_idea import (
+    IDEA_EVIDENCE_REFS_APP_MAX_BYTES,
+    IDEA_EVIDENCE_REFS_DB_TEXT_MAX_BYTES,
+    IDEA_FACTUAL_CLAIMS_APP_MAX_BYTES,
+    IDEA_FACTUAL_CLAIMS_DB_TEXT_MAX_BYTES,
+    IDEA_MAX_RISK_FLAGS,
+    IDEA_MAX_SIMILARITY_TOKENS,
+    IDEA_ORIGINALITY_REPORT_APP_MAX_BYTES,
+    IDEA_ORIGINALITY_REPORT_DB_TEXT_MAX_BYTES,
+    IDEA_QUALITY_ASSESSMENT_APP_MAX_BYTES,
+    IDEA_QUALITY_ASSESSMENT_DB_TEXT_MAX_BYTES,
+    IDEA_TARGET_AUDIENCE_APP_MAX_BYTES,
+    IDEA_TARGET_AUDIENCE_DB_TEXT_MAX_BYTES,
+    ContentClassification,
+    ContentIdea,
+    ContentIdeaEditorialStatus,
+    ContentIdeaSafetyStatus,
+    SuggestedVideoFormat,
 )
 from app.models.job import (
     ACTIVE_JOB_STATUSES,
@@ -42,6 +67,27 @@ from app.models.social_account import (
     SocialAccountStatus,
     SocialPlatform,
 )
+from app.models.trend import (
+    TREND_MANUAL_EVIDENCE_APP_MAX_BYTES,
+    TREND_MANUAL_EVIDENCE_DB_TEXT_MAX_BYTES,
+    TREND_MANUAL_EVIDENCE_MAX_ITEMS,
+    TREND_MANUAL_EVIDENCE_MAX_URL_LENGTH,
+    TREND_POLICY_METADATA_APP_MAX_BYTES,
+    TREND_POLICY_METADATA_DB_TEXT_MAX_BYTES,
+    Trend,
+    TrendStatus,
+    TrendVisibilityScope,
+)
+from app.models.trend_observation import TrendObservation
+from app.models.trend_source import (
+    TREND_SOURCE_ATTRIBUTION_APP_MAX_BYTES,
+    TREND_SOURCE_ATTRIBUTION_DB_TEXT_MAX_BYTES,
+    TREND_SOURCE_PROVIDER_CONFIG_APP_MAX_BYTES,
+    TREND_SOURCE_PROVIDER_CONFIG_DB_TEXT_MAX_BYTES,
+    TrendSource,
+    TrendSourceApprovalStatus,
+    TrendSourceType,
+)
 from app.models.user import User
 from app.models.worker_heartbeat import (
     WORKER_RUNTIME_METADATA_APP_MAX_BYTES,
@@ -52,6 +98,10 @@ from app.models.worker_heartbeat import (
 
 __all__ = [
     "ACTIVE_JOB_STATUSES",
+    "ApiUsage",
+    "ApiUsageMetric",
+    "ApiUsageState",
+    "ApiUsageWindowKind",
     "AuditLog",
     "AuthChallenge",
     "AuthChallengePurpose",
@@ -66,6 +116,22 @@ __all__ = [
     "ChannelScheduleSlot",
     "ChannelSettings",
     "ChannelStatus",
+    "ContentClassification",
+    "ContentIdea",
+    "ContentIdeaEditorialStatus",
+    "ContentIdeaSafetyStatus",
+    "IDEA_EVIDENCE_REFS_APP_MAX_BYTES",
+    "IDEA_EVIDENCE_REFS_DB_TEXT_MAX_BYTES",
+    "IDEA_FACTUAL_CLAIMS_APP_MAX_BYTES",
+    "IDEA_FACTUAL_CLAIMS_DB_TEXT_MAX_BYTES",
+    "IDEA_MAX_RISK_FLAGS",
+    "IDEA_MAX_SIMILARITY_TOKENS",
+    "IDEA_ORIGINALITY_REPORT_APP_MAX_BYTES",
+    "IDEA_ORIGINALITY_REPORT_DB_TEXT_MAX_BYTES",
+    "IDEA_QUALITY_ASSESSMENT_APP_MAX_BYTES",
+    "IDEA_QUALITY_ASSESSMENT_DB_TEXT_MAX_BYTES",
+    "IDEA_TARGET_AUDIENCE_APP_MAX_BYTES",
+    "IDEA_TARGET_AUDIENCE_DB_TEXT_MAX_BYTES",
     "JOB_ATTEMPT_RESULT_SUMMARY_APP_MAX_BYTES",
     "JOB_ATTEMPT_RESULT_SUMMARY_DB_TEXT_MAX_BYTES",
     "JOB_INPUT_PAYLOAD_APP_MAX_BYTES",
@@ -82,9 +148,27 @@ __all__ = [
     "SocialAccount",
     "SocialAccountStatus",
     "SocialPlatform",
+    "SuggestedVideoFormat",
     "TERMINAL_JOB_STATUSES",
+    "TREND_MANUAL_EVIDENCE_APP_MAX_BYTES",
+    "TREND_MANUAL_EVIDENCE_DB_TEXT_MAX_BYTES",
+    "TREND_MANUAL_EVIDENCE_MAX_ITEMS",
+    "TREND_MANUAL_EVIDENCE_MAX_URL_LENGTH",
+    "TREND_POLICY_METADATA_APP_MAX_BYTES",
+    "TREND_POLICY_METADATA_DB_TEXT_MAX_BYTES",
+    "TREND_SOURCE_ATTRIBUTION_APP_MAX_BYTES",
+    "TREND_SOURCE_ATTRIBUTION_DB_TEXT_MAX_BYTES",
+    "TREND_SOURCE_PROVIDER_CONFIG_APP_MAX_BYTES",
+    "TREND_SOURCE_PROVIDER_CONFIG_DB_TEXT_MAX_BYTES",
     "TotpAlgorithm",
     "TotpCredentialStatus",
+    "Trend",
+    "TrendObservation",
+    "TrendSource",
+    "TrendSourceApprovalStatus",
+    "TrendSourceType",
+    "TrendStatus",
+    "TrendVisibilityScope",
     "User",
     "WORKER_RUNTIME_METADATA_APP_MAX_BYTES",
     "WORKER_RUNTIME_METADATA_DB_TEXT_MAX_BYTES",

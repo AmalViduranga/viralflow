@@ -335,6 +335,20 @@ def _create_sqlite_lifecycle_factory() -> tuple[object, sessionmaker[Session]]:
                 """
             )
         )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE content_ideas (
+                    id CHAR(32) PRIMARY KEY,
+                    channel_id CHAR(32) NOT NULL REFERENCES channels(id) ON DELETE RESTRICT,
+                    source_job_id CHAR(32),
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (channel_id, source_job_id)
+                        REFERENCES jobs(channel_id, id) ON DELETE RESTRICT
+                )
+                """
+            )
+        )
     return engine, sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

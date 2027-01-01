@@ -3,10 +3,9 @@ name: Backend Migrations (PostgreSQL 17)
 on:
   push:
     branches:
-      - feature/database-foundation
-      - feature/authentication-access-control
-      - feature/channel-management
-      - feature/job-queue-ai-worker
+      - main
+      - dev
+      - "feature/**"
     paths:
       - "backend/alembic.ini"
       - "backend/alembic/**"

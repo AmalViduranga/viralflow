@@ -616,7 +616,7 @@ stateDiagram-v2
 3. **Strict Cap Enforcement:** Reject any reservation where `(active_reserved_dispatching_confirmed_unknown + requested_units + global_safety_margin) > configured_limit` OR channel usage exceeds per-channel fairness cap.
 4. **Idempotent Reservation:** Unique `(provider, model_id, quota_scope, metric, request_key)` makes retrying a reservation transaction idempotent.
 5. **Durable Pre-Send Dispatch Marker:** Commit `state = 'dispatching', dispatched_at = clock_timestamp()` **before** opening the outbound HTTP socket.
-6. **Strict Pre-Send Release:** Only rows with `dispatched_at IS NULL` may transition `reserved → released` or `reserved → expired` (enforced by DB CHECK `ck_api_usage_never_release_dispatched`).
+6. **Strict Pre-Send Release:** Only rows with `dispatched_at IS NULL` may transition `reserved → released` or `reserved → expired` (enforced by DB CHECK `ck_api_usage_non_dispatched_forbids_marker`).
 7. **Conservative Ambiguity Handling:** Any post-dispatch timeout, network reset, or worker crash transitions `dispatching → unknown`, which continues counting toward active usage until the window rolls over.
 8. **No Unsafe Expiration of Dispatched Rows:** Sweep converts stale `reserved` (`dispatched_at IS NULL`) to `expired`, and stale `dispatching` (`dispatched_at IS NOT NULL`) to `unknown` — **never** freeing uncertain dispatched units.
 9. **No Double Counting on Confirmation:** `confirm_quota` updates the exact existing `request_key` row(s) (`units_confirmed = actual_units`), never inserting a second row.

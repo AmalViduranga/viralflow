@@ -180,6 +180,7 @@ class Channel(Base):
 
     __table_args__ = (
         UniqueConstraint("slug"),
+        UniqueConstraint("owner_id", "id", name="uq_channels_owner_id_id"),
         CheckConstraint(
             "status IN ('draft', 'active', 'paused', 'archived')",
             name="status",

@@ -192,7 +192,8 @@ def _truncate_all(engine: Engine) -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE job_attempts, worker_heartbeats, jobs, audit_logs, "
+                "TRUNCATE TABLE api_usage, content_ideas, trend_observations, trends, "
+                "trend_sources, job_attempts, worker_heartbeats, jobs, audit_logs, "
                 "channel_schedule_slots, channel_settings, social_accounts, channels, "
                 "auth_rate_limits, auth_recovery_codes, auth_totp_credentials, "
                 "auth_challenges, auth_sessions, users RESTART IDENTITY CASCADE"

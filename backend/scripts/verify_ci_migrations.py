@@ -46,7 +46,8 @@ from app.models import (  # noqa: E402
 EXPECTED_REVISION = "c6706b1eb6ae"
 EXPECTED_AUTH_REVISION = "41b22b63caf2"
 EXPECTED_CHANNEL_REVISION = "7e3c9b4d1a2f"
-EXPECTED_HEAD_REVISION = "9f4a2c8e6b1d"
+EXPECTED_JOB_QUEUE_REVISION = "9f4a2c8e6b1d"
+EXPECTED_HEAD_REVISION = "c3d8e1f4a7b2"
 CI_PG_HOST = "127.0.0.1"
 CI_PG_USER = "viralflow_ci_test"
 CI_PG_DATABASE = "viralflow_ci_test"
@@ -84,9 +85,20 @@ EXPECTED_JOB_QUEUE_TABLES: tuple[str, ...] = (
     "job_attempts",
     "worker_heartbeats",
 )
-EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
+EXPECTED_JOB_QUEUE_APP_TABLES: tuple[str, ...] = (
     *EXPECTED_CHANNEL_APP_TABLES,
     *EXPECTED_JOB_QUEUE_TABLES,
+)
+EXPECTED_IDEATION_TABLES: tuple[str, ...] = (
+    "trend_sources",
+    "trends",
+    "trend_observations",
+    "content_ideas",
+    "api_usage",
+)
+EXPECTED_HEAD_APP_TABLES: tuple[str, ...] = (
+    *EXPECTED_JOB_QUEUE_APP_TABLES,
+    *EXPECTED_IDEATION_TABLES,
 )
 EXPECTED_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_APP_TABLES, "alembic_version")
@@ -96,6 +108,9 @@ EXPECTED_AUTH_UPGRADED_TABLES: frozenset[str] = frozenset(
 )
 EXPECTED_CHANNEL_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_CHANNEL_APP_TABLES, "alembic_version")
+)
+EXPECTED_JOB_QUEUE_UPGRADED_TABLES: frozenset[str] = frozenset(
+    (*EXPECTED_JOB_QUEUE_APP_TABLES, "alembic_version")
 )
 EXPECTED_HEAD_UPGRADED_TABLES: frozenset[str] = frozenset(
     (*EXPECTED_HEAD_APP_TABLES, "alembic_version")
@@ -904,7 +919,7 @@ EXPECTED_CHANNEL_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
     },
 }
 
-EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+EXPECTED_JOB_QUEUE_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
     **EXPECTED_CHANNEL_COLUMNS,
     "jobs": [
         ("id", "uuid", False, "gen_random_uuid()"),
@@ -973,7 +988,7 @@ EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
     ],
 }
 
-EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+EXPECTED_JOB_QUEUE_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
     **EXPECTED_CHANNEL_CONSTRAINTS,
     "jobs": {
         "pk_jobs": {"type": "p", "columns": ["id"]},
@@ -1230,7 +1245,7 @@ EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
     },
 }
 
-EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
+EXPECTED_JOB_QUEUE_BACKING_INDEXES: frozenset[str] = frozenset(
     EXPECTED_CHANNEL_BACKING_INDEXES
     | {
         "pk_jobs",
@@ -1243,7 +1258,7 @@ EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
     }
 )
 
-EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+EXPECTED_JOB_QUEUE_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
     **EXPECTED_CHANNEL_EXPLICIT_INDEXES,
     "ix_jobs_claimable": {
         "table": "jobs",
@@ -1308,6 +1323,784 @@ EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
         "columns": ["last_heartbeat_at"],
         "expression_contains": "last_heartbeat_at desc",
         "predicate": None,
+    },
+}
+
+EXPECTED_HEAD_COLUMNS: dict[str, list[tuple[str, str, bool, str | None]]] = {
+    **EXPECTED_JOB_QUEUE_COLUMNS,
+    "trend_sources": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("source_type", "text", False, None),
+        ("source_key", "text", False, None),
+        ("display_name", "text", False, None),
+        ("endpoint_url", "text", True, None),
+        ("provider_config", "jsonb", False, "'{}'::jsonb"),
+        ("is_enabled", "boolean", False, "false"),
+        ("approval_status", "text", False, "'pending_review'"),
+        ("collection_permitted", "boolean", False, "false"),
+        ("storage_permitted", "boolean", False, "false"),
+        ("derived_scoring_permitted", "boolean", False, "false"),
+        ("ai_processing_permitted", "boolean", False, "false"),
+        ("commercial_reuse_permitted", "boolean", False, "false"),
+        ("attribution_requirements", "jsonb", False, "'{}'::jsonb"),
+        ("fetch_interval_seconds", "integer", False, "7200"),
+        ("retention_max_days", "integer", False, "14"),
+        ("etag", "text", True, None),
+        ("last_modified_header", "text", True, None),
+        ("last_fetched_at", "timestamp with time zone", True, None),
+        ("last_failed_at", "timestamp with time zone", True, None),
+        ("last_error_code", "text", True, None),
+        ("consecutive_failures", "integer", False, "0"),
+        ("version", "integer", False, "1"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "trends": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("source_id", "uuid", False, None),
+        ("source_type", "text", False, None),
+        ("visibility_scope", "text", False, "'public_shared'"),
+        ("owner_id", "uuid", True, None),
+        ("channel_id", "uuid", True, None),
+        ("external_id", "text", True, None),
+        ("canonical_url", "text", True, None),
+        ("publisher_name", "text", True, None),
+        ("title", "text", False, None),
+        ("summary_excerpt", "text", True, None),
+        ("topic_fingerprint", "text", False, None),
+        ("country_code", "text", True, None),
+        ("language", "text", True, None),
+        ("derived_scoring_permitted", "boolean", False, "false"),
+        ("ai_processing_permitted", "boolean", False, "false"),
+        ("policy_metadata", "jsonb", False, "'{}'::jsonb"),
+        ("manual_evidence_refs", "jsonb", False, "'[]'::jsonb"),
+        ("status", "text", False, "'active'"),
+        ("first_seen_at", "timestamp with time zone", False, "now()"),
+        ("last_seen_at", "timestamp with time zone", False, "now()"),
+        ("provider_refreshed_at", "timestamp with time zone", False, "now()"),
+        ("expires_at", "timestamp with time zone", False, None),
+        ("version", "integer", False, "1"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "trend_observations": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("trend_id", "uuid", False, None),
+        ("derived_scoring_permitted", "boolean", False, "true"),
+        ("observed_at", "timestamp with time zone", False, "now()"),
+        ("observation_bucket", "timestamp with time zone", False, None),
+        ("rank_position", "integer", True, None),
+        ("popularity_value", "numeric(18,4)", True, None),
+        ("popularity_unit", "text", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+    ],
+    "content_ideas": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("channel_id", "uuid", False, None),
+        ("primary_trend_id", "uuid", True, None),
+        ("source_job_id", "uuid", True, None),
+        ("retried_from_idea_id", "uuid", True, None),
+        ("niche_slug", "text", False, None),
+        ("title", "text", False, None),
+        ("hook", "text", False, None),
+        ("creative_angle", "text", False, None),
+        ("concept_summary", "text", False, None),
+        ("suggested_format", "text", False, None),
+        ("target_language", "text", False, None),
+        ("target_audience", "jsonb", False, "'{}'::jsonb"),
+        ("content_classification", "text", False, None),
+        ("fingerprint", "text", False, None),
+        ("similarity_tokens", "text[]", False, "'{}'::text[]"),
+        ("evidence_refs", "jsonb", False, "'[]'::jsonb"),
+        ("factual_claims", "jsonb", False, "'[]'::jsonb"),
+        ("originality_report", "jsonb", False, "'{}'::jsonb"),
+        ("quality_assessment", "jsonb", False, "'{}'::jsonb"),
+        ("risk_flags", "text[]", False, "'{}'::text[]"),
+        ("safety_status", "text", False, "'review_required'"),
+        ("editorial_status", "text", False, "'proposed'"),
+        ("provider_name", "text", True, None),
+        ("model_id", "text", True, None),
+        ("prompt_version", "text", True, None),
+        ("reviewed_by", "uuid", True, None),
+        ("reviewed_at", "timestamp with time zone", True, None),
+        ("review_note", "text", True, None),
+        ("version", "integer", False, "1"),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+    "api_usage": [
+        ("id", "uuid", False, "gen_random_uuid()"),
+        ("provider", "text", False, None),
+        ("model_id", "text", False, "''"),
+        ("quota_scope", "text", False, None),
+        ("metric", "text", False, None),
+        ("logical_operation_id", "text", False, None),
+        ("physical_attempt_id", "uuid", False, None),
+        ("request_key", "text", False, None),
+        ("channel_id", "uuid", True, None),
+        ("job_id", "uuid", True, None),
+        ("job_attempt_id", "uuid", True, None),
+        ("window_kind", "text", False, None),
+        ("bucket_start", "timestamp with time zone", False, None),
+        ("bucket_end", "timestamp with time zone", False, None),
+        ("units_reserved", "bigint", False, None),
+        ("units_confirmed", "bigint", True, None),
+        ("dispatched_at", "timestamp with time zone", True, None),
+        ("state", "text", False, "'reserved'"),
+        ("expires_at", "timestamp with time zone", False, None),
+        ("reconciled_at", "timestamp with time zone", True, None),
+        ("provider_status_code", "integer", True, None),
+        ("failure_code", "text", True, None),
+        ("created_at", "timestamp with time zone", False, "now()"),
+        ("updated_at", "timestamp with time zone", False, "now()"),
+    ],
+}
+
+EXPECTED_HEAD_CONSTRAINTS: dict[str, dict[str, dict[str, object]]] = {
+    **EXPECTED_JOB_QUEUE_CONSTRAINTS,
+    "channels": {
+        **EXPECTED_JOB_QUEUE_CONSTRAINTS["channels"],
+        "uq_channels_owner_id_id": {"type": "u", "columns": ["owner_id", "id"]},
+    },
+    "trend_sources": {
+        "pk_trend_sources": {"type": "p", "columns": ["id"]},
+        "uq_trend_sources_source_type_source_key": {
+            "type": "u",
+            "columns": ["source_type", "source_key"],
+        },
+        "uq_trend_sources_id_source_type": {
+            "type": "u",
+            "columns": ["id", "source_type"],
+        },
+        "ck_trend_sources_source_type": {
+            "type": "c",
+            "tokens": (
+                "source_type",
+                "'google_trends_rss'",
+                "'youtube_most_popular'",
+                "'curated_rss'",
+                "'wikimedia_pageviews'",
+                "'wikimedia_featured'",
+                "'manual_topic'",
+            ),
+        },
+        "ck_trend_sources_source_key_format": {
+            "type": "c",
+            "tokens": ("source_key", "^[a-z0-9][a-z0-9_.:-]{1,127}$"),
+        },
+        "ck_trend_sources_display_name_length": {
+            "type": "c",
+            "tokens": ("display_name", "120"),
+        },
+        "ck_trend_sources_endpoint_url_valid": {
+            "type": "c",
+            "tokens": ("endpoint_url", "^https://", "2048"),
+        },
+        "ck_trend_sources_curated_rss_requires_endpoint": {
+            "type": "c",
+            "tokens": ("'curated_rss'", "endpoint_url"),
+        },
+        "ck_trend_sources_manual_topic_forbids_endpoint": {
+            "type": "c",
+            "tokens": ("'manual_topic'", "endpoint_url"),
+        },
+        "ck_trend_sources_provider_config_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(provider_config)", "12288"),
+        },
+        "ck_trend_sources_attribution_requirements_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(attribution_requirements)", "12288"),
+        },
+        "ck_trend_sources_approval_status": {
+            "type": "c",
+            "tokens": (
+                "approval_status",
+                "'suggested_disabled'",
+                "'pending_review'",
+                "'approved'",
+                "'revoked'",
+            ),
+        },
+        "ck_trend_sources_fetch_interval_bounds": {
+            "type": "c",
+            "tokens": ("fetch_interval_seconds", "900", "86400"),
+        },
+        "ck_trend_sources_retention_max_days_bounds": {
+            "type": "c",
+            "tokens": ("retention_max_days", "1", "90"),
+        },
+        "ck_trend_sources_etag_length": {"type": "c", "tokens": ("etag", "256")},
+        "ck_trend_sources_last_modified_header_length": {
+            "type": "c",
+            "tokens": ("last_modified_header", "128"),
+        },
+        "ck_trend_sources_last_error_code_length": {
+            "type": "c",
+            "tokens": ("last_error_code", "128"),
+        },
+        "ck_trend_sources_consecutive_failures_non_negative": {
+            "type": "c",
+            "tokens": ("consecutive_failures", ">= 0"),
+        },
+        "ck_trend_sources_version_positive": {
+            "type": "c",
+            "tokens": ("version", ">= 1"),
+        },
+        "ck_trend_sources_youtube_policy": {
+            "type": "c",
+            "tokens": (
+                "'youtube_most_popular'",
+                "derived_scoring_permitted",
+                "ai_processing_permitted",
+                "retention_max_days",
+                "30",
+            ),
+        },
+        "ck_trend_sources_enabled_requires_approved": {
+            "type": "c",
+            "tokens": (
+                "is_enabled",
+                "'approved'",
+                "collection_permitted",
+                "storage_permitted",
+            ),
+        },
+    },
+    "trends": {
+        "pk_trends": {"type": "p", "columns": ["id"]},
+        "fk_trends_source_id_source_type": {
+            "type": "f",
+            "columns": ["source_id", "source_type"],
+            "ref_table": "trend_sources",
+            "ref_columns": ["id", "source_type"],
+            "delete_rule": "r",
+        },
+        "fk_trends_owner_channel": {
+            "type": "f",
+            "columns": ["owner_id", "channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["owner_id", "id"],
+            "delete_rule": "r",
+        },
+        "uq_trends_id_derived_eligible": {
+            "type": "u",
+            "columns": ["id", "derived_scoring_permitted"],
+        },
+        "ck_trends_source_type": {
+            "type": "c",
+            "tokens": ("source_type", "'youtube_most_popular'", "'manual_topic'"),
+        },
+        "ck_trends_visibility_scope": {
+            "type": "c",
+            "tokens": ("visibility_scope", "'public_shared'", "'private_channel'"),
+        },
+        "ck_trends_visibility_ownership": {
+            "type": "c",
+            "tokens": ("visibility_scope", "owner_id", "channel_id", "'manual_topic'"),
+        },
+        "ck_trends_external_id_length": {
+            "type": "c",
+            "tokens": ("external_id", "256"),
+        },
+        "ck_trends_canonical_url_valid": {
+            "type": "c",
+            "tokens": ("canonical_url", "^https://", "2048"),
+        },
+        "ck_trends_publisher_name_length": {
+            "type": "c",
+            "tokens": ("publisher_name", "160"),
+        },
+        "ck_trends_title_length": {"type": "c", "tokens": ("title", "300")},
+        "ck_trends_summary_excerpt_length": {
+            "type": "c",
+            "tokens": ("summary_excerpt", "600"),
+        },
+        "ck_trends_topic_fingerprint_format": {
+            "type": "c",
+            "tokens": ("topic_fingerprint", "^[0-9a-f]{64}$"),
+        },
+        "ck_trends_country_code_format": {
+            "type": "c",
+            "tokens": ("country_code", "^[A-Z]{2}$"),
+        },
+        "ck_trends_language_format": {
+            "type": "c",
+            "tokens": ("language", "^[a-z]{2,3}"),
+        },
+        "ck_trends_policy_metadata_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(policy_metadata)", "12288"),
+        },
+        "ck_trends_manual_evidence_scope": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(manual_evidence_refs)", "18432", "'manual_topic'"),
+        },
+        "ck_trends_status": {
+            "type": "c",
+            "tokens": ("status", "'active'", "'expired'", "'suppressed'", "'deleted'"),
+        },
+        "ck_trends_timestamps_order": {
+            "type": "c",
+            "tokens": ("last_seen_at", "first_seen_at", "expires_at"),
+        },
+        "ck_trends_youtube_policy": {
+            "type": "c",
+            "tokens": (
+                "'youtube_most_popular'",
+                "derived_scoring_permitted",
+                "ai_processing_permitted",
+                "provider_refreshed_at",
+                "30 days",
+            ),
+        },
+        "ck_trends_version_positive": {"type": "c", "tokens": ("version", ">= 1")},
+    },
+    "trend_observations": {
+        "pk_trend_observations": {"type": "p", "columns": ["id"]},
+        "fk_trend_observations_trend_derived_eligible": {
+            "type": "f",
+            "columns": ["trend_id", "derived_scoring_permitted"],
+            "ref_table": "trends",
+            "ref_columns": ["id", "derived_scoring_permitted"],
+            "delete_rule": "r",
+        },
+        "uq_trend_observations_trend_bucket": {
+            "type": "u",
+            "columns": ["trend_id", "observation_bucket"],
+        },
+        "ck_trend_observations_derived_scoring_permitted_true": {
+            "type": "c",
+            "tokens": ("derived_scoring_permitted", "true"),
+        },
+        "ck_trend_observations_observed_ge_bucket": {
+            "type": "c",
+            "tokens": ("observed_at", "observation_bucket"),
+        },
+        "ck_trend_observations_rank_position_positive": {
+            "type": "c",
+            "tokens": ("rank_position", ">= 1"),
+        },
+        "ck_trend_observations_popularity_value_non_negative": {
+            "type": "c",
+            # PostgreSQL 17 deparses the literal with a cast for NUMERIC(18,4).
+            "tokens": ("popularity_value", ">= (0)::numeric"),
+        },
+        "ck_trend_observations_popularity_unit_consistency": {
+            "type": "c",
+            "tokens": ("popularity_value", "popularity_unit", "64"),
+        },
+    },
+    "content_ideas": {
+        "pk_content_ideas": {"type": "p", "columns": ["id"]},
+        "fk_content_ideas_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_content_ideas_primary_trend_id_trends": {
+            "type": "f",
+            "columns": ["primary_trend_id"],
+            "ref_table": "trends",
+            "ref_columns": ["id"],
+            "delete_rule": "n",
+        },
+        "fk_content_ideas_reviewed_by_users": {
+            "type": "f",
+            "columns": ["reviewed_by"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_content_ideas_channel_source_job": {
+            "type": "f",
+            "columns": ["channel_id", "source_job_id"],
+            "ref_table": "jobs",
+            "ref_columns": ["channel_id", "id"],
+            "delete_rule": "r",
+        },
+        "fk_content_ideas_channel_retried_from": {
+            "type": "f",
+            "columns": ["channel_id", "retried_from_idea_id"],
+            "ref_table": "content_ideas",
+            "ref_columns": ["channel_id", "id"],
+            "delete_rule": "r",
+        },
+        "uq_content_ideas_channel_id_id": {
+            "type": "u",
+            "columns": ["channel_id", "id"],
+        },
+        "uq_content_ideas_channel_id_fingerprint": {
+            "type": "u",
+            "columns": ["channel_id", "fingerprint"],
+        },
+        "ck_content_ideas_no_self_retry": {
+            "type": "c",
+            "tokens": ("retried_from_idea_id", "id"),
+        },
+        "ck_content_ideas_niche_slug_format": {
+            "type": "c",
+            "tokens": ("niche_slug", "'^[a-z0-9]+(_[a-z0-9]+)*$'", "48"),
+        },
+        "ck_content_ideas_title_length": {"type": "c", "tokens": ("title", "160")},
+        "ck_content_ideas_hook_length": {"type": "c", "tokens": ("hook", "240")},
+        "ck_content_ideas_creative_angle_length": {
+            "type": "c",
+            "tokens": ("creative_angle", "400"),
+        },
+        "ck_content_ideas_concept_summary_length": {
+            "type": "c",
+            "tokens": ("concept_summary", "1200"),
+        },
+        "ck_content_ideas_suggested_format": {
+            "type": "c",
+            "tokens": (
+                "suggested_format",
+                "'explainer'",
+                "'story_twist'",
+                "'listicle'",
+                "'myth_bust'",
+                "'satire_skit'",
+                "'mystery_breakdown'",
+            ),
+        },
+        "ck_content_ideas_target_language_format": {
+            "type": "c",
+            "tokens": ("target_language", "^[a-z]{2,3}"),
+        },
+        "ck_content_ideas_target_audience_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(target_audience)", "12288"),
+        },
+        "ck_content_ideas_content_classification": {
+            "type": "c",
+            "tokens": (
+                "content_classification",
+                "'factual'",
+                "'satire'",
+                "'fiction'",
+                "'opinion'",
+            ),
+        },
+        "ck_content_ideas_fingerprint_format": {
+            "type": "c",
+            "tokens": ("fingerprint", "^[0-9a-f]{64}$"),
+        },
+        "ck_content_ideas_similarity_tokens_bounds": {
+            "type": "c",
+            "tokens": ("cardinality(similarity_tokens)", "128"),
+        },
+        "ck_content_ideas_evidence_refs_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(evidence_refs)", "24576"),
+        },
+        "ck_content_ideas_factual_claims_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(factual_claims)", "24576"),
+        },
+        "ck_content_ideas_originality_report_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(originality_report)", "12288"),
+        },
+        "ck_content_ideas_quality_assessment_valid": {
+            "type": "c",
+            "tokens": ("jsonb_typeof(quality_assessment)", "12288"),
+        },
+        "ck_content_ideas_risk_flags_bounds": {
+            "type": "c",
+            "tokens": ("cardinality(risk_flags)", "32"),
+        },
+        "ck_content_ideas_safety_status": {
+            "type": "c",
+            "tokens": ("safety_status", "'passed'", "'review_required'", "'rejected'"),
+        },
+        "ck_content_ideas_editorial_status": {
+            "type": "c",
+            "tokens": (
+                "editorial_status",
+                "'proposed'",
+                "'review_required'",
+                "'ready'",
+                "'rejected'",
+                "'archived'",
+            ),
+        },
+        "ck_content_ideas_ready_requires_safety": {
+            "type": "c",
+            "tokens": ("editorial_status", "'ready'", "safety_status", "'passed'"),
+        },
+        "ck_content_ideas_provider_metadata_lengths": {
+            "type": "c",
+            "tokens": ("provider_name", "model_id", "prompt_version"),
+        },
+        "ck_content_ideas_review_note_length": {
+            "type": "c",
+            "tokens": ("review_note", "500"),
+        },
+        "ck_content_ideas_review_timestamp_consistency": {
+            "type": "c",
+            "tokens": ("reviewed_at", "created_at"),
+        },
+        "ck_content_ideas_version_positive": {
+            "type": "c",
+            "tokens": ("version", ">= 1"),
+        },
+    },
+    "api_usage": {
+        "pk_api_usage": {"type": "p", "columns": ["id"]},
+        "fk_api_usage_channel_id_channels": {
+            "type": "f",
+            "columns": ["channel_id"],
+            "ref_table": "channels",
+            "ref_columns": ["id"],
+            "delete_rule": "r",
+        },
+        "fk_api_usage_job_id_jobs": {
+            "type": "f",
+            "columns": ["job_id"],
+            "ref_table": "jobs",
+            "ref_columns": ["id"],
+            "delete_rule": "n",
+        },
+        "fk_api_usage_job_attempt_id_job_attempts": {
+            "type": "f",
+            "columns": ["job_attempt_id"],
+            "ref_table": "job_attempts",
+            "ref_columns": ["id"],
+            "delete_rule": "n",
+        },
+        "uq_api_usage_scope_metric_request_key": {
+            "type": "u",
+            "columns": ["provider", "model_id", "quota_scope", "metric", "request_key"],
+        },
+        "ck_api_usage_provider_format": {
+            "type": "c",
+            "tokens": ("provider", "^[a-z][a-z0-9_-]{1,63}$"),
+        },
+        "ck_api_usage_model_id_length": {
+            "type": "c",
+            "tokens": ("model_id", "128"),
+        },
+        "ck_api_usage_quota_scope_format": {
+            "type": "c",
+            "tokens": ("quota_scope", "128"),
+        },
+        "ck_api_usage_metric": {
+            "type": "c",
+            "tokens": (
+                "metric",
+                "'rpm'",
+                "'rpd'",
+                "'tpm'",
+                "'itpm'",
+                "'otpm'",
+                "'tpd'",
+                "'quota_units'",
+                "'search_calls_day'",
+                "'videos_insert_calls_day'",
+            ),
+        },
+        "ck_api_usage_logical_operation_id_length": {
+            "type": "c",
+            "tokens": ("logical_operation_id", "128"),
+        },
+        "ck_api_usage_request_key_format": {
+            "type": "c",
+            "tokens": ("request_key", "200"),
+        },
+        "ck_api_usage_window_kind": {
+            "type": "c",
+            "tokens": ("window_kind", "'rolling_seconds'", "'calendar_day_tz'"),
+        },
+        "ck_api_usage_bucket_bounds": {
+            "type": "c",
+            "tokens": ("bucket_end", "bucket_start"),
+        },
+        "ck_api_usage_units_reserved_non_negative": {
+            "type": "c",
+            "tokens": ("units_reserved", ">= 0"),
+        },
+        "ck_api_usage_units_confirmed_non_negative": {
+            "type": "c",
+            "tokens": ("units_confirmed", ">= 0"),
+        },
+        "ck_api_usage_state": {
+            "type": "c",
+            "tokens": (
+                "state",
+                "'reserved'",
+                "'dispatching'",
+                "'confirmed'",
+                "'released'",
+                "'unknown'",
+                "'expired'",
+            ),
+        },
+        "ck_api_usage_expires_at_gt_created_at": {
+            "type": "c",
+            "tokens": ("expires_at", "created_at"),
+        },
+        "ck_api_usage_dispatched_requires_marker": {
+            "type": "c",
+            "tokens": ("'dispatching'", "'confirmed'", "'unknown'", "dispatched_at"),
+        },
+        "ck_api_usage_non_dispatched_forbids_marker": {
+            "type": "c",
+            "tokens": ("'reserved'", "'released'", "'expired'", "dispatched_at"),
+        },
+        "ck_api_usage_confirmed_requires_units": {
+            "type": "c",
+            "tokens": ("'confirmed'", "units_confirmed", "reconciled_at"),
+        },
+        "ck_api_usage_provider_status_code_bounds": {
+            "type": "c",
+            "tokens": ("provider_status_code", "100", "599"),
+        },
+        "ck_api_usage_failure_code_length": {
+            "type": "c",
+            "tokens": ("failure_code", "128"),
+        },
+    },
+}
+
+EXPECTED_HEAD_BACKING_INDEXES: frozenset[str] = frozenset(
+    EXPECTED_JOB_QUEUE_BACKING_INDEXES
+    | {
+        "uq_channels_owner_id_id",
+        "pk_trend_sources",
+        "uq_trend_sources_source_type_source_key",
+        "uq_trend_sources_id_source_type",
+        "pk_trends",
+        "uq_trends_id_derived_eligible",
+        "pk_trend_observations",
+        "uq_trend_observations_trend_bucket",
+        "pk_content_ideas",
+        "uq_content_ideas_channel_id_id",
+        "uq_content_ideas_channel_id_fingerprint",
+        "pk_api_usage",
+        "uq_api_usage_scope_metric_request_key",
+    }
+)
+
+EXPECTED_HEAD_EXPLICIT_INDEXES: dict[str, dict[str, object]] = {
+    **EXPECTED_JOB_QUEUE_EXPLICIT_INDEXES,
+    "ix_trend_sources_enabled_type_fetched": {
+        "table": "trend_sources",
+        "unique": False,
+        "columns": ["is_enabled", "source_type", "last_fetched_at"],
+        "predicate": None,
+    },
+    "ux_trends_source_external_id": {
+        "table": "trends",
+        "unique": True,
+        "columns": ["source_id", "external_id"],
+        "predicate": "external_id IS NOT NULL",
+    },
+    "ux_trends_public_fingerprint_no_ext": {
+        "table": "trends",
+        "unique": True,
+        "columns": ["source_id", "topic_fingerprint"],
+        "predicate_tokens": ("external_id", "visibility_scope", "'public_shared'"),
+    },
+    "ux_trends_private_channel_fingerprint": {
+        "table": "trends",
+        "unique": True,
+        "columns": ["channel_id", "topic_fingerprint"],
+        "predicate_tokens": ("visibility_scope", "'private_channel'", "status", "'active'"),
+    },
+    "ix_trends_type_country_expires": {
+        "table": "trends",
+        "unique": False,
+        "columns": ["source_type", "country_code", "expires_at"],
+        "predicate": None,
+    },
+    "ix_trends_topic_fingerprint": {
+        "table": "trends",
+        "unique": False,
+        "columns": ["topic_fingerprint"],
+        "predicate": None,
+    },
+    "ix_trends_private_owner_channel": {
+        "table": "trends",
+        "unique": False,
+        "columns": ["owner_id", "channel_id", "status"],
+        "predicate": "visibility_scope = 'private_channel'",
+    },
+    "ix_trends_active_expires_at": {
+        "table": "trends",
+        "unique": False,
+        "columns": ["expires_at"],
+        "predicate": "status = 'active'",
+    },
+    "ix_trend_observations_trend_observed": {
+        "table": "trend_observations",
+        "unique": False,
+        "columns": ["trend_id", "observed_at"],
+        "expression_contains": "observed_at desc",
+        "predicate": None,
+    },
+    "ix_content_ideas_channel_editorial_created": {
+        "table": "content_ideas",
+        "unique": False,
+        "columns": ["channel_id", "editorial_status", "created_at"],
+        "expression_contains": "created_at desc",
+        "predicate": None,
+    },
+    "ix_content_ideas_primary_trend_id": {
+        "table": "content_ideas",
+        "unique": False,
+        "columns": ["primary_trend_id"],
+        "predicate": "primary_trend_id IS NOT NULL",
+    },
+    "ix_content_ideas_channel_source_job": {
+        "table": "content_ideas",
+        "unique": False,
+        "columns": ["channel_id", "source_job_id"],
+        "predicate": "source_job_id IS NOT NULL",
+    },
+    "ix_content_ideas_retried_from": {
+        "table": "content_ideas",
+        "unique": False,
+        "columns": ["retried_from_idea_id"],
+        "predicate": "retried_from_idea_id IS NOT NULL",
+    },
+    "ix_api_usage_calendar_lookup": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["provider", "model_id", "quota_scope", "metric", "bucket_start", "state"],
+        "predicate": None,
+    },
+    "ix_api_usage_rolling_dispatched": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["provider", "model_id", "quota_scope", "metric", "dispatched_at"],
+        "predicate": "dispatched_at IS NOT NULL",
+    },
+    "ix_api_usage_rolling_reserved": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["provider", "model_id", "quota_scope", "metric", "created_at"],
+        "predicate": "state = 'reserved'",
+    },
+    "ix_api_usage_channel_created": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["channel_id", "created_at"],
+        "predicate": "channel_id IS NOT NULL",
+    },
+    "ix_api_usage_job_id": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["job_id"],
+        "predicate": "job_id IS NOT NULL",
+    },
+    "ix_api_usage_job_attempt_id": {
+        "table": "api_usage",
+        "unique": False,
+        "columns": ["job_attempt_id"],
+        "predicate": "job_attempt_id IS NOT NULL",
     },
 }
 
@@ -2253,16 +3046,31 @@ def verify_channel_schema(conn: Connection) -> None:
     )
 
 
+def verify_job_queue_schema(conn: Connection) -> None:
+    """Introspect PostgreSQL catalogs to verify revision 9f4a2c8e6b1d (14 tables)."""
+    _verify_schema_snapshot(
+        conn,
+        expected_revision=EXPECTED_JOB_QUEUE_REVISION,
+        expected_app_tables=EXPECTED_JOB_QUEUE_APP_TABLES,
+        expected_columns=EXPECTED_JOB_QUEUE_COLUMNS,
+        expected_column_count=188,
+        expected_constraints=EXPECTED_JOB_QUEUE_CONSTRAINTS,
+        expected_constraint_count=141,
+        expected_backing_indexes=EXPECTED_JOB_QUEUE_BACKING_INDEXES,
+        expected_explicit_indexes=EXPECTED_JOB_QUEUE_EXPLICIT_INDEXES,
+    )
+
+
 def verify_head_schema(conn: Connection) -> None:
-    """Introspect PostgreSQL catalogs to verify head revision 9f4a2c8e6b1d (14 tables)."""
+    """Introspect PostgreSQL catalogs to verify head revision c3d8e1f4a7b2 (19 tables)."""
     _verify_schema_snapshot(
         conn,
         expected_revision=EXPECTED_HEAD_REVISION,
         expected_app_tables=EXPECTED_HEAD_APP_TABLES,
         expected_columns=EXPECTED_HEAD_COLUMNS,
-        expected_column_count=188,
+        expected_column_count=304,
         expected_constraints=EXPECTED_HEAD_CONSTRAINTS,
-        expected_constraint_count=141,
+        expected_constraint_count=246,
         expected_backing_indexes=EXPECTED_HEAD_BACKING_INDEXES,
         expected_explicit_indexes=EXPECTED_HEAD_EXPLICIT_INDEXES,
     )
@@ -3085,7 +3893,7 @@ def verify_job_queue_populated_upgrade(
             ).scalar_one()
 
         run_alembic(
-            ["upgrade", EXPECTED_HEAD_REVISION],
+            ["upgrade", EXPECTED_JOB_QUEUE_REVISION],
             alembic_env,
             password_to_redact=password_to_redact,
         )
@@ -3873,9 +4681,9 @@ def verify_job_queue_downgrade_safeguard(
                         r[0]
                         for r in verify_conn.execute(text("SELECT version_num FROM alembic_version")).all()
                     ]
-                    if versions != [EXPECTED_HEAD_REVISION]:
+                    if versions != [EXPECTED_JOB_QUEUE_REVISION]:
                         raise VerificationError(
-                            f"Expected alembic_version to stay at {EXPECTED_HEAD_REVISION}, got {versions!r}."
+                            f"Expected alembic_version to stay at {EXPECTED_JOB_QUEUE_REVISION}, got {versions!r}."
                         )
             except BaseException:
                 if writer_tx.is_active:
@@ -3945,7 +4753,7 @@ def verify_job_queue_downgrade_safeguard(
 
         # Confirm schema and revision are completely intact after all failed downgrade attempts.
         with engine.connect() as verify_conn:
-            verify_head_schema(verify_conn)
+            verify_job_queue_schema(verify_conn)
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"), {"wid": wid})
@@ -3953,6 +4761,935 @@ def verify_job_queue_downgrade_safeguard(
                 conn.execute(text("DELETE FROM job_attempts WHERE id = :id"), {"id": aid})
             if jid is not None:
                 conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": jid})
+            if cid is not None:
+                conn.execute(text("DELETE FROM channels WHERE id = :id"), {"id": cid})
+            if uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": uid})
+
+
+def verify_ideation_populated_upgrade(
+    engine: Engine,
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> None:
+    """Upgrade 9f4a2c8e6b1d -> c3d8e1f4a7b2 with populated Milestone 05 rows and assert zero alteration."""
+    uid: uuid.UUID | None = None
+    cid: uuid.UUID | None = None
+    jid: uuid.UUID | None = None
+    aid: uuid.UUID | None = None
+    audit_id: uuid.UUID | None = None
+    wid = "ci-m06-pop-worker"
+    try:
+        with engine.begin() as conn:
+            uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m06-legacy@example.invalid', 'h-m06') RETURNING id"
+                )
+            ).scalar_one()
+            cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm06-legacy-ch', 'M06 Legacy Channel', 'active', now()) RETURNING id"
+                ),
+                {"u": uid},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO channel_settings (channel_id, categories) "
+                    "VALUES (:c, ARRAY['comedy_memes']::text[])"
+                ),
+                {"c": cid},
+            )
+            jid = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, created_by_user_id, job_type, status, "
+                    "idempotency_key, request_fingerprint, attempt_count, started_at, completed_at) "
+                    "VALUES (:c, :u, 'mock_noop', 'completed', 'm06-pop-key', :fp, 1, now(), now()) RETURNING id"
+                ),
+                {"c": cid, "u": uid, "fp": "b" * 64},
+            ).scalar_one()
+            aid = conn.execute(
+                text(
+                    "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, "
+                    "worker_name, lease_token, status, started_at, finished_at, duration_ms) "
+                    "VALUES (:j, :c, 1, :w, 'ci-worker', gen_random_uuid(), 'succeeded', now(), now(), 12) "
+                    "RETURNING id"
+                ),
+                {"j": jid, "c": cid, "w": wid},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO worker_heartbeats (worker_id, worker_name, status) "
+                    "VALUES (:w, 'ci-worker', 'idle')"
+                ),
+                {"w": wid},
+            )
+            audit_id = conn.execute(
+                text(
+                    "INSERT INTO audit_logs (actor_id, channel_id, action, entity_type, entity_id, details) "
+                    "VALUES (:u, :c, 'job.enqueued', 'job', :j, '{\"source\": \"ci-m06\"}'::jsonb) RETURNING id"
+                ),
+                {"u": uid, "c": cid, "j": jid},
+            ).scalar_one()
+
+        run_alembic(
+            ["upgrade", EXPECTED_HEAD_REVISION],
+            alembic_env,
+            password_to_redact=password_to_redact,
+        )
+
+        with engine.connect() as conn:
+            if (
+                conn.execute(text("SELECT slug FROM channels WHERE id = :c"), {"c": cid}).scalar_one()
+                != "m06-legacy-ch"
+            ):
+                raise VerificationError("Populated channels row altered during VF-048 upgrade.")
+            if (
+                conn.execute(text("SELECT status FROM jobs WHERE id = :j"), {"j": jid}).scalar_one()
+                != "completed"
+            ):
+                raise VerificationError("Populated jobs row altered during VF-048 upgrade.")
+            if (
+                conn.execute(text("SELECT status FROM job_attempts WHERE id = :a"), {"a": aid}).scalar_one()
+                != "succeeded"
+            ):
+                raise VerificationError("Populated job_attempts row altered during VF-048 upgrade.")
+            if (
+                conn.execute(text("SELECT status FROM worker_heartbeats WHERE worker_id = :w"), {"w": wid}).scalar_one()
+                != "idle"
+            ):
+                raise VerificationError("Populated worker_heartbeats row altered during VF-048 upgrade.")
+            if (
+                conn.execute(text("SELECT action FROM audit_logs WHERE id = :a"), {"a": audit_id}).scalar_one()
+                != "job.enqueued"
+            ):
+                raise VerificationError("Populated audit_logs row altered during VF-048 upgrade.")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM worker_heartbeats WHERE worker_id = :w"), {"w": wid})
+            if audit_id is not None:
+                conn.execute(text("DELETE FROM audit_logs WHERE id = :id"), {"id": audit_id})
+            if aid is not None:
+                conn.execute(text("DELETE FROM job_attempts WHERE id = :id"), {"id": aid})
+            if jid is not None:
+                conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": jid})
+            if cid is not None:
+                conn.execute(text("DELETE FROM channel_settings WHERE channel_id = :c"), {"c": cid})
+                conn.execute(text("DELETE FROM channels WHERE id = :c"), {"c": cid})
+            if uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})
+
+
+def verify_ideation_head_runtime_constraints(engine: Engine) -> None:
+    """Verify Milestone 06 VF-048 constraints, policy locks, FKs, and retention detachment on PG 17."""
+    from app.jobs.service import JobLifecycleService
+
+    now = datetime.now(UTC)
+    fp1 = "1" * 64
+    fp2 = "2" * 64
+    fp3 = "3" * 64
+
+    # Part A: Single-connection transactional constraint, FK, policy, and uniqueness checks.
+    with engine.connect() as conn:
+        outer_tx = conn.begin()
+        try:
+            owner1 = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m06-owner@example.invalid', 'h-m06-rt') RETURNING id"
+                )
+            ).scalar_one()
+            ch1 = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm06-ch1', 'M06 Ch1', 'active', now()) RETURNING id"
+                ),
+                {"u": owner1},
+            ).scalar_one()
+            ch2 = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm06-ch2', 'M06 Ch2', 'active', now()) RETURNING id"
+                ),
+                {"u": owner1},
+            ).scalar_one()
+            job1 = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, created_by_user_id, job_type, status, "
+                    "idempotency_key, request_fingerprint, attempt_count, started_at, completed_at) "
+                    "VALUES (:c, :u, 'mock_noop', 'completed', 'm06-rt-j1', :fp, 1, now(), now()) RETURNING id"
+                ),
+                {"c": ch1, "u": owner1, "fp": fp1},
+            ).scalar_one()
+            job2 = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, created_by_user_id, job_type, status, "
+                    "idempotency_key, request_fingerprint, attempt_count, started_at, completed_at) "
+                    "VALUES (:c, :u, 'mock_noop', 'completed', 'm06-rt-j2', :fp, 1, now(), now()) RETURNING id"
+                ),
+                {"c": ch2, "u": owner1, "fp": fp2},
+            ).scalar_one()
+
+            # 1. trend_sources: fail-closed defaults, curated_rss/manual_topic URL rules, YouTube policy.
+            wiki_src = conn.execute(
+                text(
+                    "INSERT INTO trend_sources (source_type, source_key, display_name, "
+                    "approval_status, collection_permitted, storage_permitted, "
+                    "derived_scoring_permitted, ai_processing_permitted, is_enabled) "
+                    "VALUES ('wikimedia_pageviews', 'enwiki_top', 'Wikimedia EN Top', "
+                    "'approved', true, true, true, true, true) RETURNING id"
+                )
+            ).scalar_one()
+            yt_src = conn.execute(
+                text(
+                    "INSERT INTO trend_sources (source_type, source_key, display_name, "
+                    "approval_status, collection_permitted, storage_permitted, "
+                    "derived_scoring_permitted, ai_processing_permitted, retention_max_days, is_enabled) "
+                    "VALUES ('youtube_most_popular', 'yt_us', 'YouTube US Popular', "
+                    "'approved', true, true, false, false, 30, true) RETURNING id"
+                )
+            ).scalar_one()
+            manual_src = conn.execute(
+                text(
+                    "INSERT INTO trend_sources (source_type, source_key, display_name, "
+                    "approval_status, collection_permitted, storage_permitted, "
+                    "derived_scoring_permitted, ai_processing_permitted, is_enabled) "
+                    "VALUES ('manual_topic', 'manual_default', 'Manual Operator Topics', "
+                    "'approved', true, true, true, true, true) RETURNING id"
+                )
+            ).scalar_one()
+
+            # Fail-closed defaults on minimal insert
+            default_flags = conn.execute(
+                text(
+                    "INSERT INTO trend_sources (source_type, source_key, display_name, endpoint_url) "
+                    "VALUES ('curated_rss', 'rss_feed_1', 'Curated Feed', 'https://feeds.example.com/rss.xml') "
+                    "RETURNING is_enabled, approval_status, collection_permitted, storage_permitted, "
+                    "derived_scoring_permitted, ai_processing_permitted, commercial_reuse_permitted"
+                )
+            ).one()
+            if default_flags != (False, "pending_review", False, False, False, False, False):
+                raise VerificationError(f"Expected fail-closed trend_sources defaults, got {default_flags!r}.")
+
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_sources (source_type, source_key, display_name) "
+                "VALUES ('curated_rss', 'rss_no_url', 'No URL RSS')",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_sources_curated_rss_requires_endpoint",
+                case_name="curated_rss requires endpoint_url",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_sources (source_type, source_key, display_name, endpoint_url) "
+                "VALUES ('manual_topic', 'manual_with_url', 'Bad Manual', 'https://example.com')",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_sources_manual_topic_forbids_endpoint",
+                case_name="manual_topic forbids endpoint_url",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_sources (source_type, source_key, display_name, endpoint_url) "
+                "VALUES ('curated_rss', 'rss_http', 'HTTP RSS', 'http://example.com/feed.xml')",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_sources_endpoint_url_valid",
+                case_name="non-https endpoint_url rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_sources (source_type, source_key, display_name, is_enabled) "
+                "VALUES ('google_trends_rss', 'gt_unapproved', 'Unapproved GT', true)",
+                {},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_sources_enabled_requires_approved",
+                case_name="enabled source requires approved+collection+storage",
+            )
+            for bad_field, bad_val in (
+                ("derived_scoring_permitted", "true"),
+                ("ai_processing_permitted", "true"),
+                ("retention_max_days", "31"),
+            ):
+                _expect_pg_error(
+                    conn,
+                    f"INSERT INTO trend_sources (source_type, source_key, display_name, {bad_field}) "
+                    f"VALUES ('youtube_most_popular', 'yt_bad_{bad_field}', 'Bad YT', {bad_val})",
+                    {},
+                    expected_sqlstate="23514",
+                    expected_constraint="ck_trend_sources_youtube_policy",
+                    case_name=f"youtube trend_source rejects {bad_field}={bad_val}",
+                )
+
+            # 2. trends: composite source_type FK, composite owner+channel FK, YouTube policy, partial uniques.
+            wiki_trend = conn.execute(
+                text(
+                    "INSERT INTO trends (source_id, source_type, visibility_scope, external_id, "
+                    "title, topic_fingerprint, derived_scoring_permitted, ai_processing_permitted, "
+                    "first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                    "VALUES (:sid, 'wikimedia_pageviews', 'public_shared', 'en:Test_Topic', "
+                    "'Test Topic', :fp, true, true, :t0, :t0, :t0, :exp) RETURNING id"
+                ),
+                {"sid": wiki_src, "fp": fp1, "t0": now, "exp": now + timedelta(days=14)},
+            ).scalar_one()
+            yt_trend = conn.execute(
+                text(
+                    "INSERT INTO trends (source_id, source_type, visibility_scope, external_id, "
+                    "title, topic_fingerprint, derived_scoring_permitted, ai_processing_permitted, "
+                    "first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                    "VALUES (:sid, 'youtube_most_popular', 'public_shared', 'vid123', "
+                    "'YT Video', :fp, false, false, :t0, :t0, :t0, :exp) RETURNING id"
+                ),
+                {"sid": yt_src, "fp": fp2, "t0": now, "exp": now + timedelta(days=29)},
+            ).scalar_one()
+            manual_trend = conn.execute(
+                text(
+                    "INSERT INTO trends (source_id, source_type, visibility_scope, owner_id, channel_id, "
+                    "title, topic_fingerprint, derived_scoring_permitted, ai_processing_permitted, "
+                    "manual_evidence_refs, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                    "VALUES (:sid, 'manual_topic', 'private_channel', :u, :c, "
+                    "'Manual Topic', :fp, true, true, "
+                    "'[{\"url\": \"https://example.com/ref\", \"label\": \"Ref\"}]'::jsonb, "
+                    ":t0, :t0, :t0, :exp) RETURNING id"
+                ),
+                {
+                    "sid": manual_src,
+                    "u": owner1,
+                    "c": ch1,
+                    "fp": fp3,
+                    "t0": now,
+                    "exp": now + timedelta(days=30),
+                },
+            ).scalar_one()
+
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, title, topic_fingerprint, "
+                "first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'google_trends_rss', 'public_shared', 'Mismatch', :fp, :t0, :t0, :t0, :exp)",
+                {"sid": wiki_src, "fp": fp2, "t0": now, "exp": now + timedelta(days=7)},
+                expected_sqlstate="23503",
+                expected_constraint="fk_trends_source_id_source_type",
+                case_name="mismatched source_type rejected by composite FK",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, owner_id, channel_id, "
+                "title, topic_fingerprint, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'manual_topic', 'private_channel', :wrong_owner, :c, 'Wrong Owner', :fp, :t0, :t0, :t0, :exp)",
+                {
+                    "sid": manual_src,
+                    "wrong_owner": uuid.uuid4(),
+                    "c": ch1,
+                    "fp": fp1,
+                    "t0": now,
+                    "exp": now + timedelta(days=7),
+                },
+                expected_sqlstate="23503",
+                expected_constraint="fk_trends_owner_channel",
+                case_name="cross-owner private manual topic rejected by composite owner+channel FK",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, owner_id, channel_id, "
+                "title, topic_fingerprint, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'wikimedia_pageviews', 'public_shared', :u, :c, 'Leaked Owner', :fp, :t0, :t0, :t0, :exp)",
+                {"sid": wiki_src, "u": owner1, "c": ch1, "fp": fp3, "t0": now, "exp": now + timedelta(days=7)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trends_visibility_ownership",
+                case_name="public_shared trend forbids owner_id/channel_id",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, title, topic_fingerprint, "
+                "manual_evidence_refs, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'wikimedia_pageviews', 'public_shared', 'Public Evidence', :fp, "
+                "'[{\"url\": \"https://example.com\"}]'::jsonb, :t0, :t0, :t0, :exp)",
+                {"sid": wiki_src, "fp": fp3, "t0": now, "exp": now + timedelta(days=7)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trends_manual_evidence_scope",
+                case_name="non-manual trend forbids non-empty manual_evidence_refs",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, title, topic_fingerprint, "
+                "derived_scoring_permitted, ai_processing_permitted, "
+                "first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'youtube_most_popular', 'public_shared', 'YT >30d', :fp, false, false, "
+                ":t0, :t0, :t0, :exp)",
+                {"sid": yt_src, "fp": fp3, "t0": now, "exp": now + timedelta(days=31)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trends_youtube_policy",
+                case_name="youtube trend rejects expires_at > provider_refreshed_at + 30 days",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, external_id, "
+                "title, topic_fingerprint, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'wikimedia_pageviews', 'public_shared', 'en:Test_Topic', "
+                "'Dup Ext', :fp, :t0, :t0, :t0, :exp)",
+                {"sid": wiki_src, "fp": fp3, "t0": now, "exp": now + timedelta(days=7)},
+                expected_sqlstate="23505",
+                expected_constraint="ux_trends_source_external_id",
+                case_name="duplicate (source_id, external_id) rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trends (source_id, source_type, visibility_scope, owner_id, channel_id, "
+                "title, topic_fingerprint, first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                "VALUES (:sid, 'manual_topic', 'private_channel', :u, :c, 'Dup Manual', :fp, :t0, :t0, :t0, :exp)",
+                {"sid": manual_src, "u": owner1, "c": ch1, "fp": fp3, "t0": now, "exp": now + timedelta(days=7)},
+                expected_sqlstate="23505",
+                expected_constraint="ux_trends_private_channel_fingerprint",
+                case_name="duplicate active private manual topic rejected",
+            )
+
+            # 3. trend_observations: permitted trend succeeds; YouTube trend structurally rejected!
+            bucket = now.replace(minute=0, second=0, microsecond=0)
+            conn.execute(
+                text(
+                    "INSERT INTO trend_observations (trend_id, derived_scoring_permitted, "
+                    "observed_at, observation_bucket, rank_position, popularity_value, popularity_unit) "
+                    "VALUES (:tid, true, :obs, :bkt, 1, NULL, NULL)"
+                ),
+                {"tid": wiki_trend, "obs": max(now, bucket), "bkt": bucket},
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_observations (trend_id, derived_scoring_permitted, "
+                "observed_at, observation_bucket) VALUES (:tid, true, :obs, :bkt)",
+                {"tid": yt_trend, "obs": max(now, bucket), "bkt": bucket},
+                expected_sqlstate="23503",
+                expected_constraint="fk_trend_observations_trend_derived_eligible",
+                case_name="youtube trend structurally blocked from trend_observations",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_observations (trend_id, derived_scoring_permitted, "
+                "observed_at, observation_bucket) VALUES (:tid, false, :obs, :bkt)",
+                {"tid": yt_trend, "obs": max(now, bucket), "bkt": bucket},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_observations_derived_scoring_permitted_true",
+                case_name="trend_observations forbids derived_scoring_permitted=false",
+            )
+            # Keep each negative fixture valid except for the constraint under test.
+            next_bucket = bucket + timedelta(hours=1)
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_observations (trend_id, observed_at, observation_bucket) "
+                "VALUES (:tid, :obs, :bkt)",
+                {"tid": wiki_trend, "obs": now, "bkt": next_bucket},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_observations_observed_ge_bucket",
+                case_name="observation earlier than its bucket rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_observations (trend_id, observed_at, observation_bucket, "
+                "popularity_value, popularity_unit) VALUES (:tid, :t, :t, -1, 'views')",
+                {"tid": wiki_trend, "t": next_bucket},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_observations_popularity_value_non_negative",
+                case_name="negative popularity rejected with valid unit",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO trend_observations (trend_id, derived_scoring_permitted, "
+                "observed_at, observation_bucket, popularity_value, popularity_unit) "
+                "VALUES (:tid, true, :obs, :bkt, 100, NULL)",
+                {"tid": wiki_trend, "obs": next_bucket, "bkt": next_bucket},
+                expected_sqlstate="23514",
+                expected_constraint="ck_trend_observations_popularity_unit_consistency",
+                case_name="popularity_value without popularity_unit rejected",
+            )
+
+            # 4. content_ideas: same-channel job & retry FKs, safety-before-ready, self-retry guard.
+            idea1 = conn.execute(
+                text(
+                    "INSERT INTO content_ideas (channel_id, primary_trend_id, source_job_id, "
+                    "niche_slug, title, hook, creative_angle, concept_summary, suggested_format, "
+                    "target_language, content_classification, fingerprint, safety_status, editorial_status) "
+                    "VALUES (:c, :t, :j, 'mystery_horror', 'Valid Short Idea Title', "
+                    "'Did you know this happened?', 'A sharp documentary twist on verified archives.', "
+                    "'A concise original short concept grounded in public archive sources.', "
+                    "'mystery_breakdown', 'en', 'factual', :fp, 'passed', 'ready') RETURNING id"
+                ),
+                {"c": ch1, "t": manual_trend, "j": job1, "fp": fp1},
+            ).scalar_one()
+
+            _expect_pg_error(
+                conn,
+                "UPDATE content_ideas SET niche_slug = 'double__underscore' WHERE id = :id",
+                {"id": idea1},
+                expected_sqlstate="23514",
+                expected_constraint="ck_content_ideas_niche_slug_format",
+                case_name="invalid niche slug rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO content_ideas (channel_id, source_job_id, niche_slug, title, hook, "
+                "creative_angle, concept_summary, suggested_format, target_language, "
+                "content_classification, fingerprint, safety_status, editorial_status) "
+                "VALUES (:c, :j_other, 'mystery_horror', 'Cross Channel Job', 'Hook text here!', "
+                "'An original angle with enough length.', 'A concise original short concept summary text.', "
+                "'explainer', 'en', 'factual', :fp, 'passed', 'proposed')",
+                {"c": ch1, "j_other": job2, "fp": fp2},
+                expected_sqlstate="23503",
+                expected_constraint="fk_content_ideas_channel_source_job",
+                case_name="cross-channel source_job_id rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO content_ideas (channel_id, retried_from_idea_id, niche_slug, title, hook, "
+                "creative_angle, concept_summary, suggested_format, target_language, "
+                "content_classification, fingerprint, safety_status, editorial_status) "
+                "VALUES (:c_other, :i1, 'mystery_horror', 'Cross Channel Retry', 'Hook text here!', "
+                "'An original angle with enough length.', 'A concise original short concept summary text.', "
+                "'explainer', 'en', 'factual', :fp, 'passed', 'proposed')",
+                {"c_other": ch2, "i1": idea1, "fp": fp2},
+                expected_sqlstate="23503",
+                expected_constraint="fk_content_ideas_channel_retried_from",
+                case_name="cross-channel retried_from_idea_id rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO content_ideas (channel_id, niche_slug, title, hook, "
+                "creative_angle, concept_summary, suggested_format, target_language, "
+                "content_classification, fingerprint, safety_status, editorial_status) "
+                "VALUES (:c, 'mystery_horror', 'Unsafe Ready Idea', 'Hook text here!', "
+                "'An original angle with enough length.', 'A concise original short concept summary text.', "
+                "'explainer', 'en', 'factual', :fp, 'review_required', 'ready')",
+                {"c": ch1, "fp": fp3},
+                expected_sqlstate="23514",
+                expected_constraint="ck_content_ideas_ready_requires_safety",
+                case_name="ready idea requires safety_status=passed",
+            )
+            _expect_pg_error(
+                conn,
+                "UPDATE content_ideas SET retried_from_idea_id = id WHERE id = :i1",
+                {"i1": idea1},
+                expected_sqlstate="23514",
+                expected_constraint="ck_content_ideas_no_self_retry",
+                case_name="content_ideas self-retry rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "DELETE FROM jobs WHERE id = :j1",
+                {"j1": job1},
+                expected_sqlstate="23503",
+                expected_constraint="fk_content_ideas_channel_source_job",
+                case_name="direct job delete blocked by content_ideas ON DELETE RESTRICT",
+            )
+
+            # 5. api_usage: multi-metric per physical_attempt_id, empty-string model_id uniqueness, markers.
+            attempt_uuid = uuid.uuid4()
+            b_start = now.replace(minute=0, second=0, microsecond=0)
+            b_end = b_start + timedelta(minutes=1)
+            conn.execute(
+                text(
+                    "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                    "logical_operation_id, physical_attempt_id, request_key, channel_id, job_id, "
+                    "window_kind, bucket_start, bucket_end, units_reserved, state, expires_at) "
+                    "VALUES ('gemini', '', 'project_default', 'rpm', 'op-1', :pa, 'rk-1', :c, :j, "
+                    "'rolling_seconds', :bs, :be, 1, 'reserved', :exp), "
+                    "('gemini', 'gemini-2.5-flash', 'project_default', 'tpm', 'op-1', :pa, 'rk-1', :c, :j, "
+                    "'rolling_seconds', :bs, :be, 1200, 'reserved', :exp)"
+                ),
+                {
+                    "pa": attempt_uuid,
+                    "c": ch1,
+                    "j": job1,
+                    "bs": b_start,
+                    "be": b_end,
+                    "exp": now + timedelta(minutes=5),
+                },
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                "logical_operation_id, physical_attempt_id, request_key, window_kind, "
+                "bucket_start, bucket_end, units_reserved, state, expires_at) "
+                "VALUES ('gemini', '', 'project_default', 'rpm', 'op-2', :pa, 'rk-1', "
+                "'rolling_seconds', :bs, :be, 1, 'reserved', :exp)",
+                {"pa": uuid.uuid4(), "bs": b_start, "be": b_end, "exp": now + timedelta(minutes=5)},
+                expected_sqlstate="23505",
+                expected_constraint="uq_api_usage_scope_metric_request_key",
+                case_name="duplicate api_usage with empty-string model_id rejected",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                "logical_operation_id, physical_attempt_id, request_key, window_kind, "
+                "bucket_start, bucket_end, units_reserved, state, dispatched_at, expires_at) "
+                "VALUES ('gemini', 'gemini-2.5-flash', 'project_default', 'rpd', 'op-3', :pa, 'rk-bad-rel', "
+                "'calendar_day_tz', :bs, :be, 1, 'released', :t0, :exp)",
+                {"pa": uuid.uuid4(), "bs": b_start, "be": b_end, "t0": now, "exp": now + timedelta(minutes=5)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_api_usage_non_dispatched_forbids_marker",
+                case_name="released api_usage forbids dispatched_at",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                "logical_operation_id, physical_attempt_id, request_key, window_kind, "
+                "bucket_start, bucket_end, units_reserved, state, dispatched_at, expires_at) "
+                "VALUES ('gemini', 'gemini-2.5-flash', 'project_default', 'rpd', 'op-4', :pa, 'rk-bad-disp', "
+                "'calendar_day_tz', :bs, :be, 1, 'dispatching', NULL, :exp)",
+                {"pa": uuid.uuid4(), "bs": b_start, "be": b_end, "exp": now + timedelta(minutes=5)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_api_usage_dispatched_requires_marker",
+                case_name="dispatching api_usage requires dispatched_at",
+            )
+            _expect_pg_error(
+                conn,
+                "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                "logical_operation_id, physical_attempt_id, request_key, window_kind, "
+                "bucket_start, bucket_end, units_reserved, state, dispatched_at, expires_at) "
+                "VALUES ('gemini', 'gemini-2.5-flash', 'project_default', 'rpd', 'op-5', :pa, 'rk-bad-conf', "
+                "'calendar_day_tz', :bs, :be, 1, 'confirmed', :t0, :exp)",
+                {"pa": uuid.uuid4(), "bs": b_start, "be": b_end, "t0": now, "exp": now + timedelta(minutes=5)},
+                expected_sqlstate="23514",
+                expected_constraint="ck_api_usage_confirmed_requires_units",
+                case_name="confirmed api_usage requires units_confirmed and reconciled_at",
+            )
+        finally:
+            outer_tx.rollback()
+
+    # Part B: Committed transactional retention detachment & rollback atomicity on PG 17.
+    old_ts = now - timedelta(days=45)
+    ret_uid: uuid.UUID | None = None
+    ret_cid: uuid.UUID | None = None
+    ret_jid: uuid.UUID | None = None
+    ret_aid: uuid.UUID | None = None
+    ret_idea_id: uuid.UUID | None = None
+    ret_usage_id: uuid.UUID | None = None
+    try:
+        with engine.begin() as conn:
+            ret_uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m06-ret@example.invalid', 'h-ret') RETURNING id"
+                )
+            ).scalar_one()
+            ret_cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm06-ret-ch', 'M06 Ret', 'active', :t) RETURNING id"
+                ),
+                {"u": ret_uid, "t": old_ts},
+            ).scalar_one()
+            ret_jid = conn.execute(
+                text(
+                    "INSERT INTO jobs (channel_id, created_by_user_id, job_type, status, "
+                    "idempotency_key, request_fingerprint, attempt_count, created_at, started_at, completed_at) "
+                    "VALUES (:c, :u, 'mock_noop', 'completed', 'm06-ret-job', :fp, 1, :t, :t, :t) RETURNING id"
+                ),
+                {"c": ret_cid, "u": ret_uid, "fp": fp1, "t": old_ts},
+            ).scalar_one()
+            ret_aid = conn.execute(
+                text(
+                    "INSERT INTO job_attempts (job_id, channel_id, attempt_number, worker_id, "
+                    "worker_name, lease_token, status, started_at, finished_at, duration_ms, created_at) "
+                    "VALUES (:j, :c, 1, 'ret-worker', 'ret-worker', gen_random_uuid(), 'succeeded', "
+                    ":t, :t, 5, :t) RETURNING id"
+                ),
+                {"j": ret_jid, "c": ret_cid, "t": old_ts},
+            ).scalar_one()
+            ret_idea_id = conn.execute(
+                text(
+                    "INSERT INTO content_ideas (channel_id, source_job_id, niche_slug, title, hook, "
+                    "creative_angle, concept_summary, suggested_format, target_language, "
+                    "content_classification, fingerprint, safety_status, editorial_status) "
+                    "VALUES (:c, :j, 'comedy_memes', 'Retained Content Idea', 'Why this joke lands fast', "
+                    "'Original comedic angle built for retention testing.', "
+                    "'A concise concept summary proving ideas survive 30-day job cleanup.', "
+                    "'satire_skit', 'en', 'satire', :fp, 'passed', 'ready') RETURNING id"
+                ),
+                {"c": ret_cid, "j": ret_jid, "fp": fp1},
+            ).scalar_one()
+            ret_usage_id = conn.execute(
+                text(
+                    "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                    "logical_operation_id, physical_attempt_id, request_key, channel_id, job_id, job_attempt_id, "
+                    "window_kind, bucket_start, bucket_end, units_reserved, units_confirmed, dispatched_at, "
+                    "reconciled_at, state, expires_at) "
+                    "VALUES ('groq', 'llama-3.1-8b-instant', 'project_default', 'rpd', 'ret-op', :pa, "
+                    "'ret-rk', :c, :j, :a, 'calendar_day_tz', :bs, :be, 1, 1, :t, :t, 'confirmed', :exp) "
+                    "RETURNING id"
+                ),
+                {
+                    "pa": uuid.uuid4(),
+                    "c": ret_cid,
+                    "j": ret_jid,
+                    "a": ret_aid,
+                    "bs": old_ts.replace(hour=0, minute=0, second=0, microsecond=0),
+                    "be": old_ts.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1),
+                    "t": old_ts,
+                    "exp": now + timedelta(days=30),
+                },
+            ).scalar_one()
+
+        svc = JobLifecycleService()
+        # Rollback check: calling purge then rolling back preserves job, attempt, and source_job_id.
+        with Session(engine) as rb_db:
+            rb_res = svc.purge_expired_terminal_jobs(rb_db, retention_days=30, batch_size=50)
+            if rb_res.deleted_jobs_count != 1 or rb_res.detached_ideas_count != 1:
+                raise VerificationError(f"Unexpected pre-rollback purge result: {rb_res!r}.")
+            rb_db.rollback()
+
+        with engine.connect() as conn:
+            if conn.execute(text("SELECT source_job_id FROM content_ideas WHERE id = :i"), {"i": ret_idea_id}).scalar_one() != ret_jid:
+                raise VerificationError("Rollback failed to restore content_ideas.source_job_id.")
+            if conn.execute(text("SELECT COUNT(*) FROM jobs WHERE id = :j"), {"j": ret_jid}).scalar_one() != 1:
+                raise VerificationError("Rollback failed to preserve jobs row.")
+
+        # Commit check: purge detaches content_ideas.source_job_id=NULL, preserves idea & api_usage, deletes job+attempt.
+        with Session(engine) as commit_db:
+            res = svc.purge_expired_terminal_jobs(commit_db, retention_days=30, batch_size=50)
+            commit_db.commit()
+        if (res.deleted_attempts_count, res.deleted_jobs_count, res.detached_ideas_count) != (1, 1, 1):
+            raise VerificationError(f"Unexpected committed purge result: {res!r}.")
+
+        with engine.connect() as conn:
+            if conn.execute(text("SELECT COUNT(*) FROM jobs WHERE id = :j"), {"j": ret_jid}).scalar_one() != 0:
+                raise VerificationError("Expected expired terminal job to be deleted.")
+            if conn.execute(text("SELECT COUNT(*) FROM job_attempts WHERE id = :a"), {"a": ret_aid}).scalar_one() != 0:
+                raise VerificationError("Expected expired job attempt to be deleted.")
+            if conn.execute(text("SELECT source_job_id FROM content_ideas WHERE id = :i"), {"i": ret_idea_id}).scalar_one() is not None:
+                raise VerificationError("Expected content_ideas.source_job_id to be detached to NULL.")
+            usage_row = conn.execute(
+                text("SELECT job_id, job_attempt_id, state FROM api_usage WHERE id = :u"),
+                {"u": ret_usage_id},
+            ).one()
+            if usage_row != (None, None, "confirmed"):
+                raise VerificationError(f"Expected api_usage history to survive with NULL job refs, got {usage_row!r}.")
+    finally:
+        with engine.begin() as conn:
+            if ret_usage_id is not None:
+                conn.execute(text("DELETE FROM api_usage WHERE id = :id"), {"id": ret_usage_id})
+            if ret_idea_id is not None:
+                conn.execute(text("DELETE FROM content_ideas WHERE id = :id"), {"id": ret_idea_id})
+            if ret_aid is not None:
+                conn.execute(text("DELETE FROM job_attempts WHERE id = :id"), {"id": ret_aid})
+            if ret_jid is not None:
+                conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": ret_jid})
+            if ret_cid is not None:
+                conn.execute(text("DELETE FROM channels WHERE id = :id"), {"id": ret_cid})
+            if ret_uid is not None:
+                conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": ret_uid})
+
+    # Verify zero leftover rows across all 19 tables.
+    with engine.connect() as conn:
+        for table_name in EXPECTED_HEAD_APP_TABLES:
+            count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
+            if count != 0:
+                raise VerificationError(
+                    f"Expected 0 rows in '{table_name}' after Milestone 06 runtime checks, found {count}."
+                )
+
+
+def verify_ideation_downgrade_safeguard(
+    engine: Engine,
+    alembic_env: Mapping[str, str],
+    *,
+    password_to_redact: str,
+) -> None:
+    """Verify c3d8e1f4a7b2 downgrade refuses data loss on all 5 tables, enforces lock_timeout & isolation."""
+    now = datetime.now(UTC)
+    fp = "9" * 64
+    uid: uuid.UUID | None = None
+    cid: uuid.UUID | None = None
+    src_id: uuid.UUID | None = None
+    trend_id: uuid.UUID | None = None
+    obs_id: uuid.UUID | None = None
+    idea_id: uuid.UUID | None = None
+    usage_id: uuid.UUID | None = None
+    try:
+        with engine.begin() as conn:
+            uid = conn.execute(
+                text(
+                    "INSERT INTO users (email, password_hash) "
+                    "VALUES ('ci-m06-dg@example.invalid', 'h-m06-dg') RETURNING id"
+                )
+            ).scalar_one()
+            cid = conn.execute(
+                text(
+                    "INSERT INTO channels (owner_id, slug, display_name, status, activated_at) "
+                    "VALUES (:u, 'm06-dg-ch', 'M06 DG', 'active', now()) RETURNING id"
+                ),
+                {"u": uid},
+            ).scalar_one()
+            src_id = conn.execute(
+                text(
+                    "INSERT INTO trend_sources (source_type, source_key, display_name, "
+                    "approval_status, collection_permitted, storage_permitted, "
+                    "derived_scoring_permitted, ai_processing_permitted, is_enabled) "
+                    "VALUES ('wikimedia_pageviews', 'dg_wiki', 'DG Wiki', "
+                    "'approved', true, true, true, true, true) RETURNING id"
+                )
+            ).scalar_one()
+            trend_id = conn.execute(
+                text(
+                    "INSERT INTO trends (source_id, source_type, visibility_scope, title, "
+                    "topic_fingerprint, derived_scoring_permitted, ai_processing_permitted, "
+                    "first_seen_at, last_seen_at, provider_refreshed_at, expires_at) "
+                    "VALUES (:sid, 'wikimedia_pageviews', 'public_shared', 'DG Trend', :fp, true, true, "
+                    ":t0, :t0, :t0, :exp) RETURNING id"
+                ),
+                {"sid": src_id, "fp": fp, "t0": now, "exp": now + timedelta(days=7)},
+            ).scalar_one()
+            bucket = now.replace(minute=0, second=0, microsecond=0)
+            obs_id = conn.execute(
+                text(
+                    "INSERT INTO trend_observations (trend_id, derived_scoring_permitted, "
+                    "observed_at, observation_bucket) VALUES (:tid, true, :obs, :bkt) RETURNING id"
+                ),
+                {"tid": trend_id, "obs": max(now, bucket), "bkt": bucket},
+            ).scalar_one()
+            idea_id = conn.execute(
+                text(
+                    "INSERT INTO content_ideas (channel_id, primary_trend_id, niche_slug, title, hook, "
+                    "creative_angle, concept_summary, suggested_format, target_language, "
+                    "content_classification, fingerprint, safety_status, editorial_status) "
+                    "VALUES (:c, :t, 'trending_topics', 'DG Idea Title', 'DG Hook text here!', "
+                    "'DG original creative angle text.', 'DG original concept summary with enough length.', "
+                    "'explainer', 'en', 'factual', :fp, 'passed', 'proposed') RETURNING id"
+                ),
+                {"c": cid, "t": trend_id, "fp": fp},
+            ).scalar_one()
+            usage_id = conn.execute(
+                text(
+                    "INSERT INTO api_usage (provider, model_id, quota_scope, metric, "
+                    "logical_operation_id, physical_attempt_id, request_key, window_kind, "
+                    "bucket_start, bucket_end, units_reserved, state, expires_at) "
+                    "VALUES ('gemini', 'gemini-2.5-flash', 'project_default', 'rpm', 'dg-op', :pa, "
+                    "'dg-rk', 'rolling_seconds', :bs, :be, 1, 'reserved', :exp) RETURNING id"
+                ),
+                {
+                    "pa": uuid.uuid4(),
+                    "bs": bucket,
+                    "be": bucket + timedelta(minutes=1),
+                    "exp": now + timedelta(minutes=5),
+                },
+            ).scalar_one()
+
+        def _assert_downgrade_refused(expected_table: str) -> None:
+            res = subprocess.run(
+                [sys.executable, "-m", "alembic", "downgrade", EXPECTED_JOB_QUEUE_REVISION],
+                cwd=BACKEND_DIR,
+                env=dict(alembic_env),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            out = _redact(f"{res.stdout}\n{res.stderr}", password_to_redact)
+            if (
+                res.returncode == 0
+                or f"Refusing downgrade to {EXPECTED_JOB_QUEUE_REVISION}" not in out
+                or expected_table not in out
+            ):
+                raise VerificationError(
+                    f"Expected downgrade refusal mentioning '{expected_table}'.\nOutput:\n{out}"
+                )
+
+        # Populated refusal across all 5 tables in check order (api_usage -> content_ideas -> trend_observations -> trends -> trend_sources).
+        _assert_downgrade_refused("api_usage")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM api_usage WHERE id = :id"), {"id": usage_id})
+            usage_id = None
+
+        _assert_downgrade_refused("content_ideas")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM content_ideas WHERE id = :id"), {"id": idea_id})
+            idea_id = None
+
+        _assert_downgrade_refused("trend_observations")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM trend_observations WHERE id = :id"), {"id": obs_id})
+            obs_id = None
+
+        _assert_downgrade_refused("trends")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM trends WHERE id = :id"), {"id": trend_id})
+            trend_id = None
+
+        _assert_downgrade_refused("trend_sources")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM trend_sources WHERE id = :id"), {"id": src_id})
+            src_id = None
+
+        # Bounded lock_timeout guard (55P03)
+        with engine.connect() as blocker_conn:
+            blocker_tx = blocker_conn.begin()
+            try:
+                blocker_conn.execute(text("SELECT COUNT(*) FROM trend_sources")).scalar_one()
+                with engine.connect() as timed_conn:
+                    timed_conn.execute(text("SET lock_timeout = '250ms'"))
+                    timed_conn.commit()
+                    cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                    cfg.attributes["configure_logger"] = False
+                    cfg.attributes["connection"] = timed_conn
+                    try:
+                        alembic_command.downgrade(cfg, EXPECTED_JOB_QUEUE_REVISION)
+                    except DBAPIError as exc:
+                        orig = exc.orig
+                        if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "55P03":
+                            raise VerificationError(
+                                f"Expected SQLSTATE 55P03 on VF-048 downgrade lock timeout, got: {exc!r}."
+                            ) from exc
+                    else:
+                        raise VerificationError(
+                            "Expected VF-048 downgrade to fail with 55P03 when trend_sources is locked."
+                        )
+            finally:
+                blocker_tx.rollback()
+
+        # REPEATABLE READ isolation guard (25001)
+        rr_engine = create_engine(
+            engine.url,
+            poolclass=NullPool,
+            isolation_level="REPEATABLE READ",
+            hide_parameters=True,
+        )
+        try:
+            with rr_engine.connect() as rr_conn:
+                cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+                cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+                cfg.attributes["configure_logger"] = False
+                cfg.attributes["connection"] = rr_conn
+                try:
+                    alembic_command.downgrade(cfg, EXPECTED_JOB_QUEUE_REVISION)
+                except DBAPIError as exc:
+                    orig = exc.orig
+                    if not isinstance(orig, psycopg.errors.Error) or orig.sqlstate != "25001":
+                        raise VerificationError(
+                            f"Expected SQLSTATE 25001 under REPEATABLE READ VF-048 downgrade, got: {exc!r}."
+                        ) from exc
+                else:
+                    raise VerificationError(
+                        "Expected VF-048 downgrade under REPEATABLE READ isolation to fail closed."
+                    )
+        finally:
+            rr_engine.dispose()
+
+        with engine.connect() as verify_conn:
+            verify_head_schema(verify_conn)
+    finally:
+        with engine.begin() as conn:
+            if usage_id is not None:
+                conn.execute(text("DELETE FROM api_usage WHERE id = :id"), {"id": usage_id})
+            if idea_id is not None:
+                conn.execute(text("DELETE FROM content_ideas WHERE id = :id"), {"id": idea_id})
+            if obs_id is not None:
+                conn.execute(text("DELETE FROM trend_observations WHERE id = :id"), {"id": obs_id})
+            if trend_id is not None:
+                conn.execute(text("DELETE FROM trends WHERE id = :id"), {"id": trend_id})
+            if src_id is not None:
+                conn.execute(text("DELETE FROM trend_sources WHERE id = :id"), {"id": src_id})
             if cid is not None:
                 conn.execute(text("DELETE FROM channels WHERE id = :id"), {"id": cid})
             if uid is not None:
@@ -4025,6 +5762,17 @@ def main() -> int:
         verify_job_queue_populated_upgrade(
             engine, alembic_env, password_to_redact=password
         )
+        with engine.connect() as conn:
+            verify_job_queue_schema(conn)
+        print(
+            f"OK: Upgraded {EXPECTED_CHANNEL_REVISION} -> {EXPECTED_JOB_QUEUE_REVISION} (populated legacy path) "
+            "and verified 14 tables, 188 columns, 141 constraints, 26 backing + 34 explicit indexes."
+        )
+
+        # 8. Populated upgrade 9f4a2c8e6b1d -> c3d8e1f4a7b2 (VF-048) preserving all Milestone 05 rows.
+        verify_ideation_populated_upgrade(
+            engine, alembic_env, password_to_redact=password
+        )
         head_out = run_alembic(
             ["current"], alembic_env, password_to_redact=password
         ).strip()
@@ -4036,33 +5784,47 @@ def main() -> int:
         with engine.connect() as conn:
             verify_head_schema(conn)
         print(
-            f"OK: Upgraded {EXPECTED_CHANNEL_REVISION} -> {EXPECTED_HEAD_REVISION} (populated legacy path) "
-            "and verified 14 tables, 188 columns, 141 constraints, 26 backing + 34 explicit indexes."
+            f"OK: Upgraded {EXPECTED_JOB_QUEUE_REVISION} -> {EXPECTED_HEAD_REVISION} (populated Milestone 05 path) "
+            "and verified 19 tables, 304 columns, 246 constraints, 39 backing + 53 explicit indexes."
         )
 
-        # 8. Head runtime constraint checks (auth + channel + background job queue & concurrent race).
+        # 9. Head runtime constraint checks (auth + channel + background job queue + Milestone 06 ideation/quota).
         verify_head_runtime_constraints(engine)
         verify_channel_head_runtime_constraints(engine)
         verify_job_queue_head_runtime_constraints(engine)
+        verify_ideation_head_runtime_constraints(engine)
         print(
-            "OK: Verified auth, channel, and VF-038 job queue runtime constraints, JSONB boundaries, "
-            "composite FKs, concurrent ux_job_attempts_one_running_per_job, and SET NULL compatibility."
+            "OK: Verified auth, channel, VF-038 job queue, and VF-048 trend/ideation/quota runtime constraints, "
+            "YouTube policy locks, composite FKs, and atomic job-lineage detachment."
         )
 
-        # 9. Verify VF-038 downgrade safeguard, then clean step-down 9f4a2c8e6b1d -> 7e3c9b4d1a2f.
-        verify_job_queue_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
+        # 10. Verify VF-048 downgrade safeguard, then clean step-down c3d8e1f4a7b2 -> 9f4a2c8e6b1d.
+        verify_ideation_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
         with engine.connect() as conn:
             verify_target_identity(
                 conn,
                 require_empty_schema=False,
                 allowed_tables=EXPECTED_HEAD_UPGRADED_TABLES,
             )
+        run_alembic(["downgrade", EXPECTED_JOB_QUEUE_REVISION], alembic_env, password_to_redact=password)
+        with engine.connect() as conn:
+            verify_job_queue_schema(conn)
+        print(f"OK: Downgraded {EXPECTED_HEAD_REVISION} -> {EXPECTED_JOB_QUEUE_REVISION} preserving 14 tables.")
+
+        # 11. Verify VF-038 downgrade safeguard, then clean step-down 9f4a2c8e6b1d -> 7e3c9b4d1a2f.
+        verify_job_queue_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
+        with engine.connect() as conn:
+            verify_target_identity(
+                conn,
+                require_empty_schema=False,
+                allowed_tables=EXPECTED_JOB_QUEUE_UPGRADED_TABLES,
+            )
         run_alembic(["downgrade", EXPECTED_CHANNEL_REVISION], alembic_env, password_to_redact=password)
         with engine.connect() as conn:
             verify_channel_schema(conn)
-        print(f"OK: Downgraded {EXPECTED_HEAD_REVISION} -> {EXPECTED_CHANNEL_REVISION} preserving 11 tables.")
+        print(f"OK: Downgraded {EXPECTED_JOB_QUEUE_REVISION} -> {EXPECTED_CHANNEL_REVISION} preserving 11 tables.")
 
-        # 10. Verify Milestone 04 downgrade safeguard and clean step-down to 41b22b63caf2 -> c6706b1eb6ae -> base.
+        # 12. Verify Milestone 04 downgrade safeguard and clean step-down to 41b22b63caf2 -> c6706b1eb6ae -> base.
         verify_channel_downgrade_safeguard(engine, alembic_env, password_to_redact=password)
         with engine.connect() as conn:
             verify_target_identity(
@@ -4092,7 +5854,7 @@ def main() -> int:
             verify_downgraded_schema(conn)
         print("OK: Revalidated target, downgraded to base, and verified clean removal.")
 
-        # 11. Upgrade empty base -> head directly and repeat complete 14-table verification.
+        # 13. Upgrade empty base -> head directly and repeat complete 19-table verification.
         run_alembic(["upgrade", "head"], alembic_env, password_to_redact=password)
         reupgrade_current = run_alembic(
             ["current"], alembic_env, password_to_redact=password
@@ -4104,9 +5866,9 @@ def main() -> int:
             )
         with engine.connect() as conn:
             verify_head_schema(conn)
-        print(f"OK: Re-upgraded empty base -> {EXPECTED_HEAD_REVISION} and re-verified full 14-table schema.")
+        print(f"OK: Re-upgraded empty base -> {EXPECTED_HEAD_REVISION} and re-verified full 19-table schema.")
 
-        # 12. Run alembic check for ORM metadata drift across all 14 tables.
+        # 14. Run alembic check for ORM metadata drift across all 19 tables.
         run_alembic(["check"], alembic_env, password_to_redact=password)
         print("OK: 'alembic check' confirmed zero schema drift against ORM metadata.")
     finally:

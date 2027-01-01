@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 import hmac
 import uuid
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
@@ -99,6 +99,7 @@ from app.jobs.repository import (
 from app.models.audit_log import AuditLog
 from app.models.channel import Channel, ChannelStatus
 from app.models.channel_settings import ChannelSettings
+from app.models.content_idea import ContentIdea
 from app.models.job import (
     JOB_RESULT_PAYLOAD_APP_MAX_BYTES,
     JOB_RESULT_PAYLOAD_DB_TEXT_MAX_BYTES,
@@ -1487,8 +1488,13 @@ class JobLifecycleService:
           (preserving active and recent retry chains automatically).
         - Locks leaf rows with ``FOR UPDATE SKIP LOCKED`` so concurrent manual retries
           never race destructively with deletion.
-        - Deletes ``job_attempts`` BEFORE leaf ``jobs`` rows (respecting ``ON DELETE RESTRICT``).
-        - NEVER deletes ``audit_logs``.
+        - Atomically detaches ``content_ideas.source_job_id = NULL`` (preserving all
+          editorial ideas and respecting composite ``fk_content_ideas_channel_source_job
+          ON DELETE RESTRICT``) BEFORE deleting ``job_attempts`` and leaf ``jobs`` rows
+          inside the caller's single transaction.
+        - Leaves ``api_usage`` historical quota rows intact (nullable ``job_id`` and
+          ``job_attempt_id`` automatically become ``NULL`` via ``ON DELETE SET NULL``).
+        - NEVER deletes ``content_ideas``, ``api_usage``, or ``audit_logs``.
         """
         if not (1 <= retention_days <= 3650):
             raise JobValidationError("retention_days must be between 1 and 3650.")
@@ -1511,7 +1517,7 @@ class JobLifecycleService:
             )
 
             leaf_stmt = (
-                select(Job.id)
+                select(Job.id, Job.channel_id)
                 .where(
                     Job.status.in_(tuple(TERMINAL_JOB_STATUSES)),
                     Job.completed_at.is_not(None),
@@ -1524,13 +1530,14 @@ class JobLifecycleService:
             if is_pg:
                 leaf_stmt = leaf_stmt.with_for_update(skip_locked=True)
 
-            leaf_ids = list(db.execute(leaf_stmt).scalars().all())
-            if not leaf_ids:
+            leaf_rows = list(db.execute(leaf_stmt).all())
+            if not leaf_rows:
                 return PurgeTerminalJobsResult(
                     deleted_attempts_count=0,
                     deleted_jobs_count=0,
                 )
 
+            leaf_ids = [row[0] for row in leaf_rows]
             # Re-verify no child retry appeared on any locked leaf before deletion.
             referenced_parent_ids = set(
                 db.execute(
@@ -1541,13 +1548,32 @@ class JobLifecycleService:
                 .scalars()
                 .all()
             )
-            deletable_ids = [jid for jid in leaf_ids if jid not in referenced_parent_ids]
-            if not deletable_ids:
+            deletable_rows = [
+                (jid, cid) for jid, cid in leaf_rows if jid not in referenced_parent_ids
+            ]
+            if not deletable_rows:
                 return PurgeTerminalJobsResult(
                     deleted_attempts_count=0,
                     deleted_jobs_count=0,
                 )
 
+            deletable_ids = [jid for jid, _ in deletable_rows]
+            deletable_channel_ids = list({cid for _, cid in deletable_rows})
+
+            # Detach content_ideas job lineage inside the same transaction so
+            # composite fk_content_ideas_channel_source_job (ON DELETE RESTRICT)
+            # succeeds while preserving all editorial content ideas. Scoping by
+            # both channel_id and source_job_id lets PostgreSQL use
+            # ix_content_ideas_channel_source_job directly.
+            detached_ideas = db.execute(
+                update(ContentIdea)
+                .where(
+                    ContentIdea.channel_id.in_(deletable_channel_ids),
+                    ContentIdea.source_job_id.in_(deletable_ids),
+                    ContentIdea.source_job_id.is_not(None),
+                )
+                .values(source_job_id=None, updated_at=db_now)
+            )
             # Delete child job_attempts first to satisfy ON DELETE RESTRICT cleanly.
             attempts_del = db.execute(
                 delete(JobAttempt).where(JobAttempt.job_id.in_(deletable_ids))
@@ -1558,6 +1584,7 @@ class JobLifecycleService:
             return PurgeTerminalJobsResult(
                 deleted_attempts_count=int(attempts_del.rowcount or 0),
                 deleted_jobs_count=int(jobs_del.rowcount or 0),
+                detached_ideas_count=int(detached_ideas.rowcount or 0),
             )
         except JobQueueError:
             raise

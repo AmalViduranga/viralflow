@@ -6,6 +6,7 @@ before Alembic autogeneration or metadata inspection runs.
 
 from app.db.base import Base
 from app.models import (
+    ApiUsage,
     AuditLog,
     AuthChallenge,
     AuthRateLimit,
@@ -15,14 +16,19 @@ from app.models import (
     Channel,
     ChannelScheduleSlot,
     ChannelSettings,
+    ContentIdea,
     Job,
     JobAttempt,
     SocialAccount,
+    Trend,
+    TrendObservation,
+    TrendSource,
     User,
     WorkerHeartbeat,
 )
 
 __all__ = [
+    "ApiUsage",
     "AuditLog",
     "AuthChallenge",
     "AuthRateLimit",
@@ -33,9 +39,13 @@ __all__ = [
     "Channel",
     "ChannelScheduleSlot",
     "ChannelSettings",
+    "ContentIdea",
     "Job",
     "JobAttempt",
     "SocialAccount",
+    "Trend",
+    "TrendObservation",
+    "TrendSource",
     "User",
     "WorkerHeartbeat",
 ]

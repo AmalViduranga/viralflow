@@ -117,7 +117,7 @@ def test_job_queue_models_registered_on_shared_metadata_and_fk_order() -> None:
         assert model_cls.metadata is Base.metadata
         assert hasattr(db_models, model_cls.__name__)
 
-    assert len(Base.metadata.tables) == 14
+    assert len(Base.metadata.tables) == 19
     for table_name in EXPECTED_JOB_QUEUE_TABLES:
         assert table_name in Base.metadata.tables
 
