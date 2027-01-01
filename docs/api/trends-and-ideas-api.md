@@ -179,7 +179,7 @@ Inspects a single trend (enforcing owner isolation on `private_channel` manual t
 
 ### 3.5 `POST /api/v1/trends/sources` & `PATCH /api/v1/trends/sources/{source_id}`
 - `POST /api/v1/trends/sources`: Registers an opt-in suggested feed or custom approved HTTPS RSS/Atom feed. Requires explicit `terms_verified: true` acknowledgment to set `approval_status = 'approved'` and `is_enabled = true`. Validates HTTPS scheme and rejects private/loopback/metadata hosts immediately (`400 ssrf_blocked`). Returns `201 Created`.
-- `PATCH /api/v1/trends/sources/{source_id}`: Updates `is_enabled`, `fetch_interval_seconds`, `retention_max_days`, or permitted policy flags with mandatory `expected_version` (`409 version_conflict` on mismatch). Attempts to enable `derived_scoring_permitted` or `ai_processing_permitted` or `retention_max_days > 30` on `youtube_most_popular` fail closed with `400 source_policy_prohibited`.
+- `PATCH /api/v1/trends/sources/{source_id}`: Updates `is_enabled`, `fetch_interval_seconds`, `retention_max_days`, or permitted policy flags with mandatory `expected_version` (`409 version_conflict` on mismatch). Attempts to enable `derived_scoring_permitted` or `ai_processing_permitted` or `retention_max_days > 30` on `youtube_most_popular` fail closed with `400 source_policy_prohibited`. Revoking `approval_status` or disabling `ai_processing_permitted` / `derived_scoring_permitted` **immediately blocks** further AI processing or derived scoring of all historical `trends` rows belonging to that source (because all reads and worker queries join live `trend_sources` policy flags).
 - **Audit Events:** `trend_source.created`, `trend_source.updated` (sanitized; zero credentials).
 
 ---
@@ -215,7 +215,7 @@ Enqueues an idempotent `discover_trends` background job targeting enabled, appro
 ---
 
 ### 3.7 `POST /api/v1/trends/manual`
-Creates a channel-scoped private manual topic (`visibility_scope = 'private_channel'`). Optional `evidence_urls` undergo strict syntactic `https://` validation only and **never** trigger automatic outbound server HTTP fetches.
+Creates a channel-scoped private manual topic (`visibility_scope = 'private_channel'`, DB-constrained by composite `trends(owner_id, channel_id) -> channels(owner_id, id)`). Optional `evidence_urls` (`0..5` entries, each `<= 2,048` chars, `https://` only with private/loopback/metadata hosts rejected) are persisted in **`trends.manual_evidence_refs`** (`<= 12 KiB` compact JSON / `18 KiB` DB text CHECK) with `verification_status: "unverified_manual_link"`, **never** trigger automatic outbound server HTTP fetches, and are **never** automatically promoted to `verified`. When referenced during ideation, they propagate into `content_ideas.evidence_refs` as immutable `unverified_manual_link` snapshots requiring administrator review for `factual` claims.
 
 - **Request Body:**
   ```json
@@ -231,8 +231,29 @@ Creates a channel-scoped private manual topic (`visibility_scope = 'private_chan
     "expires_in_days": 14
   }
   ```
-- **Response (`201 Created`):** Returns created `TrendSummary` (`visibility_scope: "private_channel"`, `evidence_urls` tagged `verification_status: "unverified_manual_link"`).
-- **Errors:** `400` (`invalid_url_scheme`), `401`, `403`, `404` (`channel_not_found`), `409` (`duplicate_manual_topic`, `channel_archived`), `422`, `503`.
+- **Response (`201 Created`):**
+  ```json
+  {
+    "id": "d4e5f6a7-0001-4000-8000-000000000004",
+    "source_type": "manual_topic",
+    "visibility_scope": "private_channel",
+    "channel_id": "2a9d4e7f-1111-4222-8333-abcdef123456",
+    "title": "Why bioluminescent algae glow when disturbed",
+    "language": "en",
+    "country_code": "US",
+    "manual_evidence_refs": [
+      {
+        "url": "https://oceanservice.noaa.gov/facts/biolum.html",
+        "label": null,
+        "verification_status": "unverified_manual_link",
+        "submitted_at": "2027-01-01T06:16:00Z"
+      }
+    ],
+    "expires_at": "2027-01-15T06:16:00Z",
+    "version": 1
+  }
+  ```
+- **Errors:** `400` (`invalid_url_scheme`, `ssrf_blocked`), `401`, `403`, `404` (`channel_not_found`), `409` (`duplicate_manual_topic`, `channel_archived`), `422`, `503`.
 - **Audit Event:** `trends.manual_submitted`.
 
 ---
@@ -362,7 +383,7 @@ All four endpoints require MFA session + CSRF + Origin + `expected_version` (`in
 ## 5. Provider Quotas & Availability Endpoints
 
 ### 5.1 `GET /api/v1/quotas/summary`
-Returns locally tracked free-tier usage against configured ceilings across providers, models, and metrics. Explicitly labels all remaining counts as **local estimates** (`tracking_basis: "local_estimate"`).
+Returns locally tracked free-tier usage against configured ceilings across provider-global (`model_id: ""`), model-specific, and per-channel scopes. Rolling windows (`rpm`, `tpm`, `itpm`, `otpm`) aggregate active pre-dispatch `reserved` rows by `created_at` plus dispatched rows (`dispatching`, `confirmed`, `unknown`) by `dispatched_at`, excluding `released` and `expired` rows. Explicitly labels all remaining counts as **local estimates** (`tracking_basis: "local_estimate"`).
 
 - **Query Parameters:** `provider` (optional slug), `channel_id` (optional `UUID`, owner-scoped).
 - **Response (`200 OK`):**

@@ -174,19 +174,37 @@ erDiagram
     channels ||--o{ api_usage : "channel_id (nullable)"
 ```
 
-### Critical Foreign Key & Retention Corrections (PostgreSQL 17 + SQLAlchemy/Alembic)
+### Critical Foreign Key, Ownership & Retention Contracts (PostgreSQL 17 + SQLAlchemy/Alembic)
 
 1. **Why Blanket Composite `ON DELETE SET NULL` Is Invalid:**
-   A composite foreign key `FOREIGN KEY (channel_id, source_job_id) REFERENCES jobs(channel_id, id) ON DELETE SET NULL` tells PostgreSQL to nullify **both** `channel_id` and `source_job_id` when the referenced `jobs` row is deleted. Because `content_ideas.channel_id` is `NOT NULL`, every job retention deletion would fail with a `NOT NULL` constraint violation.
+   A composite foreign key `FOREIGN KEY (channel_id, source_job_id) REFERENCES jobs(channel_id, id) ON DELETE SET NULL` instructs PostgreSQL to nullify **both** `channel_id` and `source_job_id` when the referenced `jobs` row is deleted. Because `content_ideas.channel_id` is `NOT NULL`, every job retention deletion would fail with a `NOT NULL` constraint violation.
 2. **PostgreSQL 17 Column-Specific `ON DELETE SET NULL (source_job_id)` vs. SQLAlchemy/Alembic Compatibility:**
-   PostgreSQL 15+ (including PostgreSQL 17) supports column-specific `ON DELETE SET NULL (source_job_id)` (preserving `channel_id` while nullifying only `source_job_id`). However, SQLAlchemy 2.x's `ForeignKeyConstraint(..., ondelete="SET NULL")` does not natively emit column-list syntax in standard metadata DDL, and raw `op.execute()` overrides can create drift warnings under `alembic check` (`verify_ci_migrations.py`).
-3. **Recommended Pattern for `VF-048` (Zero Alembic Drift, Identical to `VF-038`/`VF-040`):**
-   - For `content_ideas(channel_id, source_job_id) -> jobs(channel_id, id)`: declare composite `ForeignKeyConstraint(..., ondelete="RESTRICT")` in SQLAlchemy ORM metadata so cross-channel job references are impossible at the DB layer and `alembic check` stays 100% clean. Update Milestone 05's opt-in `delete_expired_terminal_jobs` helper (`backend/app/jobs/lifecycle.py`) to atomically detach `UPDATE content_ideas SET source_job_id = NULL WHERE source_job_id = ANY(:job_ids)` inside the same retention transaction before deleting eligible leaf `jobs` rows.
-   - Apply the exact same `ON DELETE RESTRICT` + explicit pre-cleanup detach rule to `content_ideas(channel_id, retried_from_idea_id) -> content_ideas(channel_id, id)` (with `CHECK (retried_from_idea_id IS NULL OR retried_from_idea_id <> id)`).
-   - For `api_usage.job_id` and `api_usage.job_attempt_id`: declare both nullable with single-column `ON DELETE SET NULL` (`job_id -> jobs.id ON DELETE SET NULL`, `job_attempt_id -> job_attempts.id ON DELETE SET NULL`) so 30-day job cleanup **never blocks** quota retention and quota history **never blocks** job cleanup.
+   PostgreSQL 15+ (including PostgreSQL 17) supports column-specific `ON DELETE SET NULL (source_job_id)`. However, SQLAlchemy 2.x `ForeignKeyConstraint(..., ondelete="SET NULL")` does not natively emit column-list syntax in standard ORM metadata DDL, and raw `op.execute()` overrides can introduce autogenerate drift under `alembic check` (`verify_ci_migrations.py`).
+3. **Retained Pattern for `VF-048` (Zero Alembic Drift, Compatible with Existing `purge_expired_terminal_jobs`):**
+   - `content_ideas(channel_id, source_job_id) -> jobs(channel_id, id)`: declare composite `ForeignKeyConstraint(..., ondelete="RESTRICT")` so cross-channel job references are impossible at the DB layer and `alembic check` stays 100% clean.
+   - `content_ideas(channel_id, retried_from_idea_id) -> content_ideas(channel_id, id)`: declare composite `ForeignKeyConstraint(..., ondelete="RESTRICT")` with `CHECK (retried_from_idea_id IS NULL OR retried_from_idea_id <> id)`.
+   - `api_usage.job_id` (`jobs.id ON DELETE SET NULL`) and `api_usage.job_attempt_id` (`job_attempts.id ON DELETE SET NULL`): nullable single-column FKs so 30-day job cleanup **never blocks** quota retention and quota history survives job cleanup intact.
+   - **Concurrency-Safe Transactional Detachment & Rollback Order (Extending `JobQueueService.purge_expired_terminal_jobs` in `backend/app/jobs/service.py`):**
+     1. Lock eligible terminal leaf `jobs` (`status IN ('completed','failed','cancelled')`, `completed_at < cutoff`, `~has_child_retry`) with `FOR UPDATE SKIP LOCKED` (already implemented in Milestone 05).
+     2. Re-verify no concurrent `retried_from_job_id` child appeared on any locked leaf.
+     3. Atomically detach optional idea lineage inside the **same** transaction: `UPDATE content_ideas SET source_job_id = NULL, updated_at = clock_timestamp() WHERE source_job_id = ANY(:deletable_ids)` (safe against active workers because locked rows are terminal jobs `>= retention_days` old with no active lease).
+     4. Delete child `job_attempts` (`DELETE FROM job_attempts WHERE job_id = ANY(:deletable_ids)`) — PostgreSQL automatically sets `api_usage.job_attempt_id = NULL`, preserving all quota rows.
+     5. Delete leaf `jobs` (`DELETE FROM jobs WHERE id = ANY(:deletable_ids)`) — PostgreSQL automatically sets `api_usage.job_id = NULL`, preserving all quota rows.
+     6. Commit atomically; any failure rolls back **all** steps (including `source_job_id` detachment), leaving zero partial detaches or orphaned history.
+   - **Expired Trend Purge Order (Preserving Historical Idea Evidence):**
+     1. Select expired `trends` (`expires_at <= clock_timestamp()`) locked with `FOR UPDATE SKIP LOCKED`.
+     2. Delete dependent `trend_observations` first (`DELETE FROM trend_observations WHERE trend_id = ANY(:expired_ids)` — satisfies `ON DELETE RESTRICT`).
+     3. Delete expired `trends` (`DELETE FROM trends WHERE id = ANY(:expired_ids)` — PostgreSQL automatically sets `content_ideas.primary_trend_id = NULL` via `ON DELETE SET NULL` while preserving immutable `content_ideas.evidence_refs` JSONB snapshots intact).
+   - **Required PostgreSQL 17 Retention Integration Tests (`VF-056`):** Verify (a) job cleanup detaches `content_ideas.source_job_id` while preserving `content_ideas` and `api_usage` rows, (b) forced failure during `DELETE FROM jobs` rolls back `content_ideas.source_job_id` detachment atomically, (c) expired YouTube and general `trends` purge cleanly in `trend_observations -> trends` order without destroying `content_ideas.evidence_refs`, and (d) concurrent manual retry or generation cannot race destructively with retention sweeps.
+4. **Additive Existing-Table Constraint on `channels` (`uq_channels_owner_id_id`):**
+   - Existing `channels` (`backend/app/models/channel.py`) defines `PK (id)` and `ix_channels_owner_id_status`, but does **not** yet expose `UNIQUE (owner_id, id)`.
+   - `VF-048` adds `UniqueConstraint("owner_id", "id", name="uq_channels_owner_id_id")` to `channels` so `trends` can enforce composite `FOREIGN KEY (owner_id, channel_id) REFERENCES channels(owner_id, id) ON DELETE RESTRICT`.
+   - **Migration & Downgrade Safety:** Adding `UNIQUE (owner_id, id)` on existing `channels` is strictly additive and non-destructive — because `id` is already the primary key, `(owner_id, id)` is guaranteed unique for every existing row (zero data rewrite, minimal metadata lock on small table). Downgrade cleanly drops `trends` first and then drops `uq_channels_owner_id_id` on `channels`, preserving 100% of existing Milestone 01–05 rows.
 
 ### Justification for Bounded JSONB Evidence vs. a 6th Join Table
-`content_ideas.evidence_refs` and `content_ideas.factual_claims` are stored as bounded, Pydantic-validated JSONB arrays (`<= 16 KiB` app / `<= 24 KiB` DB text CHECK) containing structured objects (`trend_id`, `source_id`, `canonical_url`, `publisher_name`, `verification_status`, `claim_support_note`). Because `trends` rows expire and are purged over time (especially short-lived feeds), immutable snapshot metadata inside `content_ideas.evidence_refs` preserves auditability without blocking `trends` purge or adding a 6th table and extra join overhead on a 2 GiB host. `content_ideas.primary_trend_id` remains a normalized nullable FK (`trends.id ON DELETE SET NULL`) for indexed reverse lookup while the trend is live.
+`content_ideas.evidence_refs`, `content_ideas.factual_claims`, and `trends.manual_evidence_refs` are stored as bounded, Pydantic-validated JSONB arrays rather than introducing a 6th join table:
+- `content_ideas.evidence_refs` (`<= 16 KiB` app / `<= 24 KiB` DB text CHECK) preserves immutable source/trend citation snapshots after expired `trends` rows are purged, avoiding retention deadlocks and extra join overhead on a `2 GiB` host while keeping `content_ideas.primary_trend_id` as an indexed nullable FK (`ON DELETE SET NULL`).
+- `trends.manual_evidence_refs` (`<= 12 KiB` app / `<= 18 KiB` DB text CHECK) keeps manual operator URLs strictly attached to the private manual `trends` row without creating a sparse 6th table.
 
 ---
 
@@ -221,10 +239,18 @@ Registry of configured trend providers and approved RSS/Atom feeds with independ
 | `version` | `integer` | No | `1` | `CHECK (version >= 1)` optimistic concurrency |
 | `created_at` / `updated_at` | `timestamptz` | No | `now()` | UTC timestamps |
 
-- **Hard Provider Restrictions (DB CHECKs — Cannot Be Overridden by Admin Config):**
+- **Composite Identity & Hard Provider Restrictions (DB Constraints — Cannot Be Overridden by Admin Config):**
+  - `uq_trend_sources_source_type_source_key`: `UNIQUE (source_type, source_key)` (preserves logical source uniqueness).
+  - `uq_trend_sources_id_source_type`: **`UNIQUE (id, source_type)`** (composite parent key enforcing exact `source_type` consistency on `trends`!).
   - `ck_trend_sources_youtube_policy`: `source_type <> 'youtube_most_popular' OR (derived_scoring_permitted = false AND ai_processing_permitted = false AND retention_max_days <= 30)`
   - `ck_trend_sources_enabled_requires_approved`: `is_enabled = false OR (approval_status = 'approved' AND collection_permitted = true AND storage_permitted = true)`
-- **Indexes:** `U(source_type, source_key)`, `I(is_enabled, source_type, last_fetched_at)`.
+- **Immediate Policy Revocation Semantics (Effective Permission Rule):**
+  - Historical `trends` rows store the snapshot eligibility flags copied at ingestion (`trends.ai_processing_permitted`, `trends.derived_scoring_permitted`).
+  - However, **all** ranking queries, observation writes, and AI ideation queries MUST `INNER JOIN trend_sources ts ON ts.id = t.source_id AND ts.source_type = t.source_type` and evaluate effective permission as the logical **AND** of row and live source policy:
+    - Effective derived scoring: `t.derived_scoring_permitted = true AND ts.derived_scoring_permitted = true AND ts.approval_status = 'approved'`
+    - Effective AI processing: `t.ai_processing_permitted = true AND ts.ai_processing_permitted = true AND ts.approval_status = 'approved' AND ts.is_enabled = true`
+  - Consequently, setting `approval_status = 'revoked'`, `is_enabled = false`, `ai_processing_permitted = false`, or `derived_scoring_permitted = false` on a `trend_sources` row **immediately blocks** further AI processing and derived scoring of all historical `trends` rows from that source — with zero backfill delay!
+- **Indexes:** `uq_trend_sources_source_type_source_key`, `uq_trend_sources_id_source_type`, `I(is_enabled, source_type, last_fetched_at)`.
 
 ---
 
@@ -235,11 +261,11 @@ Normalized trend entries, strictly separating `public_shared` external trends fr
 | Column | PostgreSQL Type | Nullable | Default | Constraints / Notes |
 | --- | --- | :---: | --- | --- |
 | `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
-| `source_id` | `uuid` | No | — | `FK → trend_sources(id) ON DELETE RESTRICT` |
-| `source_type` | `text` | No | — | Denormalized from `trend_sources` for indexed filtering and cross-table integrity (immutable after insert) |
+| `source_id` | `uuid` | No | — | Part of composite `FK (source_id, source_type) → trend_sources(id, source_type) ON DELETE RESTRICT` |
+| `source_type` | `text` | No | — | DB-enforced match against `trend_sources.source_type` via `fk_trends_source_id_source_type` (cannot drift or be spoofed!) |
 | `visibility_scope` | `text` | No | `'public_shared'` | `CHECK (visibility_scope IN ('public_shared','private_channel'))` |
-| `owner_id` | `uuid` | Yes | `NULL` | `FK → users(id) ON DELETE RESTRICT`; required iff `visibility_scope = 'private_channel'` |
-| `channel_id` | `uuid` | Yes | `NULL` | `FK → channels(id) ON DELETE RESTRICT`; required iff `visibility_scope = 'private_channel'` |
+| `owner_id` | `uuid` | Yes | `NULL` | Part of composite `FK (owner_id, channel_id) → channels(owner_id, id) ON DELETE RESTRICT`; required iff `visibility_scope = 'private_channel'` |
+| `channel_id` | `uuid` | Yes | `NULL` | Part of composite `FK (owner_id, channel_id) → channels(owner_id, id) ON DELETE RESTRICT`; required iff `visibility_scope = 'private_channel'` |
 | `external_id` | `text` | Yes | `NULL` | Provider native ID (e.g., YouTube video ID, RSS GUID, Wikimedia page title); nullable for manual/GUID-less feeds |
 | `canonical_url` | `text` | Yes | `NULL` | Validated `https://` canonical source URL |
 | `publisher_name` | `text` | Yes | `NULL` | Attribution publisher/channel label (`<= 160` chars) |
@@ -248,9 +274,10 @@ Normalized trend entries, strictly separating `public_shared` external trends fr
 | `topic_fingerprint` | `text` | No | — | SHA-256 hex of canonical normalized topic string |
 | `country_code` | `text` | Yes | `NULL` | ISO 3166-1 alpha-2 or `NULL` (global) |
 | `language` | `text` | Yes | `NULL` | ISO 639-1 (`en`, etc.) |
-| `derived_scoring_permitted` | `boolean` | No | `false` | Copied from `trend_sources`; hard-locked `false` for `youtube_most_popular` |
-| `ai_processing_permitted` | `boolean` | No | `false` | Copied from `trend_sources`; hard-locked `false` for `youtube_most_popular` |
-| `policy_metadata` | `jsonb` | No | `'{}'::jsonb` | License, attribution notice, permitted fields (`<= 8 KiB`) |
+| `derived_scoring_permitted` | `boolean` | No | `false` | Ingestion-time snapshot from `trend_sources`; hard-locked `false` for `youtube_most_popular` |
+| `ai_processing_permitted` | `boolean` | No | `false` | Ingestion-time snapshot from `trend_sources`; hard-locked `false` for `youtube_most_popular` |
+| `policy_metadata` | `jsonb` | No | `'{}'::jsonb` | License, attribution notice, permitted fields (`<= 8 KiB` app / `12 KiB` DB text CHECK) |
+| `manual_evidence_refs` | `jsonb` | No | `'[]'::jsonb` | **Manual topic evidence URLs contract** (see dedicated section below; `<= 12 KiB` app / `18 KiB` DB text CHECK; forced `'[]'::jsonb` for non-manual rows) |
 | `status` | `text` | No | `'active'` | `CHECK (status IN ('active','expired','suppressed','deleted'))` |
 | `first_seen_at` | `timestamptz` | No | `now()` | First ingestion UTC |
 | `last_seen_at` | `timestamptz` | No | `now()` | Most recent confirmation UTC |
@@ -259,17 +286,31 @@ Normalized trend entries, strictly separating `public_shared` external trends fr
 | `version` | `integer` | No | `1` | `CHECK (version >= 1)` |
 | `created_at` / `updated_at` | `timestamptz` | No | `now()` | UTC timestamps |
 
-- **Visibility Isolation & Manual Privacy CHECKs:**
+- **Composite Source-Type & Ownership Integrity Constraints (DB-Enforced):**
+  - `fk_trends_source_id_source_type`: `FOREIGN KEY (source_id, source_type) REFERENCES trend_sources(id, source_type) ON DELETE RESTRICT` — makes mismatched `(source_id, source_type)` impossible at the database engine layer.
+  - `fk_trends_owner_channel`: `FOREIGN KEY (owner_id, channel_id) REFERENCES channels(owner_id, id) ON DELETE RESTRICT` — under PostgreSQL `MATCH SIMPLE`, `public_shared` rows (`owner_id IS NULL AND channel_id IS NULL`) pass cleanly while `private_channel` rows (`owner_id IS NOT NULL AND channel_id IS NOT NULL`) are **provably constrained** to reference a `channel_id` owned by that exact `owner_id`.
   - `ck_trends_visibility_ownership`: `(visibility_scope = 'public_shared' AND owner_id IS NULL AND channel_id IS NULL AND source_type <> 'manual_topic') OR (visibility_scope = 'private_channel' AND owner_id IS NOT NULL AND channel_id IS NOT NULL AND source_type = 'manual_topic')`
-  - Every API/worker query for trends MUST filter `visibility_scope = 'public_shared' OR (visibility_scope = 'private_channel' AND owner_id = :user_id AND channel_id = :channel_id)` so private manual topics can never leak across owners or channels.
+  - `ck_trends_manual_evidence_scope`: `jsonb_typeof(manual_evidence_refs) = 'array' AND octet_length(manual_evidence_refs::text) <= 18432 AND (source_type = 'manual_topic' OR manual_evidence_refs = '[]'::jsonb)`
+- **Manual Evidence URLs Storage Contract (`trends.manual_evidence_refs`):**
+  - **Persistence Location:** Stored directly on the private manual `trends` row in `trends.manual_evidence_refs` (`JSONB` array, avoiding a 6th table).
+  - **JSON Schema:** Array of `0..5` objects: `{"url": "https://...", "label": "optional <= 120 chars", "verification_status": "unverified_manual_link", "submitted_at": "<UTC ISO-8601>"}`.
+  - **Bounds & Validation:** Maximum **5** URLs per manual topic; maximum **2,048** characters per URL; compact UTF-8 app limit **12 KiB** (`12,288` B) / DB `octet_length(::text)` limit **18 KiB** (`18,432` B); strict `https://` scheme (no embedded credentials/user-info, no private/loopback/link-local/metadata hostnames or IPs).
+  - **Strict Non-Fetching & Non-Promotion:** Manual evidence URLs are **never** automatically fetched by FastAPI or the AI worker (zero outbound SSRF surface) and are **never** automatically promoted from `unverified_manual_link` to `verified`.
+  - **Ownership, Retention & Propagation into `content_ideas`:** Inherits the parent `trends` row's `private_channel` `(owner_id, channel_id)` isolation and `expires_at` (`1..90` days) TTL. When a manual topic feeds `generate_content_ideas`, its links are copied as immutable snapshot items into `content_ideas.evidence_refs` retaining `verification_status: "unverified_manual_link"` — so `factual` claims relying solely on unverified manual links still route to `review_required` until the administrator explicitly reviews and approves them.
 - **Handling Missing `external_id` & PostgreSQL `NULL` Uniqueness:**
-  - PostgreSQL treats `NULL <> NULL` in standard unique constraints. Therefore `trends` defines two partial unique indexes:
-    1. `ux_trends_source_external_id ON trends (source_id, external_id) WHERE external_id IS NOT NULL` (exact upstream dedup when provider supplies an ID).
-    2. `ux_trends_public_fingerprint_no_ext ON trends (source_id, topic_fingerprint) WHERE external_id IS NULL AND visibility_scope = 'public_shared'` (dedup for GUID-less RSS feeds).
-    3. `ux_trends_private_channel_fingerprint ON trends (channel_id, topic_fingerprint) WHERE visibility_scope = 'private_channel' AND status = 'active'` (prevents duplicate active manual topics per channel).
+  - Because PostgreSQL treats `NULL <> NULL` in standard unique constraints, `trends` defines three partial unique indexes:
+    1. `ux_trends_source_external_id ON trends (source_id, external_id) WHERE external_id IS NOT NULL`
+    2. `ux_trends_public_fingerprint_no_ext ON trends (source_id, topic_fingerprint) WHERE external_id IS NULL AND visibility_scope = 'public_shared'`
+    3. `ux_trends_private_channel_fingerprint ON trends (channel_id, topic_fingerprint) WHERE visibility_scope = 'private_channel' AND status = 'active'`
 - **YouTube Hard Compliance CHECK & Composite Key:**
   - `ck_trends_youtube_policy`: `source_type <> 'youtube_most_popular' OR (derived_scoring_permitted = false AND ai_processing_permitted = false AND expires_at <= provider_refreshed_at + interval '30 days')`
-  - Parent composite unique `uq_trends_id_derived_eligible (id, derived_scoring_permitted)` enables `trend_observations` to enforce non-YouTube eligibility across tables **purely via composite FK** (see Table 17 below)!
+  - Parent composite unique `uq_trends_id_derived_eligible (id, derived_scoring_permitted)` enables `trend_observations` to reject YouTube rows at the DB layer.
+- **Required Negative Database Test Cases (`VF-048` / `VF-056`):**
+  1. Insert `trends` with `source_type = 'google_trends_rss'` referencing a `trend_sources` row of `source_type = 'youtube_most_popular'` → rejected with SQLSTATE `23503` (`fk_trends_source_id_source_type`).
+  2. Insert `private_channel` `trends` with `(owner_id = user_A, channel_id = channel_owned_by_user_B)` → rejected with SQLSTATE `23503` (`fk_trends_owner_channel`).
+  3. Insert `trends` with `source_type = 'youtube_most_popular'` and `derived_scoring_permitted = true` or `ai_processing_permitted = true` or `expires_at = provider_refreshed_at + interval '31 days'` → rejected with SQLSTATE `23514` (`ck_trends_youtube_policy`).
+  4. Insert `trend_observations` referencing a `youtube_most_popular` trend → rejected with SQLSTATE `23503` (`fk_trend_observations_trend_derived_eligible`).
+  5. Insert non-manual `trends` row with non-empty `manual_evidence_refs` → rejected with SQLSTATE `23514` (`ck_trends_manual_evidence_scope`).
 
 ---
 
@@ -290,7 +331,7 @@ Bounded historical snapshots for velocity computation on permitted sources **onl
 | `created_at` | `timestamptz` | No | `now()` | UTC |
 
 - **Cross-Table YouTube Exclusion Without Cross-Table `CHECK` Subqueries:**
-  PostgreSQL forbids subqueries in `CHECK` constraints. Instead, `trend_observations` enforces `CHECK (derived_scoring_permitted = true)` paired with composite `FOREIGN KEY (trend_id, derived_scoring_permitted) REFERENCES trends(id, derived_scoring_permitted) ON DELETE RESTRICT`. Because every `youtube_most_popular` row in `trends` is constrained to `derived_scoring_permitted = false`, PostgreSQL **physically rejects** any attempt to insert a `trend_observations` row referencing a YouTube trend with SQLSTATE `23503`!
+  PostgreSQL forbids subqueries in `CHECK` constraints. Instead, `trend_observations` enforces `CHECK (derived_scoring_permitted = true)` paired with composite `FOREIGN KEY (trend_id, derived_scoring_permitted) REFERENCES trends(id, derived_scoring_permitted) ON DELETE RESTRICT` (`fk_trend_observations_trend_derived_eligible`). Because every `youtube_most_popular` row in `trends` is constrained to `derived_scoring_permitted = false`, PostgreSQL **physically rejects** any attempt to insert a `trend_observations` row referencing a YouTube trend with SQLSTATE `23503`.
 - **Retention & Ordered Purge:** Cap retention at 30 days (or parent `trends.expires_at`); purge deletes `trend_observations` first, then eligible expired `trends`.
 
 ---
@@ -304,7 +345,7 @@ Channel-scoped original short-form video concepts with evidence, originality, sa
 | `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `channel_id` | `uuid` | No | — | `FK → channels(id) ON DELETE RESTRICT` |
 | `primary_trend_id` | `uuid` | Yes | `NULL` | `FK → trends(id) ON DELETE SET NULL` |
-| `source_job_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, source_job_id) → jobs(channel_id, id) ON DELETE RESTRICT` (explicitly detached before opt-in job retention purge) |
+| `source_job_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, source_job_id) → jobs(channel_id, id) ON DELETE RESTRICT` (explicitly detached inside `purge_expired_terminal_jobs`) |
 | `retried_from_idea_id` | `uuid` | Yes | `NULL` | Composite `FK (channel_id, retried_from_idea_id) → content_ideas(channel_id, id) ON DELETE RESTRICT`; `CHECK (retried_from_idea_id IS NULL OR retried_from_idea_id <> id)` |
 | `niche_slug` | `text` | No | — | Matches channel predefined/custom niche slug (`2..48` chars) |
 | `title` | `text` | No | — | `5..160` chars |
@@ -333,10 +374,13 @@ Channel-scoped original short-form video concepts with evidence, originality, sa
 | `version` | `integer` | No | `1` | `CHECK (version >= 1)` optimistic concurrency |
 | `created_at` / `updated_at` | `timestamptz` | No | `now()` | UTC timestamps |
 
-- **Key Constraints & Future Milestone 07 Compatibility:**
-  - Parent composite unique `uq_content_ideas_channel_id_id (channel_id, id)` for Milestone 07 `scripts(channel_id, idea_id)`.
-  - Hard safety invariant: `ck_content_ideas_ready_requires_safety`: `editorial_status <> 'ready' OR safety_status = 'passed'`.
-  - Unique `U(channel_id, fingerprint)`; indexes `I(channel_id, editorial_status, created_at DESC)`, `I(primary_trend_id)`, `I(channel_id, source_job_id)`.
+- **DB-Enforced vs. Transactional Service-Level Invariants for `primary_trend_id` & `evidence_refs`:**
+  - **DB-Enforced Invariants:** `content_ideas.channel_id -> channels.id` (`ON DELETE RESTRICT`), `uq_content_ideas_channel_id_id (channel_id, id)` (for Milestone 07 `scripts`), composite `source_job_id` & `retried_from_idea_id` same-channel FKs, `U(channel_id, fingerprint)`, and `ck_content_ideas_ready_requires_safety` (`editorial_status <> 'ready' OR safety_status = 'passed'`).
+  - **Transactional Service-Level Validation (Mandatory Before Every `content_ideas` Insert/Update):** Because `primary_trend_id` can reference either a `public_shared` trend (`channel_id IS NULL`) or a `private_channel` manual topic (`channel_id = target_channel.id`), a single static composite FK cannot allow both simultaneously. Therefore, inside the same lease-fenced write transaction, the ideation service MUST re-query every referenced `trend_id` (`primary_trend_id` + all `trend_id` entries inside `evidence_refs`) joined to `trend_sources` and fail closed (`400` / permanent validation error) if **any** referenced trend is:
+    1. A `private_channel` topic whose `(owner_id, channel_id)` does not match `(target_channel.owner_id, target_channel.id)` (blocks foreign private topic leakage across owners or channels);
+    2. A `youtube_most_popular` record OR any record where `t.ai_processing_permitted = false` or `ts.ai_processing_permitted = false` or `ts.approval_status <> 'approved'`;
+    3. Expired (`t.expires_at <= clock_timestamp()`) or non-active (`t.status <> 'active'`).
+- **Indexes:** `uq_content_ideas_channel_id_id`, `U(channel_id, fingerprint)`, `I(channel_id, editorial_status, created_at DESC)`, `I(primary_trend_id)`, `I(channel_id, source_job_id)`.
 
 ---
 
@@ -348,8 +392,8 @@ Atomic PostgreSQL quota reservation, dispatch-marker, and consumption ledger.
 | --- | --- | :---: | --- | --- |
 | `id` | `uuid` | No | `gen_random_uuid()` | `PK` |
 | `provider` | `text` | No | — | Lowercase slug (`gemini`, `groq`, `youtube`, `wikimedia`) |
-| `model_id` | `text` | No | `''` | Exact model ID or `''` for model-less providers (avoids `NULL` uniqueness gaps!) |
-| `quota_scope` | `text` | No | — | Non-secret logical scope hash/slug (e.g., `gemini_default_project`, `groq_default_org`, `youtube_default_project`) — **never raw API keys** |
+| `model_id` | `text` | No | `''` | Exact model ID for model-specific limits, or `''` for provider-global / model-less limits (prevents PostgreSQL `NULL` uniqueness gaps!) |
+| `quota_scope` | `text` | No | — | Non-secret logical scope slug (`gemini_default_project`, `groq_default_org`, `youtube_default_project`) — **never raw API keys** |
 | `metric` | `text` | No | — | `CHECK (metric IN ('rpm','rpd','tpm','itpm','otpm','tpd','quota_units','search_calls_day','videos_insert_calls_day'))` |
 | `logical_operation_id` | `text` | No | — | Stable correlation ID for the logical operation (e.g., job + step) |
 | `physical_attempt_id` | `uuid` | No | — | Unique UUID per physical outbound HTTP request (retries get new `physical_attempt_id`!) |
@@ -358,22 +402,46 @@ Atomic PostgreSQL quota reservation, dispatch-marker, and consumption ledger.
 | `job_id` | `uuid` | Yes | `NULL` | `FK → jobs(id) ON DELETE SET NULL` (does not block job retention!) |
 | `job_attempt_id` | `uuid` | Yes | `NULL` | `FK → job_attempts(id) ON DELETE SET NULL` |
 | `window_kind` | `text` | No | — | `CHECK (window_kind IN ('rolling_seconds','calendar_day_tz'))` |
-| `bucket_start` | `timestamptz` | No | — | Window start UTC (for `calendar_day_tz`, exact midnight in provider timezone converted to UTC) |
+| `bucket_start` | `timestamptz` | No | — | Window start UTC (for `calendar_day_tz`, exact midnight in provider timezone converted to UTC; updated atomically if revalidated across rollover before dispatch) |
 | `bucket_end` | `timestamptz` | No | — | `CHECK (bucket_end > bucket_start)` |
 | `units_reserved` | `bigint` | No | — | `CHECK (units_reserved >= 0)` |
 | `units_confirmed` | `bigint` | Yes | `NULL` | `CHECK (units_confirmed IS NULL OR units_confirmed >= 0)` |
-| `dispatched_at` | `timestamptz` | Yes | `NULL` | Durable dispatch marker committed **before** external HTTP send |
+| `dispatched_at` | `timestamptz` | Yes | `NULL` | Durable dispatch marker committed **before** external HTTP send (strictly `NULL` while `reserved`, `released`, or `expired`) |
 | `state` | `text` | No | `'reserved'` | `CHECK (state IN ('reserved','dispatching','confirmed','released','unknown','expired'))` |
-| `expires_at` | `timestamptz` | No | — | Short reservation TTL (`created_at + 60s` for pre-dispatch) |
+| `expires_at` | `timestamptz` | No | — | Short pre-dispatch reservation TTL (`created_at + 60s`) |
 | `reconciled_at` | `timestamptz` | Yes | `NULL` | UTC reconciliation timestamp |
 | `provider_status_code` | `integer` | Yes | `NULL` | HTTP status (`200`, `429`, `402`, `503`, etc.) |
 | `failure_code` | `text` | Yes | `NULL` | Sanitized classification (`timeout`, `rate_limited`, `billing_required_blocked`, etc.) |
 | `created_at` / `updated_at` | `timestamptz` | No | `now()` | UTC timestamps |
 
-- **State & Dispatch Invariants (DB CHECKs):**
-  - `ck_api_usage_dispatch_marker`: `state NOT IN ('dispatching','confirmed','unknown') OR dispatched_at IS NOT NULL`
-  - `ck_api_usage_never_release_dispatched`: `state NOT IN ('released','expired') OR dispatched_at IS NULL`
-- **Indexes:** `U(provider, model_id, quota_scope, metric, request_key)`, `I(provider, model_id, quota_scope, metric, bucket_start, state)`, `I(provider, model_id, quota_scope, metric, created_at)` (for rolling-window scans), `I(channel_id, created_at)`, `I(job_id)`.
+- **Strengthened State & Dispatch CHECK Invariants:**
+  - `ck_api_usage_dispatched_requires_marker`: `state NOT IN ('dispatching','confirmed','unknown') OR dispatched_at IS NOT NULL`
+  - `ck_api_usage_non_dispatched_forbids_marker`: **`state NOT IN ('reserved','released','expired') OR dispatched_at IS NULL`** (explicitly forbids `dispatched_at` on `reserved` as well as `released` and `expired`!)
+  - `ck_api_usage_confirmed_requires_units`: `state <> 'confirmed' OR (units_confirmed IS NOT NULL AND reconciled_at IS NOT NULL)`
+- **Indexes:** `U(provider, model_id, quota_scope, metric, request_key)`, `I(provider, model_id, quota_scope, metric, bucket_start, state)`, `I(provider, model_id, quota_scope, metric, dispatched_at) WHERE dispatched_at IS NOT NULL` (fast rolling-window dispatched scan), `I(provider, model_id, quota_scope, metric, created_at) WHERE state = 'reserved'` (fast active pre-dispatch reservation scan), `I(channel_id, created_at)`, `I(job_id)`.
+
+---
+
+### Canonical Field Mapping (Authoritative `VF-048` Names vs. Issue `#55` Planning Shorthand)
+
+Issue `#55` (`VF-048`) was created during Phase 0 before detailed schema normalization. `VF-048` MUST implement the **authoritative VF-047A column and constraint names** below (preserving every approved functional requirement without modifying historical GitHub issue text):
+
+| Table | Issue `#55` Planning Shorthand | Authoritative `VF-048` Column / Constraint Name | Rationale |
+| --- | --- | --- | --- |
+| `trend_sources` | `base_url` | **`endpoint_url`** | Clarifies exact feed/API endpoint URL vs. arbitrary base host. |
+| `trend_sources` | `poll_interval_seconds` | **`fetch_interval_seconds`** | Matches `last_fetched_at` and avoids confusion with worker queue poll interval. |
+| `trend_sources` | `is_ai_eligible` | **`ai_processing_permitted`** | Aligns with the 5 independent policy capability flags (`collection_`, `storage_`, `derived_scoring_`, `ai_processing_`, `commercial_reuse_permitted`). |
+| `trend_sources` | `is_derived_scoring_eligible` | **`derived_scoring_permitted`** | Same 5-flag policy consistency; composite-referenced by `trends` and `trend_observations`. |
+| `trend_sources` | `attribution_policy` | **`attribution_requirements`** | Consistent with JSONB object storing structured license/link rules. |
+| `trend_sources` | `last_modified` | **`last_modified_header`** | Avoids ambiguity with `updated_at` timestamp. |
+| `trends` | `is_ai_eligible` / `is_derived_scoring_eligible` | **`ai_processing_permitted`** / **`derived_scoring_permitted`** | Identical naming across `trend_sources`, `trends`, and `trend_observations`. |
+| `trends` | `metadata_jsonb` | **`policy_metadata`** (+ explicit **`manual_evidence_refs`**) | Separates provider attribution/license metadata from manual evidence URLs with distinct size/scope CHECKs. |
+| `trend_observations` | `is_velocity_eligible` | **`derived_scoring_permitted`** (`CHECK = true` + composite FK) | Directly matches parent `uq_trends_id_derived_eligible (id, derived_scoring_permitted)`. |
+| `content_ideas` | `creative_concept` | **`concept_summary`** | Distinguishes concise structured outline (`<= 1200` chars) from full scripts (Milestone 07). |
+| `content_ideas` | `original_angle` | **`creative_angle`** | Consistent with REST API response field `creative_angle`. |
+| `content_ideas` | `target_regions` | **`target_audience`** (JSONB containing `target_regions`, `worldwide_targeting`, `audience_preferences`) | Avoids duplicating `channel_settings.target_regions` while capturing full immutable targeting snapshot. |
+| `content_ideas` | `normalized_tokens` | **`similarity_tokens`** | Clarifies purpose (token Jaccard near-duplicate matching). |
+| `api_usage` | `U(provider, quota_scope, metric, request_key)` | **`U(provider, model_id, quota_scope, metric, request_key)`** (`model_id NOT NULL DEFAULT ''`) | Prevents cross-model key/bucket collisions while allowing `model_id = ''` for provider-global caps. |
 
 ---
 
@@ -410,24 +478,26 @@ Atomic PostgreSQL quota reservation, dispatch-marker, and consumption ledger.
 ```mermaid
 flowchart TB
     subgraph TrustedParent["Trusted Worker Parent Process"]
-        Exec["JobExecutor & Heartbeat Thread"]
-        GW["Bounded Provider Gateway Thread (max_in_flight=1)"]
-        Secrets["Runtime Env Secrets (GEMINI_API_KEY, optional YOUTUBE/GROQ)"]
-        Quota["QuotaService (api_usage)"]
-        Fetcher["SafeHttpFetcher (HTTPS Allowlist, DNS IP Check, Redirect Guard)"]
+        Exec["JobExecutor and Heartbeat Thread"]
+        GW["Bounded Provider Gateway Thread - max in-flight 1"]
+        Secrets["Runtime Env Secrets - GEMINI_API_KEY, optional YOUTUBE and GROQ"]
+        Quota["QuotaService - api_usage ledger"]
+        Fetcher["SafeHttpFetcher - HTTPS Allowlist, DNS IP Check, Redirect Guard"]
     end
-    subgraph IsolatedChild["Isolated Handler Subprocess (cwd=attempt_dir)"]
+    subgraph IsolatedChild["Isolated Handler Subprocess - cwd attempt_dir"]
         Handler["Allowlisted Static Factory Handler"]
-        Parser["defusedxml / Normalization / Ranking / Schema Check"]
+        Parser["defusedxml, Normalization, Ranking, Schema Check"]
     end
     PG[("PostgreSQL 17")]
     Ext["Approved External HTTPS Endpoints"]
 
-    Exec -->|Short TX: Lease & Persist| PG
-    GW -->|Short TX: Reserve / Dispatch / Reconcile| Quota --> PG
+    Exec -->|"Short TX: Lease and Persist"| PG
+    GW -->|"Short TX: Reserve, Dispatch, Reconcile"| Quota
+    Quota --> PG
     GW --- Secrets
-    GW --> Fetcher --> Ext
-    Exec <-->|NDJSON IPC v2 (stdin/stdout, bounded frames)| Handler
+    GW --> Fetcher
+    Fetcher --> Ext
+    Exec <-->|"NDJSON IPC v2: stdin and stdout bounded frames"| Handler
     Handler --- Parser
 ```
 
@@ -489,18 +559,56 @@ flowchart TB
 
 ```mermaid
 stateDiagram-v2
-    [*] --> reserved : Atomic multi-metric reserve (pg_advisory_xact_lock)
-    reserved --> released : Pre-dispatch failure or cancel (dispatched_at IS NULL)
-    reserved --> expired : Pre-dispatch TTL elapsed (dispatched_at IS NULL)
-    reserved --> dispatching : Commit durable dispatched_at BEFORE HTTP send
-    dispatching --> confirmed : Provider response reconciled (actual units)
-    dispatching --> unknown : Timeout, socket drop, or worker crash (never released)
-    unknown --> confirmed : Late idempotent reconciliation (if receipt arrives)
+    state "Reserved" as reserved
+    state "Dispatching" as dispatching
+    state "Confirmed" as confirmed
+    state "Released" as released
+    state "Expired" as expired
+    state "Unknown" as unknown
+
+    [*] --> reserved : Atomic multi-metric reserve with advisory lock
+    reserved --> released : Pre-dispatch failure or cancel with no dispatch marker
+    reserved --> expired : Pre-dispatch TTL elapsed with no dispatch marker
+    reserved --> dispatching : Atomic revalidation and durable dispatched_at commit
+    dispatching --> confirmed : Provider response reconciled with actual units
+    dispatching --> unknown : Timeout or socket drop or worker crash
+    unknown --> confirmed : Late idempotent reconciliation when receipt arrives
 ```
 
-### Accounting Windows & Timezone Rules
-- **Rolling Rate Limits (`window_kind = 'rolling_seconds'`, e.g., `rpm`, `tpm`, `itpm`, `otpm`):** Do **not** use fixed clock-minute calendar buckets (which allow 2x boundary bursts at `:59` / `:00`). Compute active usage over the sliding window `created_at >= clock_timestamp() - interval '60 seconds'` while locking on `(provider, model_id, quota_scope, metric, 'rolling')`.
-- **Daily Provider Resets (`window_kind = 'calendar_day_tz'`, e.g., `rpd`, `tpd`, `quota_units`, `search_calls_day`):** Convert authoritative DB `clock_timestamp()` to the provider's reset timezone (`America/Los_Angeles` for Gemini & YouTube, handling PST/PDT 23-hour and 25-hour DST days accurately via Python `zoneinfo.ZoneInfo`) to compute exact UTC `[bucket_start, bucket_end)`.
+### Accounting Windows, Timestamps & Pre-Dispatch Revalidation
+- **Rolling Rate Limits (`window_kind = 'rolling_seconds'`, e.g., `rpm`, `tpm`, `itpm`, `otpm`):**
+  - Do **not** rely on `created_at` alone (a delayed reservation created 55 seconds ago and dispatched now would otherwise drop out of the rolling 60-second window right after dispatch, bypassing provider RPM/TPM caps!).
+  - Instead, active rolling consumption at `db_now = clock_timestamp()` is the exact sum of two disjoint sets:
+    1. **Active pre-dispatch reservations:** `state = 'reserved' AND expires_at > db_now AND created_at >= db_now - window_interval` (sum `units_reserved`).
+    2. **Dispatched consumption:** `state IN ('dispatching', 'confirmed', 'unknown') AND dispatched_at >= db_now - window_interval` (sum `COALESCE(units_confirmed, units_reserved)`).
+    3. **`released` and `expired` rows:** Excluded (`0` units).
+- **Calendar Daily Resets (`window_kind = 'calendar_day_tz'`, e.g., `rpd`, `tpd`, `quota_units`, `search_calls_day`):**
+  - Convert authoritative DB `clock_timestamp()` to the provider's reset timezone (`America/Los_Angeles` for Gemini & YouTube, handling PST/PDT 23-hour and 25-hour DST days accurately via `zoneinfo.ZoneInfo`) to compute exact UTC `[bucket_start, bucket_end)`.
+  - Count active pre-dispatch reservations (`state = 'reserved' AND expires_at > db_now AND bucket_start = current_bucket_start`) plus dispatched consumption (`state IN ('dispatching', 'confirmed', 'unknown') AND bucket_start = current_bucket_start`).
+- **Atomic Pre-Dispatch Revalidation (`mark_dispatching`):**
+  - Immediately before opening the outbound HTTP socket, the parent executes a short transaction locking all applicable buckets in deterministic order:
+    1. Verify row is still `state = 'reserved'` with `dispatched_at IS NULL`.
+    2. If `expires_at <= db_now`: transition `reserved → expired` and abort send (caller must re-reserve cleanly).
+    3. If a `calendar_day_tz` reservation crossed a daily reset boundary (`db_now >= bucket_end`), acquire the advisory lock on the **new** current day's bucket, re-check the new day's cap (`global`, `model`, and `channel` limits), and atomically update `(bucket_start, bucket_end)` to the actual dispatch day before committing `state = 'dispatching', dispatched_at = db_now`. If the new day's cap would be exceeded, transition `reserved → released` and abort send.
+    4. For `rolling_seconds` windows, re-check the rolling sum at `db_now` (using `dispatched_at` for dispatched rows + `created_at` for other active `reserved` rows) before committing `state = 'dispatching', dispatched_at = db_now` — guaranteeing a delayed reservation can never bypass a provider limit by waiting before dispatch!
+- **Three Simultaneous Limit Scopes (Evaluated Atomically Under Deterministic Lock Order):**
+  1. **Provider-global scope shared across models:** `model_id = ''`, `quota_scope = '<provider>_project_or_org'`.
+  2. **Model-specific scope:** `model_id = '<configured_model_id>'`, `quota_scope = '<provider>_project_or_org'`.
+  3. **Per-channel fairness scope:** Evaluated against the channel's configured daily/minute share within the same locked transaction (`channel_id = <uuid>`).
+
+### Worked Quota Accounting Examples (Delayed Dispatch, Midnight Rollover & Concurrent Workers)
+
+1. **Delayed Outbound Dispatch Across Rolling 60s Window (`RPM = 2`):**
+   - `T = 00:00`: Worker A reserves slot 1 (`created_at = 00:00`, `expires_at = 01:00`, `dispatched_at = NULL`).
+   - `T = 00:10`: Worker B reserves and immediately dispatches slot 2 (`dispatched_at = 00:10`, confirmed at `00:11`).
+   - `T = 00:55`: Worker A is finally ready to dispatch (`db_now = 00:55 < expires_at`). In `mark_dispatching`, the rolling window `[00:55 - 60s, 00:55]` sees Worker B's `dispatched_at = 00:10` (1) + Worker A's own reservation (1) = `2 <= 2`. Worker A commits `state = 'dispatching', dispatched_at = 00:55`.
+   - `T = 01:05`: Worker C attempts to reserve (`db_now = 01:05`). Rolling window `[00:05, 01:05]` evaluates `dispatched_at >= 00:05` → counts **both** Worker B (`00:10`) AND Worker A (`00:55`) = `2 == RPM limit`, so Worker C is **blocked** until `01:10`! (Had rolling accounting used Worker A's `created_at = 00:00`, Worker A would have falsely dropped out at `01:00`, letting Worker C cause a 3-req/min provider `429`!)
+2. **Reservation Crossing Midnight Pacific Time Rollover (`RPD = 10`):**
+   - `23:59:50 PT` (Day 1): Worker A reserves 1 RPD in Day 1's bucket (`bucket_start = Day 1 00:00 PT`, `bucket_end = Day 2 00:00 PT`).
+   - `00:00:05 PT` (Day 2): Worker A enters `mark_dispatching`. Because `db_now >= bucket_end`, `mark_dispatching` locks Day 2's bucket, confirms Day 2 usage (`0 + 1 <= 10`), updates the row's `(bucket_start, bucket_end)` to Day 2, and commits `state = 'dispatching', dispatched_at = 00:00:05 PT`. The physical provider call is accurately charged to Day 2 (matching the provider's actual clock!) and can never steal an uncounted call on Day 2.
+3. **Simultaneous Workers Competing on Global + Model + Channel Limits:**
+   - Config: Gemini global `RPD = 100`, model `configured-flash` `RPM = 5`, Channel 1 fairness cap = `3` requests/min.
+   - Workers A and B both request 1 call for Channel 1 at the exact same millisecond. Both sort advisory lock keys identically: `(gemini, '', default_project, rpd, day)`, `(gemini, 'configured-flash', default_project, rpm, rolling)`, `(gemini, '', default_project, channel:<id>:rpm, rolling)`. Worker A acquires all 3 locks, reserves atomically, and commits; Worker B acquires all 3 locks immediately after with zero deadlock, observes updated counts across all 3 scopes, and either succeeds or fails closed cleanly if any single scope reached its cap.
 
 ### Sixteen Mandatory Quota Invariants
 1. **Atomic Multi-Dimension Reservation:** Reserve all applicable metrics for a physical call (e.g., `rpm` + `rpd` + `tpm`) in **one** transaction; if any metric exceeds budget, roll back all reservations cleanly.
@@ -663,19 +771,31 @@ def compute_generation_target(
 
 ```mermaid
 stateDiagram-v2
-    [*] --> proposed : Generated (manual/semi_auto, safety=passed)
-    [*] --> review_required : Generated with risk_flags / unverified claim / safety=review_required
-    [*] --> ready : Generated (full_auto AND require_manual_review=false AND safety=passed AND evidence valid)
-    [*] --> rejected : Generated with hard safety rejection (safety=rejected)
-    proposed --> ready : Admin Approve (safety=passed, version check)
-    proposed --> rejected : Admin Reject
-    proposed --> archived : Admin Archive
-    review_required --> ready : Admin Approve ONLY after safety_status=passed
-    review_required --> rejected : Admin Reject
-    review_required --> archived : Admin Archive
-    ready --> archived : Admin Archive (or consumed by future M07)
-    ready --> rejected : Admin Override Reject
-    rejected --> archived : Admin Archive
+    state "Intake and Quality Gate" as intake
+    state "Proposed" as proposed
+    state "Review Required" as review_required
+    state "Ready" as ready
+    state "Rejected" as rejected
+    state "Archived" as archived
+
+    [*] --> intake
+    intake --> proposed : Manual or semi-auto mode with safety passed
+    intake --> review_required : Risk flags or unverified factual claim
+    intake --> ready : Full auto mode with manual review off and all gates passed
+    intake --> rejected : Hard safety gate rejection
+
+    proposed --> ready : Admin approves with safety passed and version match
+    proposed --> rejected : Admin rejects
+    proposed --> archived : Admin archives
+
+    review_required --> ready : Admin approves only after safety passed
+    review_required --> rejected : Admin rejects
+    review_required --> archived : Admin archives
+
+    ready --> archived : Admin archives or future Milestone 07 consumes
+    ready --> rejected : Admin override rejects
+
+    rejected --> archived : Admin archives
 ```
 
 *(Regeneration does **not** mutate a terminal/rejected idea in place — it enqueues a new `generate_content_ideas` job that creates a distinct `content_ideas` row linked via `retried_from_idea_id`, preserving full audit history.)*
