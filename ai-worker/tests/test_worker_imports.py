@@ -82,6 +82,8 @@ def test_clean_subprocess_import_has_zero_fastapi_auth_or_backend_settings() -> 
         "import app.models\n"
         "from app.models import ApiUsage, ContentIdea, Trend, TrendObservation, TrendSource\n"
         "import app.jobs\n"
+        "import app.quotas\n"
+        "from app.quotas import QuotaPolicyRegistry, QuotaService\n"
         "assert {TrendSource.__tablename__, Trend.__tablename__, TrendObservation.__tablename__, ContentIdea.__tablename__, ApiUsage.__tablename__} == {'trend_sources', 'trends', 'trend_observations', 'content_ideas', 'api_usage'}\n"
         f"forbidden = {FORBIDDEN_RUNTIME_MODULES!r}\n"
         "loaded = [m for m in sys.modules if any(m == f or m.startswith(f + '.') for f in forbidden)]\n"

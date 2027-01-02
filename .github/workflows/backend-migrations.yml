@@ -107,6 +107,14 @@ jobs:
           VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
         run: python scripts/verify_ci_job_queue_concurrency.py
 
+      - name: Verify PostgreSQL 17 shared quota concurrency and reconciliation
+        working-directory: backend
+        env:
+          VIRALFLOW_ALLOW_CI_MIGRATION_TEST: "1"
+          VIRALFLOW_CI_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+          VIRALFLOW_CI_PG_PASSWORD: viralflow_ci_ephemeral_password
+        run: python scripts/verify_ci_quota_concurrency.py
+
       - name: Install AI worker isolated environment and check consistency
         working-directory: ai-worker
         run: |
