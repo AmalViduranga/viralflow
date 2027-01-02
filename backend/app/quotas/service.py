@@ -298,10 +298,10 @@ class QuotaService:
         mp = policy.model_policy_for(model_id)
         if mp is None and policy.models:
             raise ProviderDisabledError(
-                f"Model '{model_id}' is not allowlisted for provider '{policy.provider}'.",
+                f"Requested model is not allowlisted for provider '{policy.provider}'.",
                 provider=policy.provider,
-                model_id=model_id,
-                disabled_reason=f"Model '{model_id}' is not allowlisted.",
+                model_id="",
+                disabled_reason="Requested model is not allowlisted.",
             )
         if mp is not None and not mp.enabled:
             raise ProviderDisabledError(
@@ -445,11 +445,11 @@ class QuotaService:
                 if policy.models:
                     return ProviderEligibilityDecision(
                         provider=provider,
-                        model_id=model_id,
+                        model_id="",
                         quota_scope=policy.quota_scope,
                         eligible=False,
                         status="disabled",
-                        disabled_reason=f"Model '{model_id}' is not allowlisted for provider '{provider}'.",
+                        disabled_reason="Requested model is not allowlisted for the configured provider.",
                         cooldown_until=None,
                         retry_after_seconds=None,
                         billing_required_blocked=False,
@@ -1098,7 +1098,7 @@ class QuotaService:
         )
         if not rows:
             raise QuotaReservationNotFoundError(
-                f"No quota reservation found for provider='{provider}', request_key='{request_key}'."
+                f"No quota reservation found for provider='{provider}'."
             )
         for row in rows:
             if row.physical_attempt_id != physical_attempt_id:
@@ -1909,16 +1909,28 @@ class QuotaService:
         if quota_scope is not None:
             validate_quota_scope(quota_scope)
 
-        per_provider_map = (
-            self._registry.stale_dispatch_timeout_map()
-            if (provider is None and stale_dispatch_timeout_seconds is None)
-            else None
-        )
+        per_provider_map: dict[tuple[str, str], int] | None = None
+        if stale_dispatch_timeout_seconds is None:
+            full_map = self._registry.stale_dispatch_timeout_map()
+            filtered_map = {
+                (p, s): t
+                for (p, s), t in full_map.items()
+                if (provider is None or p == provider)
+                and (quota_scope is None or s == quota_scope)
+            }
+            if filtered_map:
+                per_provider_map = filtered_map
         timeout_sec = stale_dispatch_timeout_seconds
         if timeout_sec is None:
-            if provider is not None:
+            if provider is not None and quota_scope is not None:
                 pol = self._registry.get_provider_policy(provider, quota_scope)
                 timeout_sec = pol.stale_dispatch_timeout_seconds if pol is not None else 180
+            elif provider is not None:
+                try:
+                    pol = self._registry.get_provider_policy(provider, None)
+                    timeout_sec = pol.stale_dispatch_timeout_seconds if pol is not None else 180
+                except QuotaConfigurationError:
+                    timeout_sec = 180
             else:
                 timeout_sec = 180
 

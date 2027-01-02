@@ -124,7 +124,7 @@ class MetricLimitPolicy:
                 object.__setattr__(self, "metric", ApiUsageMetric(str(self.metric)))
             except ValueError as exc:
                 raise QuotaConfigurationError(
-                    f"Unsupported quota metric: {self.metric!r}."
+                    "Unsupported quota metric; expected an ApiUsageMetric value."
                 ) from exc
 
         if not isinstance(self.window_kind, ApiUsageWindowKind):
@@ -134,7 +134,7 @@ class MetricLimitPolicy:
                 )
             except ValueError as exc:
                 raise QuotaConfigurationError(
-                    f"Unsupported quota window_kind: {self.window_kind!r}."
+                    "Unsupported quota window_kind; expected an ApiUsageWindowKind value."
                 ) from exc
 
         if not isinstance(self.required, bool):
@@ -516,8 +516,8 @@ class QuotaPolicyRegistry:
         authoritative = model_limit or global_limit
         if authoritative is None:
             raise QuotaConfigurationError(
-                f"No quota limit configured for provider='{policy.provider}', "
-                f"model_id='{model_id}', metric='{metric.value}'."
+                f"No quota limit configured for provider='{policy.provider}' "
+                f"and metric='{metric.value}'."
             )
 
         return ResolvedMetricGovernance(

@@ -46,6 +46,8 @@ EXPECTED_REQUIRED_SCENARIO_NAMES: frozenset[str] = frozenset(
         "28_confirmation_racing_against_fresh_reservations",
         "29_disabled_provider_after_initial_reservation",
         "30_conflicting_retry_identity_under_simultaneous_requests",
+        "31_mixed_provider_timeout_starvation_prevention",
+        "32_corrupt_persisted_cooldown_and_billing_state_fails_closed",
     }
 )
 
@@ -89,7 +91,7 @@ def test_quota_concurrency_verifier_fails_closed_locally() -> None:
 def test_quota_verifier_registers_all_required_scenarios_and_truncate_tables() -> None:
     names = [name for name, _fn in verifier.SCENARIOS]
     assert len(names) == len(set(names)), "Scenario names must be unique."
-    assert len(names) >= 30
+    assert len(names) >= 32
     missing = EXPECTED_REQUIRED_SCENARIO_NAMES - set(names)
     assert not missing, f"Missing required PostgreSQL 17 quota scenarios: {sorted(missing)}"
     for name, fn in verifier.SCENARIOS:

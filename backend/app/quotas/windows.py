@@ -26,9 +26,11 @@ MAX_REPRESENTABLE_WAIT_SECONDS = int(
 MAX_LOCAL_COOLDOWN_SECONDS = 30 * 86_400
 DEFAULT_MAX_RETRY_AFTER_SECONDS: int | None = None
 
+_ASCII_NUMERIC_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _UNREPRESENTABLE_HTTP_DATE_YEAR_RE = re.compile(
     r"^[A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+(\d{5,})\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})$"
 )
+_MAX_RAW_NUMERIC_HEADER_CHARS = 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,13 +87,11 @@ def validate_timezone_name(timezone_name: str) -> ZoneInfo:
         raise QuotaConfigurationError("reset_timezone must be a non-empty IANA timezone name.")
     cleaned = timezone_name.strip()
     if cleaned != timezone_name or len(cleaned) > 64:
-        raise QuotaConfigurationError(f"Invalid reset_timezone value: {timezone_name!r}.")
+        raise QuotaConfigurationError("Invalid reset_timezone value.")
     try:
         return ZoneInfo(cleaned)
     except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-        raise QuotaConfigurationError(
-            f"Unknown or unsupported IANA timezone: {timezone_name!r}."
-        ) from exc
+        raise QuotaConfigurationError("Unknown or unsupported IANA timezone.") from exc
 
 
 def compute_calendar_day_bounds(at_utc: datetime, timezone_name: str) -> WindowBounds:
@@ -234,15 +234,17 @@ def parse_retry_after(
             source="invalid",
         )
 
-    # 1. Non-negative integer or decimal delta-seconds (check before length limit so
-    #    absurdly huge digit strings fail conservatively rather than failing open, and
-    #    avoid Python's 4300-digit int() conversion DoS limit).
-    if (
-        all(ch.isdigit() or ch == "." for ch in raw)
-        and raw.count(".") <= 1
-        and any(ch.isdigit() for ch in raw)
-    ):
-        int_part = raw.split(".", 1)[0].lstrip("0") or "0"
+    # 1. Explicit ASCII non-negative integer or decimal delta-seconds.
+    #    - Rejects non-ASCII Unicode digits (e.g. '²', Arabic-Indic digits).
+    #    - Strips leading zeros BEFORE int() conversion so inputs like '0'*5000 + '60'
+    #      never hit Python's 4300-digit integer conversion limit.
+    #    - Uses exact integer ceiling for fractional values to avoid float overflow.
+    if len(raw) <= _MAX_RAW_NUMERIC_HEADER_CHARS and _ASCII_NUMERIC_RE.fullmatch(raw):
+        if "." in raw:
+            raw_int, raw_frac = raw.split(".", 1)
+        else:
+            raw_int, raw_frac = raw, ""
+        int_part = raw_int.lstrip("0") or "0"
         if len(int_part) > 15:
             max_rep = max(0, int((MAX_REPRESENTABLE_COOLDOWN_UTC - now).total_seconds()))
             if max_wait_seconds is not None and max_wait_seconds < max_rep:
@@ -265,45 +267,20 @@ def parse_retry_after(
                 is_unrepresentable=True,
             )
 
-        if "." not in raw:
-            seconds = int(raw)
-            clamped, retry_at, was_clamped, is_unrep = _safe_add_seconds(
-                now, seconds, max_wait_seconds=max_wait_seconds
-            )
-            return ParsedRetryAfter(
-                valid=True,
-                wait_seconds=clamped,
-                retry_at=retry_at,
-                was_clamped=was_clamped,
-                was_past_date=False,
-                source="delta_seconds",
-                is_unrepresentable=is_unrep,
-            )
-        try:
-            numeric = float(raw)
-        except ValueError:
-            numeric = math.nan
-        if math.isfinite(numeric) and numeric >= 0.0:
-            seconds = int(math.ceil(numeric))
-            clamped, retry_at, was_clamped, is_unrep = _safe_add_seconds(
-                now, seconds, max_wait_seconds=max_wait_seconds
-            )
-            return ParsedRetryAfter(
-                valid=True,
-                wait_seconds=clamped,
-                retry_at=retry_at,
-                was_clamped=was_clamped,
-                was_past_date=False,
-                source="delta_seconds",
-                is_unrepresentable=is_unrep,
-            )
+        whole_seconds = int(int_part)
+        has_nonzero_frac = any(ch != "0" for ch in raw_frac)
+        seconds = whole_seconds + (1 if has_nonzero_frac else 0)
+        clamped, retry_at, was_clamped, is_unrep = _safe_add_seconds(
+            now, seconds, max_wait_seconds=max_wait_seconds
+        )
         return ParsedRetryAfter(
-            valid=False,
-            wait_seconds=None,
-            retry_at=None,
-            was_clamped=False,
+            valid=True,
+            wait_seconds=clamped,
+            retry_at=retry_at,
+            was_clamped=was_clamped,
             was_past_date=False,
-            source="invalid",
+            source="delta_seconds",
+            is_unrepresentable=is_unrep,
         )
 
     if len(raw) > 128:
@@ -316,7 +293,7 @@ def parse_retry_after(
             source="invalid",
         )
 
-    # 2. HTTP-date per RFC 9110 / RFC 7231
+    # 2. HTTP-date per RFC 9110 / RFC 7231 (with OverflowError protection during UTC conversion)
     try:
         parsed_dt = parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
@@ -360,10 +337,42 @@ def parse_retry_after(
             source="invalid",
         )
 
-    if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
-        parsed_utc = parsed_dt.replace(tzinfo=UTC)
-    else:
-        parsed_utc = parsed_dt.astimezone(UTC)
+    try:
+        if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
+            parsed_utc = parsed_dt.replace(tzinfo=UTC)
+        else:
+            parsed_utc = parsed_dt.astimezone(UTC)
+    except OverflowError:
+        if parsed_dt.year >= 9999:
+            max_rep = max(0, int((MAX_REPRESENTABLE_COOLDOWN_UTC - now).total_seconds()))
+            if max_wait_seconds is not None and max_wait_seconds < max_rep:
+                return ParsedRetryAfter(
+                    valid=True,
+                    wait_seconds=max_wait_seconds,
+                    retry_at=now + timedelta(seconds=max_wait_seconds),
+                    was_clamped=True,
+                    was_past_date=False,
+                    source="http_date",
+                    is_unrepresentable=True,
+                )
+            return ParsedRetryAfter(
+                valid=True,
+                wait_seconds=max_rep,
+                retry_at=MAX_REPRESENTABLE_COOLDOWN_UTC,
+                was_clamped=True,
+                was_past_date=False,
+                source="http_date",
+                is_unrepresentable=True,
+            )
+        return ParsedRetryAfter(
+            valid=True,
+            wait_seconds=0,
+            retry_at=now,
+            was_clamped=False,
+            was_past_date=True,
+            source="http_date",
+            is_unrepresentable=False,
+        )
 
     delta_seconds = (parsed_utc - now).total_seconds()
     if delta_seconds <= 0:

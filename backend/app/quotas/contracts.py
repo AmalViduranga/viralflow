@@ -125,7 +125,7 @@ def sanitize_failure_code(raw: str | None, *, strict: bool = True) -> str | None
         return raw
     if strict:
         raise QuotaValidationError(
-            f"Unsupported failure_code '{raw}'; use an allowlisted domain failure code."
+            "Unsupported failure_code; use an allowlisted domain failure code."
         )
     return "invalid_reason"
 
@@ -142,7 +142,9 @@ class MetricUsageRequest:
             try:
                 object.__setattr__(self, "metric", ApiUsageMetric(str(self.metric)))
             except ValueError as exc:
-                raise QuotaValidationError(f"Invalid metric: {self.metric!r}.") from exc
+                raise QuotaValidationError(
+                    "Invalid quota metric; expected an ApiUsageMetric value."
+                ) from exc
         _validate_positive_int(self.units, field_name=f"units[{self.metric.value}]")
 
 
@@ -305,7 +307,7 @@ class ConfirmQuotaCommand:
             for metric_key, units_val in self.actual_units_by_metric.items():
                 if not isinstance(metric_key, ApiUsageMetric):
                     raise QuotaValidationError(
-                        f"actual_units_by_metric keys must be ApiUsageMetric, got {metric_key!r}."
+                        "actual_units_by_metric keys must be ApiUsageMetric values."
                     )
                 _validate_non_negative_int(
                     units_val, field_name=f"actual_units[{metric_key.value}]"

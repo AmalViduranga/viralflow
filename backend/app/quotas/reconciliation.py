@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -447,12 +447,44 @@ def run_stale_reconciliation_batch(
     # -----------------------------------------------------------------------
     # Phase 2: Mark stale dispatching attempt groups as conservative 'unknown'
     # -----------------------------------------------------------------------
-    min_possible_timeout = min(
-        [stale_dispatch_timeout_seconds, *timeout_map.values()]
-        if (provider is None and timeout_map)
-        else [stale_dispatch_timeout_seconds]
-    )
-    earliest_candidate_cutoff = db_now - timedelta(seconds=min_possible_timeout)
+    # Filter exact per-(provider, quota_scope) stale deadlines IN SQL BEFORE
+    # applying GROUP BY / ORDER BY / LIMIT so older non-stale attempts from a
+    # slow-timeout provider (e.g. 3600s) can never starve eligible stale attempts
+    # from a fast-timeout provider (e.g. 30s).
+    applicable_timeouts: list[tuple[tuple[str, str], int]] = []
+    if timeout_map:
+        for (map_provider, map_scope), map_timeout in sorted(timeout_map.items()):
+            if provider is not None and map_provider != provider:
+                continue
+            if quota_scope is not None and map_scope != quota_scope:
+                continue
+            applicable_timeouts.append(((map_provider, map_scope), map_timeout))
+
+    if applicable_timeouts:
+        per_scope_stale_clauses = [
+            and_(
+                ApiUsage.provider == map_provider,
+                ApiUsage.quota_scope == map_scope,
+                ApiUsage.dispatched_at <= (db_now - timedelta(seconds=map_timeout)),
+            )
+            for (map_provider, map_scope), map_timeout in applicable_timeouts
+        ]
+        known_scope_clauses = [
+            and_(
+                ApiUsage.provider == map_provider,
+                ApiUsage.quota_scope == map_scope,
+            )
+            for (map_provider, map_scope), _map_timeout in applicable_timeouts
+        ]
+        fallback_stale_clause = and_(
+            not_(or_(*known_scope_clauses)),
+            ApiUsage.dispatched_at <= (db_now - timedelta(seconds=stale_dispatch_timeout_seconds)),
+        )
+        stale_dispatch_predicate = or_(*per_scope_stale_clauses, fallback_stale_clause)
+    else:
+        stale_dispatch_predicate = ApiUsage.dispatched_at <= (
+            db_now - timedelta(seconds=stale_dispatch_timeout_seconds)
+        )
 
     dispatch_group_stmt = (
         select(
@@ -465,7 +497,7 @@ def run_stale_reconciliation_batch(
         .where(
             ApiUsage.state == ApiUsageState.DISPATCHING.value,
             ApiUsage.dispatched_at.is_not(None),
-            ApiUsage.dispatched_at <= earliest_candidate_cutoff,
+            stale_dispatch_predicate,
         )
         .group_by(
             ApiUsage.provider,
@@ -494,11 +526,9 @@ def run_stale_reconciliation_batch(
     for cand_provider, cand_scope, cand_rk, cand_pa, _min_disp in dispatch_candidates:
         if unknown_attempts_total >= batch_size:
             break
-        # Apply exact per-provider stale dispatch threshold!
-        effective_timeout = (
-            timeout_map.get((cand_provider, cand_scope), stale_dispatch_timeout_seconds)
-            if provider is None
-            else stale_dispatch_timeout_seconds
+        # Apply exact per-(provider, quota_scope) stale dispatch threshold post-lock as well.
+        effective_timeout = timeout_map.get(
+            (cand_provider, cand_scope), stale_dispatch_timeout_seconds
         )
         provider_cutoff = db_now - timedelta(seconds=effective_timeout)
 

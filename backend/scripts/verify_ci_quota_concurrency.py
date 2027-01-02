@@ -8,12 +8,13 @@ Safety guarantees:
 - Reuses ``build_ci_database_url`` and ``verify_target_identity`` so it refuses
   to run locally, rejects any inherited ``DATABASE_URL``, never reads
   ``backend/.env``, and never targets Neon or production.
-- Verifies all 30 real multi-connection PostgreSQL 17 quota concurrency,
+- Verifies all 32 real multi-connection PostgreSQL 17 quota concurrency,
   mandatory-dimension, transaction-ownership, midnight-rollover lock-order,
-  atomic multi-metric stale cleanup, locked-sibling skip, cross-model HTTP 402,
-  long Retry-After, physical-attempt bijection, default Session release,
-  confirmation-vs-reservation serialization, and cross-worker cooldown scenarios
-  using deterministic ``threading.Barrier`` synchronization.
+  atomic multi-metric stale cleanup, locked-sibling skip, mixed-provider
+  timeout starvation prevention, corrupt persisted cooldown fail-closed,
+  cross-model HTTP 402, long Retry-After, physical-attempt bijection, default
+  Session release, confirmation-vs-reservation serialization, and cross-worker
+  cooldown scenarios using deterministic ``threading.Barrier`` synchronization.
 """
 
 from __future__ import annotations
@@ -1798,6 +1799,226 @@ def scenario_30_conflicting_retry_identity_under_simultaneous_requests(engine: E
         _assert(row_cnt == 3, f"Scenario 30 expected strictly 3 rows, got {row_cnt}")
 
 
+def scenario_31_mixed_provider_timeout_starvation_prevention(engine: Engine) -> None:
+    """31. Six older non-stale Gemini (3600s) attempts never starve a stale YouTube (30s) attempt at batch_size=1."""
+    t0 = datetime(2027, 1, 15, 18, 0, 0, tzinfo=UTC)
+    clock = [t0]
+    factory = _make_factory(engine)
+    reg = QuotaPolicyRegistry(
+        (
+            ProviderQuotaPolicy(
+                provider="gemini",
+                quota_scope="ci_gemini_slow",
+                enabled=True,
+                free_tier_eligible=True,
+                free_tier_only=True,
+                global_limits=(
+                    MetricLimitPolicy(
+                        metric=ApiUsageMetric.RPD,
+                        limit=50,
+                        window_kind=ApiUsageWindowKind.CALENDAR_DAY_TZ,
+                        reset_timezone="America/Los_Angeles",
+                    ),
+                ),
+                models=(
+                    ModelQuotaPolicy(
+                        model_id="ci-flash-a",
+                        enabled=True,
+                        free_tier_eligible=True,
+                        limits=(
+                            MetricLimitPolicy(
+                                metric=ApiUsageMetric.RPM,
+                                limit=50,
+                                window_kind=ApiUsageWindowKind.ROLLING_SECONDS,
+                                window_seconds=60,
+                            ),
+                            MetricLimitPolicy(
+                                metric=ApiUsageMetric.TPM,
+                                limit=100_000,
+                                window_kind=ApiUsageWindowKind.ROLLING_SECONDS,
+                                window_seconds=60,
+                            ),
+                        ),
+                    ),
+                ),
+                stale_dispatch_timeout_seconds=3600,
+            ),
+            ProviderQuotaPolicy(
+                provider="youtube",
+                quota_scope="ci_youtube_fast",
+                enabled=True,
+                free_tier_eligible=True,
+                free_tier_only=True,
+                global_limits=(
+                    MetricLimitPolicy(
+                        metric=ApiUsageMetric.QUOTA_UNITS,
+                        limit=100,
+                        window_kind=ApiUsageWindowKind.CALENDAR_DAY_TZ,
+                        reset_timezone="America/Los_Angeles",
+                    ),
+                ),
+                stale_dispatch_timeout_seconds=30,
+            ),
+        )
+    )
+    svc = QuotaService(reg, now_fn=lambda: clock[0])
+
+    with factory() as db:
+        for idx in range(6):
+            pa = uuid.uuid4()
+            rk = f"s31-gem-{idx}"
+            svc.reserve_quota(
+                db,
+                ReserveQuotaCommand(
+                    provider="gemini",
+                    quota_scope="ci_gemini_slow",
+                    model_id="ci-flash-a",
+                    logical_operation_id=f"s31-op-g-{idx}",
+                    physical_attempt_id=pa,
+                    request_key=rk,
+                    requested_metrics=_metrics_a(),
+                ),
+            )
+            svc.mark_dispatching(
+                db,
+                MarkDispatchingCommand(
+                    provider="gemini",
+                    quota_scope="ci_gemini_slow",
+                    physical_attempt_id=pa,
+                    request_key=rk,
+                ),
+            )
+
+        clock[0] = t0 + timedelta(seconds=60)
+        pa_yt = uuid.uuid4()
+        svc.reserve_quota(
+            db,
+            ReserveQuotaCommand(
+                provider="youtube",
+                quota_scope="ci_youtube_fast",
+                model_id="",
+                logical_operation_id="s31-op-yt",
+                physical_attempt_id=pa_yt,
+                request_key="s31-yt-1",
+                requested_metrics=(MetricUsageRequest(ApiUsageMetric.QUOTA_UNITS, 1),),
+            ),
+        )
+        svc.mark_dispatching(
+            db,
+            MarkDispatchingCommand(
+                provider="youtube",
+                quota_scope="ci_youtube_fast",
+                physical_attempt_id=pa_yt,
+                request_key="s31-yt-1",
+            ),
+        )
+
+        clock[0] = t0 + timedelta(seconds=120)
+        sw = svc.reconcile_stale_reservations(db, batch_size=1)
+        _assert(
+            sw.unknown_attempts_count == 1 and sw.unknown_dispatching_count == 1,
+            f"Scenario 31 starved YouTube stale attempt: {sw}",
+        )
+        yt_state = db.execute(
+            select(ApiUsage.state).where(ApiUsage.request_key == "s31-yt-1")
+        ).scalar_one()
+        gem_states = set(
+            db.scalars(select(ApiUsage.state).where(ApiUsage.provider == "gemini"))
+        )
+        _assert(yt_state == ApiUsageState.UNKNOWN.value, f"Expected YouTube unknown, got {yt_state}")
+        _assert(gem_states == {ApiUsageState.DISPATCHING.value}, f"Expected Gemini dispatching, got {gem_states}")
+
+
+def scenario_32_corrupt_persisted_cooldown_and_billing_state_fails_closed(engine: Engine) -> None:
+    """32. Corrupted cooldown (missing deadline) and contradictory HTTP 402 audit JSONB fail closed on PG17."""
+    t0 = datetime(2027, 1, 15, 18, 0, 0, tzinfo=UTC)
+    factory = _make_factory(engine)
+    reg = _base_registry()
+
+    # Case A: Record 429 with 45-day Retry-After, then drop 'cooldown_until' key in JSONB
+    with factory() as db1:
+        QuotaService(reg, now_fn=lambda: t0).record_provider_cooldown(
+            db1,
+            RecordProviderCooldownCommand(
+                provider="gemini",
+                quota_scope="ci_gemini_project",
+                http_status_code=429,
+                retry_after_header="3888000",
+            ),
+        )
+        db1.execute(
+            text(
+                "UPDATE audit_logs SET details = details - 'cooldown_until' "
+                "WHERE id = (SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 1)"
+            )
+        )
+        db1.commit()
+
+    with factory() as db2:
+        svc2 = QuotaService(reg, now_fn=lambda: t0)
+        elig_a = svc2.evaluate_provider_eligibility(db2, provider="gemini", model_id="ci-flash-a")
+        _assert(
+            not elig_a.eligible
+            and elig_a.billing_required_blocked
+            and elig_a.disabled_reason == "corrupt_provider_quota_state",
+            f"Scenario 32A failed open: {elig_a}",
+        )
+        try:
+            svc2.reserve_quota(
+                db2,
+                ReserveQuotaCommand(
+                    provider="gemini",
+                    model_id="ci-flash-a",
+                    logical_operation_id="s32-op-a",
+                    physical_attempt_id=uuid.uuid4(),
+                    request_key="s32-rk-a",
+                    requested_metrics=_metrics_a(),
+                ),
+            )
+        except ProviderBillingBlockedError:
+            pass
+        else:
+            raise VerificationError("Scenario 32A allowed reservation despite corrupt cooldown state!")
+
+    # Case B: Record HTTP 402, flip billing_required_blocked=false in JSONB without changing action/status
+    with factory() as db3:
+        QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=10)).record_provider_cooldown(
+            db3,
+            RecordProviderCooldownCommand(
+                provider="gemini",
+                quota_scope="ci_gemini_project",
+                model_id="ci-flash-a",
+                http_status_code=402,
+            ),
+        )
+        db3.execute(
+            text(
+                "UPDATE audit_logs SET details = jsonb_set(details, '{billing_required_blocked}', 'false'::jsonb) "
+                "WHERE id = (SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 1)"
+            )
+        )
+        db3.commit()
+
+    with factory() as db4:
+        svc4 = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=10))
+        elig_b = svc4.evaluate_provider_eligibility(db4, provider="gemini", model_id="ci-flash-b")
+        _assert(
+            not elig_b.eligible
+            and elig_b.billing_required_blocked
+            and elig_b.disabled_reason == "corrupt_provider_quota_state",
+            f"Scenario 32B failed open: {elig_b}",
+        )
+        # Explicit operator clear recovers cleanly
+        svc4.clear_provider_block(
+            db4,
+            provider="gemini",
+            quota_scope="ci_gemini_project",
+            reason="operator_review_cleared",
+        )
+        elig_clear = svc4.evaluate_provider_eligibility(db4, provider="gemini", model_id="ci-flash-b")
+        _assert(elig_clear.eligible, f"Scenario 32 clear did not restore eligibility: {elig_clear}")
+
+
 SCENARIOS: tuple[tuple[str, Callable[[Engine], None]], ...] = (
     ("01_two_workers_race_for_last_slot", scenario_01_two_workers_race_for_last_slot),
     ("02_multiple_workers_compete_for_shared_cap", scenario_02_multiple_workers_compete_for_shared_cap),
@@ -1829,11 +2050,13 @@ SCENARIOS: tuple[tuple[str, Callable[[Engine], None]], ...] = (
     ("28_confirmation_racing_against_fresh_reservations", scenario_28_confirmation_racing_against_fresh_reservations),
     ("29_disabled_provider_after_initial_reservation", scenario_29_disabled_provider_after_initial_reservation),
     ("30_conflicting_retry_identity_under_simultaneous_requests", scenario_30_conflicting_retry_identity_under_simultaneous_requests),
+    ("31_mixed_provider_timeout_starvation_prevention", scenario_31_mixed_provider_timeout_starvation_prevention),
+    ("32_corrupt_persisted_cooldown_and_billing_state_fails_closed", scenario_32_corrupt_persisted_cooldown_and_billing_state_fails_closed),
 )
 
 
 def main() -> int:
-    """Run all 30 isolated PostgreSQL 17 shared quota concurrency scenarios."""
+    """Run all 32 isolated PostgreSQL 17 shared quota concurrency scenarios."""
     url = build_ci_database_url(os.environ)
     engine = create_engine(
         url,

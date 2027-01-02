@@ -32,11 +32,31 @@ from sqlalchemy.orm import Session
 
 from app.models.audit_log import AuditLog
 from app.quotas.contracts import ProviderCooldownState, sanitize_failure_code
+from app.quotas.errors import QuotaValidationError
 
 QUOTA_PROVIDER_STATE_ENTITY_TYPE = "quota_provider_state"
 AUDIT_ACTION_COOLDOWN_RECORDED = "quota.provider_cooldown_recorded"
 AUDIT_ACTION_BILLING_BLOCKED = "quota.provider_billing_blocked"
 AUDIT_ACTION_BLOCK_CLEARED = "quota.provider_block_cleared"
+
+_VALID_STATE_ACTIONS: frozenset[str] = frozenset(
+    {
+        AUDIT_ACTION_COOLDOWN_RECORDED,
+        AUDIT_ACTION_BILLING_BLOCKED,
+        AUDIT_ACTION_BLOCK_CLEARED,
+    }
+)
+_REQUIRED_STATE_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "provider",
+        "model_id",
+        "quota_scope",
+        "billing_required_blocked",
+        "cooldown_until",
+        "http_status_code",
+        "reason",
+    }
+)
 
 _QUOTA_STATE_NAMESPACE = uuid.UUID("7f3b54f8-9c3d-4a56-9a3a-1b7d4298c4e1")
 
@@ -104,11 +124,14 @@ def _parse_iso_utc_strict(raw: object) -> tuple[bool, datetime | None]:
         return False, None
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         return False, None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return False, None
-    return True, parsed.astimezone(UTC)
+    try:
+        return True, parsed.astimezone(UTC)
+    except OverflowError:
+        return False, None
 
 
 def _coerce_utc_ts(value: datetime | None) -> datetime | None:
@@ -159,6 +182,11 @@ class AuditLogProviderCooldownStore:
             if effective_cooldown_until is None or existing.cooldown_until > effective_cooldown_until:
                 if existing.cooldown_until > db_now:
                     effective_cooldown_until = existing.cooldown_until
+
+        if not effective_billing_blocked and effective_cooldown_until is None:
+            raise QuotaValidationError(
+                "Cooldown state requires a valid cooldown_until deadline unless billing_required_blocked is True."
+            )
 
         effective_ts = db_now
         if existing is not None and existing.recorded_at is not None and effective_ts <= existing.recorded_at:
@@ -293,8 +321,8 @@ class AuditLogProviderCooldownStore:
             return None
 
         recorded_at = _coerce_utc_ts(row.created_at)
-        details = row.details
-        if not isinstance(details, dict):
+
+        def _corrupt() -> ProviderCooldownState:
             return ProviderCooldownState(
                 provider=provider,
                 model_id=model_id,
@@ -306,38 +334,68 @@ class AuditLogProviderCooldownStore:
                 recorded_at=recorded_at,
             )
 
-        raw_blocked = details.get("billing_required_blocked")
-        valid_ts, parsed_cooldown = _parse_iso_utc_strict(details.get("cooldown_until"))
+        action = row.action
+        if action not in _VALID_STATE_ACTIONS:
+            return _corrupt()
+
+        details = row.details
+        if not isinstance(details, dict) or not (_REQUIRED_STATE_DETAIL_KEYS <= details.keys()):
+            return _corrupt()
+
+        raw_blocked = details["billing_required_blocked"]
+        raw_cooldown = details["cooldown_until"]
+        valid_ts, parsed_cooldown = _parse_iso_utc_strict(raw_cooldown)
         if (
-            details.get("provider") != provider
-            or details.get("model_id") != model_id
-            or details.get("quota_scope") != quota_scope
+            details["provider"] != provider
+            or details["model_id"] != model_id
+            or details["quota_scope"] != quota_scope
             or not isinstance(raw_blocked, bool)
             or not valid_ts
         ):
-            return ProviderCooldownState(
-                provider=provider,
-                model_id=model_id,
-                quota_scope=quota_scope,
-                cooldown_until=None,
-                billing_required_blocked=True,
-                reason="corrupt_provider_quota_state",
-                http_status_code=None,
-                recorded_at=recorded_at,
-            )
+            return _corrupt()
 
-        raw_status = details.get("http_status_code")
-        safe_status = (
-            int(raw_status)
-            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
-            else None
-        )
-        raw_reason = details.get("reason")
-        safe_reason = (
-            sanitize_failure_code(raw_reason, strict=False)
-            if isinstance(raw_reason, str)
-            else None
-        )
+        raw_status = details["http_status_code"]
+        if raw_status is None:
+            safe_status: int | None = None
+        elif (
+            not isinstance(raw_status, bool)
+            and isinstance(raw_status, int)
+            and 100 <= raw_status <= 599
+        ):
+            safe_status = raw_status
+        else:
+            return _corrupt()
+
+        raw_reason = details["reason"]
+        if not isinstance(raw_reason, str) or not raw_reason:
+            return _corrupt()
+        try:
+            safe_reason = sanitize_failure_code(raw_reason, strict=True)
+        except QuotaValidationError:
+            return _corrupt()
+        if safe_reason is None:
+            return _corrupt()
+
+        # Semantic consistency across action, billing_required_blocked, cooldown_until, and HTTP status:
+        # 1. HTTP 402 status MUST always correspond to a billing-blocked state.
+        if safe_status == 402 and (not raw_blocked or action != AUDIT_ACTION_BILLING_BLOCKED):
+            return _corrupt()
+
+        # 2. Action-specific invariants:
+        if action == AUDIT_ACTION_COOLDOWN_RECORDED:
+            # A cooldown-recorded event MUST have a valid cooldown_until deadline and cannot be unblocked 402.
+            if parsed_cooldown is None or raw_blocked:
+                return _corrupt()
+        elif action == AUDIT_ACTION_BILLING_BLOCKED:
+            # A billing-blocked event MUST remain blocked (cooldown_until may be None or a valid timestamp
+            # when a subsequent cooldown preserved an existing 402 block).
+            if not raw_blocked:
+                return _corrupt()
+        elif action == AUDIT_ACTION_BLOCK_CLEARED:
+            # An explicit clear event MUST clear both billing_required_blocked and cooldown_until.
+            if raw_blocked or parsed_cooldown is not None or safe_status is not None:
+                return _corrupt()
+
         return ProviderCooldownState(
             provider=provider,
             model_id=model_id,

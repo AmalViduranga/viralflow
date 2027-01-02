@@ -3660,3 +3660,727 @@ def test_vf049b_unrepresentable_retry_after_fails_conservatively_without_overflo
             )
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# I. VF-049C Post-Push Independent Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_vf049c_corrupt_cooldown_missing_deadline_and_contradictory_402_fail_closed() -> None:
+    """VF-049C Defect 1: Missing cooldown_until, contradictory 402 flags, malformed fields, and unknown actions fail closed."""
+    import json
+
+    from app.quotas.cooldowns import provider_state_entity_id
+
+    t0 = _V49_NOW
+    reg = _v49_registry()
+
+    # Reproduction A: Record 429 with 45-day Retry-After, then delete 'cooldown_until' key -> MUST fail closed!
+    engine_a, factory_a = _create_sqlite_quota_factory()
+    try:
+        svc_a = QuotaService(reg, now_fn=lambda: t0)
+        with factory_a() as db:
+            svc_a.record_provider_cooldown(
+                db,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    http_status_code=429,
+                    retry_after_header="3888000",
+                ),
+            )
+            assert (
+                svc_a.evaluate_provider_eligibility(
+                    db, provider="gemini", model_id=_V49_MODEL
+                ).eligible
+                is False
+            )
+            row = db.execute(
+                text("SELECT id, details FROM audit_logs ORDER BY created_at DESC LIMIT 1")
+            ).first()
+            assert row is not None
+            details = json.loads(row[1]) if isinstance(row[1], str) else dict(row[1])
+            details.pop("cooldown_until")
+            db.execute(
+                text("UPDATE audit_logs SET details = :d WHERE id = :id"),
+                {"d": json.dumps(details), "id": row[0]},
+            )
+            db.commit()
+
+        with factory_a() as db_fresh:
+            elig_a = QuotaService(reg, now_fn=lambda: t0).evaluate_provider_eligibility(
+                db_fresh, provider="gemini", model_id=_V49_MODEL
+            )
+            assert elig_a.eligible is False
+            assert elig_a.billing_required_blocked is True
+            assert elig_a.disabled_reason == "corrupt_provider_quota_state"
+            with pytest.raises(ProviderBillingBlockedError):
+                QuotaService(reg, now_fn=lambda: t0).reserve_quota(
+                    db_fresh, _v49_request("vf49c-corrupt-a", uuid.uuid4())
+                )
+    finally:
+        engine_a.dispose()
+
+    # Reproduction B: Record provider-wide HTTP 402, flip billing_required_blocked=False -> MUST fail closed!
+    engine_b, factory_b = _create_sqlite_quota_factory()
+    try:
+        svc_b = QuotaService(reg, now_fn=lambda: t0)
+        with factory_b() as db:
+            svc_b.record_provider_cooldown(
+                db,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    model_id=_V49_MODEL,
+                    http_status_code=402,
+                ),
+            )
+            assert (
+                svc_b.evaluate_provider_eligibility(
+                    db, provider="gemini", model_id="synth-flash-b"
+                ).eligible
+                is False
+            )
+            row = db.execute(
+                text("SELECT id, details FROM audit_logs ORDER BY created_at DESC LIMIT 1")
+            ).first()
+            assert row is not None
+            details = json.loads(row[1]) if isinstance(row[1], str) else dict(row[1])
+            details["billing_required_blocked"] = False
+            db.execute(
+                text("UPDATE audit_logs SET details = :d WHERE id = :id"),
+                {"d": json.dumps(details), "id": row[0]},
+            )
+            db.commit()
+
+        with factory_b() as db_fresh:
+            elig_b = QuotaService(reg, now_fn=lambda: t0).evaluate_provider_eligibility(
+                db_fresh, provider="gemini", model_id="synth-flash-b"
+            )
+            assert elig_b.eligible is False
+            assert elig_b.billing_required_blocked is True
+            assert elig_b.disabled_reason == "corrupt_provider_quota_state"
+    finally:
+        engine_b.dispose()
+
+    # Additional malformed/contradictory cases + legitimate event transitions & restart persistence
+    engine_c, factory_c = _create_sqlite_quota_factory()
+    try:
+        entity_id = provider_state_entity_id(
+            provider="gemini", model_id="", quota_scope=_V49_SCOPE
+        )
+        base_valid_cooldown = {
+            "provider": "gemini",
+            "model_id": "",
+            "quota_scope": _V49_SCOPE,
+            "billing_required_blocked": False,
+            "cooldown_until": (t0 + timedelta(seconds=120)).isoformat(),
+            "http_status_code": 429,
+            "reason": "rate_limited",
+        }
+        corrupt_cases: list[tuple[str, dict[str, object]]] = [
+            ("quota.provider_cooldown_recorded", {**base_valid_cooldown, "cooldown_until": None}),
+            ("quota.unknown_action", base_valid_cooldown),
+            ("quota.provider_cooldown_recorded", {k: v for k, v in base_valid_cooldown.items() if k != "reason"}),
+            ("quota.provider_cooldown_recorded", {**base_valid_cooldown, "reason": "arbitrary free text"}),
+            ("quota.provider_cooldown_recorded", {**base_valid_cooldown, "http_status_code": "429"}),
+            ("quota.provider_cooldown_recorded", {**base_valid_cooldown, "http_status_code": 402}),
+            ("quota.provider_block_cleared", {**base_valid_cooldown, "http_status_code": None}),
+            (
+                "quota.provider_block_cleared",
+                {
+                    **base_valid_cooldown,
+                    "billing_required_blocked": True,
+                    "cooldown_until": None,
+                    "http_status_code": None,
+                    "reason": "operator_review_cleared",
+                },
+            ),
+        ]
+        clock_sec = 0
+        for action, payload in corrupt_cases:
+            clock_sec += 5
+            with factory_c() as db:
+                db.execute(
+                    text(
+                        "INSERT INTO audit_logs (id, action, entity_type, entity_id, details, created_at) "
+                        "VALUES (:id, :action, 'quota_provider_state', :eid, :details, :ts)"
+                    ),
+                    {
+                        "id": uuid.uuid4().hex,
+                        "action": action,
+                        "eid": entity_id.hex,
+                        "details": json.dumps(payload),
+                        "ts": (t0 + timedelta(seconds=clock_sec)).isoformat(sep=" "),
+                    },
+                )
+                db.commit()
+            with factory_c() as db_chk:
+                elig = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).evaluate_provider_eligibility(
+                    db_chk, provider="gemini", model_id=_V49_MODEL
+                )
+                assert elig.eligible is False, f"Failed open on {action}/{payload}"
+                assert elig.billing_required_blocked is True
+                assert elig.disabled_reason == "corrupt_provider_quota_state"
+
+        # Valid explicit clear restores eligibility
+        clock_sec += 10
+        with factory_c() as db_clr:
+            QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).clear_provider_block(
+                db_clr,
+                provider="gemini",
+                quota_scope=_V49_SCOPE,
+                reason="operator_review_cleared",
+            )
+        with factory_c() as db_ok:
+            assert (
+                QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).evaluate_provider_eligibility(
+                    db_ok, provider="gemini", model_id=_V49_MODEL
+                ).eligible
+                is True
+            )
+
+        # Legitimate combination: HTTP 402 retained through subsequent HTTP 429 cooldown
+        clock_sec += 10
+        with factory_c() as db_402:
+            s = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec))
+            s.record_provider_cooldown(
+                db_402,
+                RecordProviderCooldownCommand(
+                    provider="gemini", quota_scope=_V49_SCOPE, http_status_code=402
+                ),
+            )
+        clock_sec += 10
+        with factory_c() as db_429_after_402:
+            s = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec))
+            s.record_provider_cooldown(
+                db_429_after_402,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    http_status_code=429,
+                    retry_after_header="120",
+                ),
+            )
+        with factory_c() as db_chk2:
+            elig2 = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).evaluate_provider_eligibility(
+                db_chk2, provider="gemini", model_id="synth-flash-b"
+            )
+            assert elig2.eligible is False
+            assert elig2.billing_required_blocked is True
+            assert elig2.disabled_reason != "corrupt_provider_quota_state"
+
+        # Valid clear -> valid short cooldown -> expires cleanly across restart
+        clock_sec += 10
+        with factory_c() as db_exp:
+            s = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec))
+            s.clear_provider_block(db_exp, provider="gemini", quota_scope=_V49_SCOPE)
+        clock_sec += 5
+        with factory_c() as db_cd:
+            s = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec))
+            s.record_provider_cooldown(
+                db_cd,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    http_status_code=429,
+                    retry_after_header="60",
+                ),
+            )
+        with factory_c() as db_after_exp:
+            elig_exp = QuotaService(
+                reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec + 60)
+            ).evaluate_provider_eligibility(db_after_exp, provider="gemini", model_id=_V49_MODEL)
+            assert elig_exp.eligible is True
+    finally:
+        engine_c.dispose()
+
+
+def test_vf049c_mixed_provider_reconciliation_no_starvation_across_scopes() -> None:
+    """VF-049C Defect 2: Older non-stale slow-timeout attempts never starve fast-timeout providers or scopes."""
+    engine, factory = _create_sqlite_quota_factory()
+    t0 = _V49_NOW
+    clock = [t0]
+
+    # Exact reproduction + larger multi-scope population:
+    # - gemini / gemini_slow: timeout=3600s (12 older non-stale attempts at T0)
+    # - gemini / gemini_fast: timeout=30s (2 stale attempts at T0 + 60s)
+    # - youtube / yt_fast: timeout=30s (2 stale attempts at T0 + 60s)
+    reg = QuotaPolicyRegistry(
+        (
+            ProviderQuotaPolicy(
+                provider="gemini",
+                quota_scope="gemini_slow",
+                enabled=True,
+                free_tier_eligible=True,
+                free_tier_only=True,
+                global_limits=(
+                    MetricLimitPolicy(
+                        metric=ApiUsageMetric.RPD,
+                        limit=50,
+                        window_kind=ApiUsageWindowKind.CALENDAR_DAY_TZ,
+                        reset_timezone="America/Los_Angeles",
+                    ),
+                ),
+                models=(
+                    ModelQuotaPolicy(
+                        model_id=_V49_MODEL,
+                        enabled=True,
+                        free_tier_eligible=True,
+                        limits=(
+                            MetricLimitPolicy(
+                                metric=ApiUsageMetric.RPM,
+                                limit=50,
+                                window_kind=ApiUsageWindowKind.ROLLING_SECONDS,
+                                window_seconds=60,
+                            ),
+                        ),
+                    ),
+                ),
+                stale_dispatch_timeout_seconds=3600,
+            ),
+            ProviderQuotaPolicy(
+                provider="gemini",
+                quota_scope="gemini_fast",
+                enabled=True,
+                free_tier_eligible=True,
+                free_tier_only=True,
+                global_limits=(
+                    MetricLimitPolicy(
+                        metric=ApiUsageMetric.RPD,
+                        limit=50,
+                        window_kind=ApiUsageWindowKind.CALENDAR_DAY_TZ,
+                        reset_timezone="America/Los_Angeles",
+                    ),
+                ),
+                models=(
+                    ModelQuotaPolicy(
+                        model_id=_V49_MODEL,
+                        enabled=True,
+                        free_tier_eligible=True,
+                        limits=(
+                            MetricLimitPolicy(
+                                metric=ApiUsageMetric.RPM,
+                                limit=50,
+                                window_kind=ApiUsageWindowKind.ROLLING_SECONDS,
+                                window_seconds=60,
+                            ),
+                        ),
+                    ),
+                ),
+                stale_dispatch_timeout_seconds=30,
+            ),
+            ProviderQuotaPolicy(
+                provider="youtube",
+                quota_scope="yt_fast",
+                enabled=True,
+                free_tier_eligible=True,
+                free_tier_only=True,
+                global_limits=(
+                    MetricLimitPolicy(
+                        metric=ApiUsageMetric.QUOTA_UNITS,
+                        limit=100,
+                        window_kind=ApiUsageWindowKind.CALENDAR_DAY_TZ,
+                        reset_timezone="America/Los_Angeles",
+                    ),
+                ),
+                stale_dispatch_timeout_seconds=30,
+            ),
+        )
+    )
+    svc = QuotaService(reg, now_fn=lambda: clock[0])
+
+    try:
+        with factory() as db:
+            # 12 older non-stale Gemini slow-scope attempts at T0 (>> batch_size * 4 = 4)
+            for idx in range(12):
+                pa = uuid.uuid4()
+                rk = f"gem-slow-{idx}"
+                svc.reserve_quota(
+                    db,
+                    ReserveQuotaCommand(
+                        provider="gemini",
+                        quota_scope="gemini_slow",
+                        model_id=_V49_MODEL,
+                        logical_operation_id=f"op-gs-{idx}",
+                        physical_attempt_id=pa,
+                        request_key=rk,
+                        requested_metrics=(
+                            MetricUsageRequest(ApiUsageMetric.RPD, 1),
+                            MetricUsageRequest(ApiUsageMetric.RPM, 1),
+                        ),
+                    ),
+                )
+                svc.mark_dispatching(
+                    db,
+                    MarkDispatchingCommand(
+                        provider="gemini",
+                        quota_scope="gemini_slow",
+                        physical_attempt_id=pa,
+                        request_key=rk,
+                    ),
+                )
+
+            # At T0 + 60s, dispatch 2 fast-scope Gemini attempts and 2 fast-scope YouTube attempts
+            clock[0] = t0 + timedelta(seconds=60)
+            for idx in range(2):
+                pa_gf = uuid.uuid4()
+                rk_gf = f"gem-fast-{idx}"
+                svc.reserve_quota(
+                    db,
+                    ReserveQuotaCommand(
+                        provider="gemini",
+                        quota_scope="gemini_fast",
+                        model_id=_V49_MODEL,
+                        logical_operation_id=f"op-gf-{idx}",
+                        physical_attempt_id=pa_gf,
+                        request_key=rk_gf,
+                        requested_metrics=(
+                            MetricUsageRequest(ApiUsageMetric.RPD, 1),
+                            MetricUsageRequest(ApiUsageMetric.RPM, 1),
+                        ),
+                    ),
+                )
+                svc.mark_dispatching(
+                    db,
+                    MarkDispatchingCommand(
+                        provider="gemini",
+                        quota_scope="gemini_fast",
+                        physical_attempt_id=pa_gf,
+                        request_key=rk_gf,
+                    ),
+                )
+                pa_yt = uuid.uuid4()
+                rk_yt = f"yt-fast-{idx}"
+                svc.reserve_quota(
+                    db,
+                    ReserveQuotaCommand(
+                        provider="youtube",
+                        quota_scope="yt_fast",
+                        model_id="",
+                        logical_operation_id=f"op-yt-{idx}",
+                        physical_attempt_id=pa_yt,
+                        request_key=rk_yt,
+                        requested_metrics=(MetricUsageRequest(ApiUsageMetric.QUOTA_UNITS, 1),),
+                    ),
+                )
+                svc.mark_dispatching(
+                    db,
+                    MarkDispatchingCommand(
+                        provider="youtube",
+                        quota_scope="yt_fast",
+                        physical_attempt_id=pa_yt,
+                        request_key=rk_yt,
+                    ),
+                )
+
+            # At T0 + 120s, 4 sweeps with batch_size=1 MUST process all 4 fast attempts on the first 4 sweeps!
+            clock[0] = t0 + timedelta(seconds=120)
+            for sweep_idx in range(4):
+                sw = svc.reconcile_stale_reservations(db, batch_size=1)
+                assert sw.unknown_attempts_count == 1, f"Sweep {sweep_idx + 1} starved: {sw}"
+
+            # 5th sweep finds 0 remaining stale attempts while all 12 gemini_slow attempts stay 'dispatching'
+            sw5 = svc.reconcile_stale_reservations(db, batch_size=1)
+            assert sw5.unknown_attempts_count == 0
+            slow_states = set(
+                db.scalars(
+                    select(ApiUsage.state).where(ApiUsage.quota_scope == "gemini_slow")
+                )
+            )
+            fast_states = set(
+                db.scalars(
+                    select(ApiUsage.state).where(
+                        ApiUsage.quota_scope.in_(("gemini_fast", "yt_fast"))
+                    )
+                )
+            )
+            assert slow_states == {ApiUsageState.DISPATCHING.value}
+            assert fast_states == {ApiUsageState.UNKNOWN.value}
+    finally:
+        engine.dispose()
+
+
+def test_vf049c_retry_after_parser_robustness_and_policy_persistence() -> None:
+    """VF-049C Defect 3: Leading zeros (5000+), non-ASCII digits ('²'), and year-9999 tz overflow never crash."""
+    t0 = _V49_NOW
+    engine, factory = _create_sqlite_quota_factory()
+    reg = _v49_registry()
+
+    try:
+        svc = QuotaService(reg, now_fn=lambda: t0, jitter_fn=lambda lo, _hi: lo)
+
+        # Case A: "0" * 5000 + "60" -> valid 60s (no ValueError from Python int digit limit)
+        hdr_a = "0" * 5000 + "60"
+        pa = parse_retry_after(hdr_a, now_utc=t0)
+        assert pa.valid is True and pa.wait_seconds == 60 and pa.retry_at == t0 + timedelta(seconds=60)
+        assert pa.is_unrepresentable is False
+        dec_a = svc.handle_provider_error(provider="gemini", http_status_code=429, retry_after_header=hdr_a)
+        assert dec_a.retryable is True and dec_a.cooldown_seconds == 60
+        with factory() as db:
+            st_a = svc.record_provider_cooldown(
+                db,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    http_status_code=429,
+                    retry_after_header=hdr_a,
+                ),
+            )
+            assert st_a.cooldown_until == t0 + timedelta(seconds=60)
+
+        # Exact integer ceiling on huge fractional tail without float precision/overflow issues
+        hdr_frac = "0" * 5000 + "60." + "0" * 5000 + "1"
+        pf = parse_retry_after(hdr_frac, now_utc=t0)
+        assert pf.valid is True and pf.wait_seconds == 61 and pf.is_unrepresentable is False
+
+        # Case B: Non-ASCII digits ("²", Arabic-Indic "٦٠") -> invalid header, falls back to bounded local cooldown
+        for non_ascii in ("\u00b2", "\u0666\u0660"):
+            pb = parse_retry_after(non_ascii, now_utc=t0)
+            assert pb.valid is False and pb.source == "invalid" and pb.wait_seconds is None
+            dec_b = svc.handle_provider_error(
+                provider="gemini", http_status_code=429, retry_after_header=non_ascii
+            )
+            assert dec_b.retryable is True and dec_b.cooldown_seconds == 60
+
+        # Case C: "Fri, 31 Dec 9999 23:59:59 -0100" -> OverflowError caught, fails conservatively to MAX_REPRESENTABLE_COOLDOWN_UTC
+        hdr_c = "Fri, 31 Dec 9999 23:59:59 -0100"
+        pc = parse_retry_after(hdr_c, now_utc=t0)
+        assert pc.valid is True and pc.is_unrepresentable is True
+        assert pc.retry_at == MAX_REPRESENTABLE_COOLDOWN_UTC
+        dec_c = svc.handle_provider_error(
+            provider="gemini", http_status_code=429, retry_after_header=hdr_c
+        )
+        assert dec_c.retryable is False and dec_c.should_defer is True
+        assert dec_c.cooldown_until == MAX_REPRESENTABLE_COOLDOWN_UTC
+        assert dec_c.failure_code == "unrepresentable_retry_after"
+        with factory() as db:
+            st_c = svc.record_provider_cooldown(
+                db,
+                RecordProviderCooldownCommand(
+                    provider="gemini",
+                    quota_scope=_V49_SCOPE,
+                    http_status_code=429,
+                    retry_after_header=hdr_c,
+                ),
+            )
+            assert st_c.cooldown_until == MAX_REPRESENTABLE_COOLDOWN_UTC
+            assert st_c.reason == "unrepresentable_retry_after"
+
+        # Underflow near year 0001 -> past date without OverflowError
+        hdr_past = "Mon, 01 Jan 0001 00:00:00 +0100"
+        pp = parse_retry_after(hdr_past, now_utc=t0)
+        assert pp.valid is True and pp.was_past_date is True and pp.wait_seconds == 0
+    finally:
+        engine.dispose()
+
+
+def test_vf049c_exception_messages_never_leak_raw_request_keys_or_untrusted_inputs() -> None:
+    """VF-049C Defect 4: Raw request_key and arbitrary untrusted inputs are never echoed in quota diagnostics."""
+    from app.quotas.windows import validate_timezone_name
+
+    marker = "example.invalid/?key=DUMMY_MARKER"
+    engine, factory = _create_sqlite_quota_factory()
+    reg = _v49_registry()
+    svc = QuotaService(reg, now_fn=lambda: _V49_NOW)
+
+    try:
+        with factory() as db:
+            # 1. Missing reservation across confirm, mark_dispatching, release, mark_unknown
+            with pytest.raises(QuotaReservationNotFoundError) as exc_conf:
+                svc.confirm_quota(
+                    db,
+                    ConfirmQuotaCommand(
+                        provider="gemini",
+                        quota_scope=_V49_SCOPE,
+                        physical_attempt_id=uuid.uuid4(),
+                        request_key=marker,
+                    ),
+                )
+            assert "example.invalid" not in str(exc_conf.value)
+            assert "DUMMY_MARKER" not in str(exc_conf.value)
+
+            with pytest.raises(QuotaReservationNotFoundError) as exc_disp:
+                svc.mark_dispatching(
+                    db,
+                    MarkDispatchingCommand(
+                        provider="gemini",
+                        quota_scope=_V49_SCOPE,
+                        physical_attempt_id=uuid.uuid4(),
+                        request_key=marker,
+                    ),
+                )
+            assert "DUMMY_MARKER" not in str(exc_disp.value)
+
+            # 2. Unallowlisted model_id never echoed in exception or eligibility disabled_reason
+            with pytest.raises(ProviderDisabledError) as exc_model:
+                svc.reserve_quota(
+                    db,
+                    ReserveQuotaCommand(
+                        provider="gemini",
+                        model_id=marker,
+                        logical_operation_id="op-bad-model",
+                        physical_attempt_id=uuid.uuid4(),
+                        request_key="rk-safe",
+                        requested_metrics=(MetricUsageRequest(ApiUsageMetric.RPD, 1),),
+                    ),
+                )
+            assert "DUMMY_MARKER" not in str(exc_model.value)
+            assert "DUMMY_MARKER" not in (exc_model.value.disabled_reason or "")
+            assert exc_model.value.model_id == ""
+
+            elig = svc.evaluate_provider_eligibility(db, provider="gemini", model_id=marker)
+            assert elig.eligible is False
+            assert "DUMMY_MARKER" not in (elig.disabled_reason or "")
+            assert elig.model_id == ""
+
+        # 3. Unknown snake_case failure_code, invalid timezone, and invalid metric never echo caller value
+        with pytest.raises(QuotaValidationError) as exc_code:
+            sanitize_failure_code("synthetic_secret_slug_99", strict=True)
+        assert "synthetic_secret_slug_99" not in str(exc_code.value)
+
+        with pytest.raises(QuotaConfigurationError) as exc_tz:
+            validate_timezone_name("https://tz.invalid/?token=DUMMY_TZ")
+        assert "DUMMY_TZ" not in str(exc_tz.value)
+        assert "tz.invalid" not in str(exc_tz.value)
+
+        from collections.abc import Callable
+
+        def _invoke(ctor: Callable[..., object], *args: object) -> object:
+            return ctor(*args)
+
+        with pytest.raises(QuotaValidationError) as exc_metric:
+            _invoke(MetricUsageRequest, "synthetic_metric_secret", 1)
+        assert "synthetic_metric_secret" not in str(exc_metric.value)
+    finally:
+        engine.dispose()
+
+
+def test_vf049c_persisted_cooldown_iso_utc_overflow_and_underflow_fail_closed() -> None:
+    """VF-049C: Unrepresentable persisted ISO timestamps (UTC overflow/underflow) fail closed cleanly."""
+    import json
+
+    from app.quotas.cooldowns import _parse_iso_utc_strict, provider_state_entity_id
+
+    # Direct parser verification: both exact inputs fail closed without raising OverflowError
+    assert _parse_iso_utc_strict("9999-12-31T23:59:59-01:00") == (False, None)
+    assert _parse_iso_utc_strict("0001-01-01T00:00:00+01:00") == (False, None)
+
+    # Valid non-UTC offset conversion remains preserved
+    valid_ok, valid_utc = _parse_iso_utc_strict("2027-01-15T20:00:00+02:00")
+    assert valid_ok is True
+    assert valid_utc == datetime(2027, 1, 15, 18, 0, 0, tzinfo=UTC)
+
+    t0 = _V49_NOW
+    reg = _v49_registry()
+    entity_id = provider_state_entity_id(
+        provider="gemini", model_id="", quota_scope=_V49_SCOPE
+    )
+
+    engine, factory = _create_sqlite_quota_factory()
+    try:
+        clock_sec = 0
+        for bad_iso in ("9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"):
+            clock_sec += 10
+            with factory() as db_insert:
+                db_insert.execute(
+                    text(
+                        "INSERT INTO audit_logs (id, action, entity_type, entity_id, details, created_at) "
+                        "VALUES (:id, 'quota.provider_cooldown_recorded', 'quota_provider_state', "
+                        ":eid, :details, :ts)"
+                    ),
+                    {
+                        "id": uuid.uuid4().hex,
+                        "eid": entity_id.hex,
+                        "details": json.dumps(
+                            {
+                                "provider": "gemini",
+                                "model_id": "",
+                                "quota_scope": _V49_SCOPE,
+                                "billing_required_blocked": False,
+                                "cooldown_until": bad_iso,
+                                "http_status_code": 429,
+                                "reason": "rate_limited",
+                            }
+                        ),
+                        "ts": (t0 + timedelta(seconds=clock_sec)).isoformat(sep=" "),
+                    },
+                )
+                db_insert.commit()
+
+            # Fresh session must fail closed (never crash with OverflowError or allow early requests)
+            with factory() as db_fresh:
+                svc_fresh = QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec))
+                elig = svc_fresh.evaluate_provider_eligibility(
+                    db_fresh, provider="gemini", model_id=_V49_MODEL
+                )
+                assert elig.eligible is False
+                assert elig.billing_required_blocked is True
+                assert elig.disabled_reason == "corrupt_provider_quota_state"
+                with pytest.raises(ProviderBillingBlockedError):
+                    svc_fresh.reserve_quota(
+                        db_fresh, _v49_request(f"vf49c-iso-{clock_sec}", uuid.uuid4())
+                    )
+
+        # Explicit operator clear recovers cleanly
+        clock_sec += 10
+        with factory() as db_clr:
+            QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).clear_provider_block(
+                db_clr,
+                provider="gemini",
+                quota_scope=_V49_SCOPE,
+                reason="operator_review_cleared",
+            )
+        with factory() as db_ok:
+            assert (
+                QuotaService(reg, now_fn=lambda: t0 + timedelta(seconds=clock_sec)).evaluate_provider_eligibility(
+                    db_ok, provider="gemini", model_id=_V49_MODEL
+                ).eligible
+                is True
+            )
+
+        # Valid non-UTC persisted cooldown timestamp converts cleanly and expires on schedule
+        clock_sec += 10
+        valid_deadline_offset = "2027-01-15T20:05:00+02:00"  # == 2027-01-15T18:05:00Z (t0 + 5m)
+        with factory() as db_valid:
+            db_valid.execute(
+                text(
+                    "INSERT INTO audit_logs (id, action, entity_type, entity_id, details, created_at) "
+                    "VALUES (:id, 'quota.provider_cooldown_recorded', 'quota_provider_state', "
+                    ":eid, :details, :ts)"
+                ),
+                {
+                    "id": uuid.uuid4().hex,
+                    "eid": entity_id.hex,
+                    "details": json.dumps(
+                        {
+                            "provider": "gemini",
+                            "model_id": "",
+                            "quota_scope": _V49_SCOPE,
+                            "billing_required_blocked": False,
+                            "cooldown_until": valid_deadline_offset,
+                            "http_status_code": 429,
+                            "reason": "rate_limited",
+                        }
+                    ),
+                    "ts": (t0 + timedelta(seconds=clock_sec)).isoformat(sep=" "),
+                },
+            )
+            db_valid.commit()
+
+        with factory() as db_before_exp:
+            elig_before = QuotaService(
+                reg, now_fn=lambda: t0 + timedelta(minutes=4)
+            ).evaluate_provider_eligibility(db_before_exp, provider="gemini", model_id=_V49_MODEL)
+            assert elig_before.eligible is False
+            assert elig_before.status == "cooldown"
+            assert elig_before.cooldown_until == t0 + timedelta(minutes=5)
+
+        with factory() as db_after_exp:
+            elig_after = QuotaService(
+                reg, now_fn=lambda: t0 + timedelta(minutes=5)
+            ).evaluate_provider_eligibility(db_after_exp, provider="gemini", model_id=_V49_MODEL)
+            assert elig_after.eligible is True
+    finally:
+        engine.dispose()
